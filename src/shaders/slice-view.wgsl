@@ -2,14 +2,16 @@ struct Params {
   axis: u32,
   slice: u32,
   resolution: u32,
-  _pad: u32,
+  mode: u32,       // 0 reference, 1 fitted, 2 error
   range: f32,      // distance mapped to full color saturation
   lineWidth: f32,  // half-width of the zero-crossing line (world units)
-  _pad2: vec2<f32>,
+  errRange: f32,   // abs error mapped to full ramp
+  _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var field: texture_3d<f32>;
+@group(0) @binding(2) var<storage, read> fitted: array<f32>;
 
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
@@ -37,7 +39,12 @@ fn load(ab: vec2<i32>, s: i32, res: i32) -> f32 {
   } else {
     coord = vec3<i32>(a, b, s);
   }
-  return textureLoad(field, coord, 0).r;
+  let refv = textureLoad(field, coord, 0).r;
+  if (params.mode == 0u) { return refv; }
+  let r = u32(res);
+  let fit = fitted[(u32(coord.z) * r + u32(coord.y)) * r + u32(coord.x)];
+  if (params.mode == 1u) { return fit; }
+  return abs(fit - refv);
 }
 
 @fragment
@@ -53,6 +60,19 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
   let d01 = load(p0 + vec2<i32>(0, 1), s, res);
   let d11 = load(p0 + vec2<i32>(1, 1), s, res);
   let d = mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+
+  if (params.mode == 2u) {
+    // black -> purple -> orange -> yellow
+    let e = clamp(d / params.errRange, 0.0, 1.0);
+    let c0 = vec3<f32>(0.02, 0.02, 0.08);
+    let c1 = vec3<f32>(0.55, 0.1, 0.5);
+    let c2 = vec3<f32>(0.95, 0.5, 0.1);
+    let c3 = vec3<f32>(1.0, 0.95, 0.4);
+    var ec = mix(c0, c1, clamp(e * 3.0, 0.0, 1.0));
+    ec = mix(ec, c2, clamp(e * 3.0 - 1.0, 0.0, 1.0));
+    ec = mix(ec, c3, clamp(e * 3.0 - 2.0, 0.0, 1.0));
+    return vec4<f32>(ec, 1.0);
+  }
 
   let t = clamp(abs(d) / params.range, 0.0, 1.0);
   var color: vec3<f32>;

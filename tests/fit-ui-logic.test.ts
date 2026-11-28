@@ -1,0 +1,63 @@
+import { describe, it, expect } from 'vitest';
+import { downsampleFactor, downsampleField } from '../src/fit/downsample';
+import { formatProgram, formatProgramTree, listPrimitives } from '../src/fit/describe';
+import {
+  isWorkerRequest, isWorkerResponse, resolveFitSettings, DEFAULT_FIT_SETTINGS,
+} from '../src/fit/worker-protocol';
+import { sphere, box, union, subtract, translate } from '../src/rpn/tree';
+
+describe('downsample', () => {
+  it('picks a dividing factor', () => {
+    expect(downsampleFactor(32, 32)).toBe(1);
+    expect(downsampleFactor(64, 32)).toBe(2);
+    expect(downsampleFactor(128, 32)).toBe(4);
+    expect(downsampleFactor(96, 32)).toBe(3);
+    expect(downsampleFactor(100, 32)).toBe(4);
+  });
+  it('averages blocks and keeps layout', () => {
+    const res = 4;
+    const data = new Float32Array(res ** 3).map((_, i) => i % res); // x index
+    const out = downsampleField(data, res, 2);
+    expect(out.resolution).toBe(2);
+    expect(Array.from(out.data)).toEqual(new Array(8).fill(0).map((_, i) => (i % 2 === 0 ? 0.5 : 2.5)));
+  });
+  it('rejects non-dividing factors', () => {
+    expect(() => downsampleField(new Float32Array(27), 3, 2)).toThrow();
+  });
+});
+
+describe('describe', () => {
+  const tree = subtract(union(sphere(0.5), translate(box(1, 2, 3), 0.1, 0, 0)), sphere(0.25));
+  it('formats a single-line expression', () => {
+    expect(formatProgram(tree)).toBe(
+      'SUBTRACT(UNION(sphere r=0.5, translate(0.1, 0, 0, box h=(1, 2, 3))), sphere r=0.25)'
+    );
+  });
+  it('lists primitives with ops', () => {
+    expect(listPrimitives(tree)).toEqual([
+      'sphere r=0.5',
+      'union box h=(1, 2, 3) at (0.1, 0, 0)',
+      'subtract sphere r=0.25',
+    ]);
+  });
+  it('formats an indented tree', () => {
+    expect(formatProgramTree(union(sphere(1), sphere(2)))).toBe('UNION\n  sphere r=1\n  sphere r=2');
+  });
+});
+
+describe('worker protocol', () => {
+  it('resolves and clamps settings', () => {
+    expect(resolveFitSettings()).toMatchObject(DEFAULT_FIT_SETTINGS);
+    expect(resolveFitSettings({ maxPrimitives: 100, maxFitResolution: 1, targetVoxels: NaN })).toMatchObject({
+      maxPrimitives: 12, maxFitResolution: 8, targetVoxels: 0.1,
+    });
+  });
+  it('validates messages', () => {
+    const bounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 1, z: 1 } };
+    expect(isWorkerRequest({ type: 'fit', data: new Float32Array(8), resolution: 2, bounds, settings: {} })).toBe(true);
+    expect(isWorkerRequest({ type: 'fit', data: new Float32Array(7), resolution: 2, bounds, settings: {} })).toBe(false);
+    expect(isWorkerRequest(null)).toBe(false);
+    expect(isWorkerResponse({ type: 'progress', message: 'x' })).toBe(true);
+    expect(isWorkerResponse({ type: 'nope' })).toBe(false);
+  });
+});

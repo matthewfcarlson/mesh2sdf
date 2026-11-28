@@ -7,12 +7,17 @@ import type { DistanceField } from '../sdf/distance-field';
 import sliceShader from '../shaders/slice-view.wgsl?raw';
 
 export type SliceAxis = 0 | 1 | 2;
+/** Which field to show: the mesh reference, the fitted program, or |fitted - reference|. */
+export type ViewMode = 'reference' | 'fitted' | 'error';
+const MODE_INDEX: Record<ViewMode, number> = { reference: 0, fitted: 1, error: 2 };
 
 export class SliceViewer {
   private readonly pipeline: GPURenderPipeline;
   private readonly uniformBuffer: GPUBuffer;
   private bindGroup: GPUBindGroup | null = null;
   private field: DistanceField | null = null;
+  private fitted: GPUBuffer | null = null;
+  private readonly dummy: GPUBuffer;
 
   constructor(private readonly ctx: GPUContext) {
     const { device, format } = ctx;
@@ -30,6 +35,11 @@ export class SliceViewer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'unfilterable-float', viewDimension: '3d' },
         },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
       ],
     });
     this.pipeline = device.createRenderPipeline({
@@ -45,6 +55,7 @@ export class SliceViewer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.bindGroupLayout = bindGroupLayout;
+    this.dummy = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
   }
 
   private readonly bindGroupLayout: GPUBindGroupLayout;
@@ -52,6 +63,17 @@ export class SliceViewer {
   /** Set the field to display (or null to detach). Does not take texture ownership. */
   setField(field: DistanceField | null): void {
     this.field = field;
+    this.rebind();
+  }
+
+  /** Set the fitted field (f32 storage buffer, same grid as the reference). Not owned. */
+  setFitted(buffer: GPUBuffer | null): void {
+    this.fitted = buffer;
+    this.rebind();
+  }
+
+  private rebind(): void {
+    const field = this.field;
     this.bindGroup = field
       ? this.ctx.device.createBindGroup({
           label: 'Slice View Bind Group',
@@ -59,15 +81,17 @@ export class SliceViewer {
           entries: [
             { binding: 0, resource: { buffer: this.uniformBuffer } },
             { binding: 1, resource: field.texture.createView({ dimension: '3d' }) },
+            { binding: 2, resource: { buffer: this.fitted ?? this.dummy } },
           ],
         })
       : null;
   }
 
-  render(axis: SliceAxis, slice: number): void {
+  render(axis: SliceAxis, slice: number, mode: ViewMode = 'reference'): void {
     const { device, queue, context } = this.ctx;
     const field = this.field;
     if (!field || !this.bindGroup) return;
+    if (mode !== 'reference' && !this.fitted) mode = 'reference';
 
     const res = field.resolution;
     const idx = Math.min(Math.max(Math.round(slice), 0), res - 1);
@@ -77,8 +101,10 @@ export class SliceViewer {
     u32[0] = axis;
     u32[1] = idx;
     u32[2] = res;
+    u32[3] = MODE_INDEX[mode];
     f32[4] = field.voxelSize * res * 0.25; // color range
     f32[5] = field.voxelSize * 0.5; // zero line half-width
+    f32[6] = field.voxelSize * res * 0.05; // error ramp range
     queue.writeBuffer(this.uniformBuffer, 0, params);
 
     const encoder = device.createCommandEncoder();
@@ -101,5 +127,6 @@ export class SliceViewer {
 
   destroy(): void {
     this.uniformBuffer.destroy();
+    this.dummy.destroy();
   }
 }

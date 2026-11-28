@@ -12,8 +12,11 @@ import {
   Mesh,
   MeshDiagnostics,
 } from './mesh';
-import { SliceViewer, SliceAxis } from './viz';
-import { computeDistanceField, DistanceField, SignMode } from './sdf';
+import { SliceViewer, SliceAxis, ViewMode } from './viz';
+import { computeDistanceField, readDistanceFieldData, DistanceField, SignMode } from './sdf';
+import { SdfEvaluator, FieldComparator } from './rpn';
+import { formatProgram, listPrimitives } from './fit/describe';
+import { isWorkerResponse, type FitRequest, type FitResultMessage } from './fit/worker-protocol';
 
 // UI Elements
 let canvas: HTMLCanvasElement;
@@ -27,6 +30,13 @@ let sliceLabel: HTMLElement;
 let statusDiv: HTMLElement;
 let errorDiv: HTMLElement;
 let meshWarningDiv: HTMLElement;
+let fitBtn: HTMLButtonElement;
+let fitCancelBtn: HTMLButtonElement;
+let fitInfo: HTMLElement;
+let fitMaxPrims: HTMLInputElement;
+let fitTarget: HTMLInputElement;
+let fitResSelect: HTMLSelectElement;
+let viewModeSelect: HTMLSelectElement;
 
 // State
 let gpuContext: GPUContext | null = null;
@@ -34,6 +44,10 @@ let currentMesh: Mesh | null = null;
 let currentDiagnostics: MeshDiagnostics | null = null;
 let currentDistanceField: DistanceField | null = null;
 let sliceViewer: SliceViewer | null = null;
+let fitWorker: Worker | null = null;
+let fittedBuffer: GPUBuffer | null = null;
+let evaluator: SdfEvaluator | null = null;
+let comparator: FieldComparator | null = null;
 
 function setStatus(message: string): void {
   statusDiv.textContent = message;
@@ -86,7 +100,122 @@ function setMesh(mesh: Mesh): Mesh {
 
 function updateUI(): void {
   const canCompute = gpuContext !== null && currentMesh !== null;
-  computeBtn.disabled = !canCompute;
+  computeBtn.disabled = !canCompute || fitWorker !== null;
+  fitBtn.disabled = currentDistanceField === null || fitWorker !== null;
+  fitCancelBtn.style.display = fitWorker ? 'block' : 'none';
+}
+
+function clearFit(): void {
+  fittedBuffer?.destroy();
+  fittedBuffer = null;
+  sliceViewer?.setFitted(null);
+  fitInfo.style.display = 'none';
+  fitInfo.textContent = '';
+  for (const o of Array.from(viewModeSelect.options)) o.disabled = o.value !== 'reference';
+  viewModeSelect.value = 'reference';
+}
+
+function cancelFit(): void {
+  if (!fitWorker) return;
+  fitWorker.terminate();
+  fitWorker = null;
+  setStatus('Fit cancelled');
+  updateUI();
+}
+
+async function finishFit(res: FitResultMessage): Promise<void> {
+  const df = currentDistanceField;
+  if (!gpuContext || !df || !sliceViewer) return;
+  const device = gpuContext.device;
+  evaluator ??= new SdfEvaluator(device);
+  comparator ??= new FieldComparator(device);
+  const buf = evaluator.evaluateToBuffer(res.program, df.bounds, df.resolution);
+  fittedBuffer?.destroy();
+  fittedBuffer = buf;
+  sliceViewer.setFitted(buf);
+  const loss = await comparator.compare(df.texture, buf, df.resolution, 2 * df.voxelSize);
+  for (const o of Array.from(viewModeSelect.options)) o.disabled = false;
+  viewModeSelect.value = 'fitted';
+  renderSlice();
+  const vs = df.voxelSize;
+  const rms = Math.sqrt(loss.mse);
+  const near = Math.sqrt(loss.nearSurfaceMse);
+  fitInfo.textContent =
+    `Loss (${df.resolution}^3 grid, GPU compare)\n` +
+    `  RMS ${rms.toPrecision(3)} (${(rms / vs).toFixed(2)} vox), max ${loss.maxError.toPrecision(3)} (${(loss.maxError / vs).toFixed(2)} vox)\n` +
+    `  near-surface RMS ${near.toPrecision(3)} (${(near / vs).toFixed(2)} vox)\n` +
+    `Primitives (${listPrimitives(res.tree).length}):\n` +
+    listPrimitives(res.tree).map((p) => `  ${p}`).join('\n') +
+    `\nProgram (${res.instructionCount} instr):\n  ${formatProgram(res.tree)}`;
+  fitInfo.style.display = 'block';
+  setStatus(
+    `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid; ` +
+      `RMS ${(rms / vs).toFixed(2)} voxels`
+  );
+}
+
+function handleFit(): void {
+  const df = currentDistanceField;
+  if (!gpuContext || !df || fitWorker) return;
+  clearError();
+  clearFit();
+  const worker = new Worker(new URL('./fit/worker.ts', import.meta.url), { type: 'module' });
+  fitWorker = worker;
+  const started = performance.now();
+  const tick = window.setInterval(() => {
+    if (fitWorker === worker) {
+      setStatus(`Fitting... ${((performance.now() - started) / 1000).toFixed(0)}s elapsed`);
+    }
+  }, 500);
+  const done = () => {
+    window.clearInterval(tick);
+    if (fitWorker === worker) {
+      worker.terminate();
+      fitWorker = null;
+    }
+    updateUI();
+  };
+  worker.onmessage = (ev: MessageEvent) => {
+    if (!isWorkerResponse(ev.data)) return;
+    const m = ev.data;
+    if (m.type === 'progress') {
+      setStatus(`Fit: ${m.message}`);
+    } else if (m.type === 'error') {
+      showError(`Fit failed: ${m.message}`);
+      done();
+    } else {
+      window.clearInterval(tick);
+      done();
+      finishFit(m).catch((e) => showError(`Fit evaluation failed: ${e instanceof Error ? e.message : e}`));
+    }
+  };
+  worker.onerror = (e) => {
+    showError(`Fit worker error: ${e.message}`);
+    done();
+  };
+  updateUI();
+  setStatus('Reading back reference field...');
+  readDistanceFieldData(gpuContext, df)
+    .then((data) => {
+      if (fitWorker !== worker) return; // cancelled
+      const req: FitRequest = {
+        type: 'fit',
+        data,
+        resolution: df.resolution,
+        bounds: df.bounds,
+        settings: {
+          maxPrimitives: parseInt(fitMaxPrims.value, 10),
+          targetVoxels: parseFloat(fitTarget.value),
+          maxFitResolution: parseInt(fitResSelect.value, 10),
+        },
+      };
+      worker.postMessage(req, [data.buffer]);
+      setStatus('Fitting...');
+    })
+    .catch((e) => {
+      showError(`Readback failed: ${e instanceof Error ? e.message : e}`);
+      done();
+    });
 }
 
 async function handleFileLoad(event: Event): Promise<void> {
@@ -146,7 +275,7 @@ function renderSlice(): void {
   if (!sliceViewer || !currentDistanceField) return;
   const slice = parseInt(sliceInput.value, 10);
   sliceLabel.textContent = `${slice} / ${currentDistanceField.resolution - 1}`;
-  sliceViewer.render(parseInt(axisSelect.value, 10) as SliceAxis, slice);
+  sliceViewer.render(parseInt(axisSelect.value, 10) as SliceAxis, slice, viewModeSelect.value as ViewMode);
 }
 
 async function handleCompute(): Promise<void> {
@@ -162,6 +291,8 @@ async function handleCompute(): Promise<void> {
   try {
     const startTime = performance.now();
 
+    cancelFit();
+    clearFit();
     // Clean up previous distance field
     if (currentDistanceField) {
       currentDistanceField.texture.destroy();
@@ -209,6 +340,13 @@ async function init(): Promise<void> {
   statusDiv = document.getElementById('status') as HTMLElement;
   errorDiv = document.getElementById('error') as HTMLElement;
   meshWarningDiv = document.getElementById('mesh-warning') as HTMLElement;
+  fitBtn = document.getElementById('fit-btn') as HTMLButtonElement;
+  fitCancelBtn = document.getElementById('fit-cancel-btn') as HTMLButtonElement;
+  fitInfo = document.getElementById('fit-info') as HTMLElement;
+  fitMaxPrims = document.getElementById('fit-max-prims') as HTMLInputElement;
+  fitTarget = document.getElementById('fit-target') as HTMLInputElement;
+  fitResSelect = document.getElementById('fit-res') as HTMLSelectElement;
+  viewModeSelect = document.getElementById('view-mode') as HTMLSelectElement;
 
   // Set up event listeners
   fileInput.addEventListener('change', handleFileLoad);
@@ -216,6 +354,9 @@ async function init(): Promise<void> {
   sampleSelect.addEventListener('change', handleSampleLoad);
   axisSelect.addEventListener('change', renderSlice);
   sliceInput.addEventListener('input', renderSlice);
+  viewModeSelect.addEventListener('change', renderSlice);
+  fitBtn.addEventListener('click', handleFit);
+  fitCancelBtn.addEventListener('click', cancelFit);
 
   // Initialize WebGPU
   setStatus('Initializing WebGPU...');
