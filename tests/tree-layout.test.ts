@@ -14,14 +14,18 @@ const overlap = (a: LayoutNode, b: LayoutNode) =>
 
 describe('layoutTree', () => {
   it('no overlaps, parents centred, inside bounds', () => {
-    const trees = [chainOf(1), chainOf(2), chainOf(5), chainOf(12),
+    const trees = [chainOf(1), chainOf(2), chainOf(5), chainOf(12), chainOf(24),
       smoothUnion(union(sphere(1), box(1, 1, 1)), subtract(sphere(1), scale(sphere(1), 2)), 0.1)];
     for (const t of trees) {
       const L = layoutTree(t);
       for (let i = 0; i < L.nodes.length; i++)
         for (let j = i + 1; j < L.nodes.length; j++) expect(overlap(L.nodes[i], L.nodes[j])).toBe(false);
       for (const n of L.nodes) {
-        if (n.children.length === 2) expect(n.x).toBeCloseTo((n.children[0].x + n.children[1].x) / 2, 9);
+        if (n.children.length === 2) {
+          // spine of a left-deep chain: above the left child; otherwise centred
+          const spine = n.children[0].children.length > 0 && n.children[1].children.length === 0;
+          expect(n.x).toBeCloseTo(spine ? n.children[0].x : (n.children[0].x + n.children[1].x) / 2, 9);
+        }
         for (const c of n.children) expect(c.y).toBeGreaterThan(n.y);
         expect(n.x - n.w / 2).toBeGreaterThanOrEqual(0);
         expect(n.x + n.w / 2).toBeLessThanOrEqual(L.width + 1e-9);
@@ -55,5 +59,16 @@ describe('layoutTree', () => {
     expect(L.width).toBeLessThan(12 * 200);
     // aspect is not absurd
     expect(L.width / L.height).toBeLessThan(4);
+  });
+
+  it('long left-deep chains stay narrow (a column of ops, primitives beside them)', () => {
+    const L12 = layoutTree(chainOf(12)), L24 = layoutTree(chainOf(24));
+    expect(L24.primitiveCount).toBe(24);
+    // width does not grow with the chain length
+    expect(L24.width).toBeLessThan(500);
+    expect(L24.width).toBeCloseTo(L12.width, 6);
+    const ops = L24.nodes.filter((n) => !n.isPrimitive);
+    const spineX = ops.map((o) => o.x);
+    expect(Math.max(...spineX) - Math.min(...spineX)).toBeLessThan(1e-9);
   });
 });

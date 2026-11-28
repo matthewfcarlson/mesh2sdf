@@ -233,3 +233,69 @@ spread). Proposals dry up once the residual is under about 1 voxel deep, so
 teapot often stops at 5-7 primitives. Each component is still fitted as one
 primitive. Run time is dominated by the all-parameter Adam refines
 (forward/backward of the batch evaluator). Allocation and GC are under 1%.
+
+
+### Status: large primitive budgets (12-32), mirror symmetry
+
+Before, `fitMesh` stopped at 4-9 primitives on suzanne whatever the budget:
+the budget-scaled acceptance asked for an 8-10% drop per primitive when
+the budget was large, and the region proposals dried up once the residual
+was thinner than a voxel. Now the beam search only grows the first
+`searchPrimitives` (the whole budget up to 8, else 3), and a greedy
+extension fills the rest:
+
+- **Residual-peak proposals** (`proposeFromPeaks`): every local maximum
+  of the missing-material score min(-ref, model - ref) (or the excess score
+  for SUBTRACT) seeds a sphere, an axis box, a rod and a disk. Thin residuals
+  still produce seeds. Regions use up to 6 components of 4+ voxels.
+- **Mirror symmetry** (`src/fit/symmetry.ts`, `symmetry: 'auto' | 'none' | axis`):
+  the field is compared with its reflection across x/y/z planes near the
+  volume centre. Suzanne is exactly symmetric about x = -2.494, the volume
+  centre (0.000 voxel RMS mismatch). Teapot is symmetric about z, and bunny
+  is not (2.5 voxels). Off-plane proposals are also fitted as mirrored pairs
+  with tied parameters: min(P(p), P(Mp)) on the samples and their reflections.
+  This needs no new opcode. The mirror image is another translate(rotate(prim))
+  with R' = L R diag(-1,1,1), and the pair becomes two consecutive links.
+  Pairs are ranked by gain per primitive x `pairBias` (1.3).
+- **Acceptance**: the best of the top 3 frozen fits (after an all-parameter
+  refine) is kept if the loss drops by more than `extendGain` (0.3%) per
+  primitive. If none of them passes, the next 3 are tried, then the next 3.
+- **Smooth mode** (`extendSmooth`, default [0, 1]): the extension runs twice
+  from the search result. One run is a hard chain with frozen-clamp
+  insertions (at the end, or before the first SUBTRACT). The other smooths
+  the tree first and appends SMOOTH_UNION / SMOOTH_SUBTRACT links
+  (`fitAppended`: exact gradient of the blend, also for mirrored pairs).
+  The better finished tree is kept.
+
+Suzanne, weighted RMS / near-surface RMS / near max / two-sided surface
+max ("Hausdorff-like": max |model| on the reference surface and max |ref|
+on the model surface), all in fit-grid voxels, sampling seed 1. Times are
+single-process wall times in Node.
+
+| grid | budget | HEAD (prims used) | new |
+|---|---|---|---|
+| 32^3 | 8  | 0.371 / 0.348 / 2.11 / 1.80 (8) | same (search only) |
+| 32^3 | 12 | 0.362 / 0.333 / 2.07 / 1.69 (9) | 0.288 / 0.334 / 1.42 / 1.61 |
+| 32^3 | 16 | 0.362 (9) | 0.242 / 0.282 / 1.38 / 1.50 |
+| 32^3 | 20 | - | 0.220 / 0.256 / 1.55 / 1.53 |
+| 32^3 | 24 | 0.520 / 0.547 / 1.96 / 2.21 (4) | 0.187 / 0.215 / 0.93 / 1.31, 28 s |
+| 48^3 | 12 | 0.428 / 0.477 / 2.75 / 2.56 (9) | 0.397 / 0.464 / 2.61 / 2.28 |
+| 48^3 | 16 | 0.446 / 0.507 / 2.72 / 2.66 (8) | 0.344 / 0.397 / 2.45 / 2.50 |
+| 48^3 | 20 | - | 0.316 / 0.351 / 1.63 / 2.28 |
+| 48^3 | 24 | 0.446 (8) | 0.294 / 0.350 / 2.28 / 2.30, 58 s |
+
+Over 6 sampling seeds at 32^3 with 24 primitives, the weighted RMS is
+0.189 +- 0.005 in smooth mode and 0.212 +- 0.02 for the hard chain. Bunny
+at 32^3 with 24 primitives gives 0.254 (HEAD with 8: 0.50). Teapot stops at
+about 15 primitives (0.216), because nothing gains 0.3% beyond that.
+
+Tried, not kept: a longer beam search before the extension (8 search
+primitives: 0.26 vs 0.21 at 24); mirrored sample sets for the refines (no
+gain); swap moves (drop the cheapest link, refill: about -0.001); replace
+passes during the extension; multiple extension starts from distinct search
+results; and a coarse-to-fine schedule (`coarseToFine`, opt-in), which fits
+75% of the budget at 24^3 and continues at 48^3: about 25% faster, equal
+quality within the seed noise. The search depth, smooth mode and pair
+ranking matter most. The 48^3 results are no better than the 32^3 results
+in world units, so the limit there is still the proposals, not the
+resolution.

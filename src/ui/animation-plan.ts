@@ -91,6 +91,19 @@ export function planAnimation(settings: AnimationSettings, stepCount: number, st
   };
 }
 
+/**
+ * Per-primitive timing for a build of `stepCount` primitives: the defaults
+ * up to 8 primitives, then shorter steps so the build-up stays around
+ * 12 s (24 primitives: 0.4 s grow + 0.1 s hold each).
+ */
+export function suggestedTiming(stepCount: number): Pick<AnimationSettings, 'secondsPerPrimitive' | 'holdSeconds'> {
+  const D = DEFAULT_ANIMATION_SETTINGS;
+  if (stepCount <= 8) return { secondsPerPrimitive: D.secondsPerPrimitive, holdSeconds: D.holdSeconds };
+  const perStep = Math.max(0.35, 12 / stepCount);
+  const hold = Math.round(0.2 * perStep * 20) / 20;
+  return { secondsPerPrimitive: Math.round((perStep - hold) * 20) / 20, holdSeconds: hold };
+}
+
 /** Primitive to highlight for a frame: the newest one, except in the final hold (fully built). */
 export function newestHighlight(frame: SequenceFrame, stepCount: number, enabled: boolean): number | null {
   if (!enabled || stepCount <= 0) return null;

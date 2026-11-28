@@ -17,7 +17,12 @@ export interface FitSettings {
   primitives?: PrimitiveKind[];
   /** Structure-proposal generators (fitMesh `generators`); default all */
   generators?: ProposalGenerator[];
+  /** Mirror symmetry for paired proposals (fitMesh `symmetry`); default 'auto' */
+  symmetry?: FitSymmetry;
 }
+
+export type FitSymmetry = 'auto' | 'none' | 'x' | 'y' | 'z';
+const SYMMETRY_VALUES: readonly FitSymmetry[] = ['auto', 'none', 'x', 'y', 'z'];
 
 export interface ResolvedFitSettings {
   maxPrimitives: number;
@@ -25,19 +30,23 @@ export interface ResolvedFitSettings {
   maxFitResolution: number;
   primitives?: PrimitiveKind[];
   generators?: ProposalGenerator[];
+  symmetry: FitSymmetry;
 }
 
-export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 4, targetVoxels: 0.1, maxFitResolution: 32 } as const;
+export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto' } as const;
+/** Upper bound of the primitive budget (left-deep trees keep the stacks at 2 entries at any size). */
+export const MAX_FIT_PRIMITIVES = 32;
 
 export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
   const num = (v: number | undefined, d: number, min: number, max: number) =>
     v !== undefined && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : d;
   return {
-    maxPrimitives: Math.round(num(s.maxPrimitives, DEFAULT_FIT_SETTINGS.maxPrimitives, 1, 12)),
+    maxPrimitives: Math.round(num(s.maxPrimitives, DEFAULT_FIT_SETTINGS.maxPrimitives, 1, MAX_FIT_PRIMITIVES)),
     targetVoxels: num(s.targetVoxels, DEFAULT_FIT_SETTINGS.targetVoxels, 0.001, 10),
     maxFitResolution: Math.round(num(s.maxFitResolution, DEFAULT_FIT_SETTINGS.maxFitResolution, 8, 64)),
     primitives: s.primitives,
     generators: s.generators,
+    symmetry: SYMMETRY_VALUES.includes(s.symmetry as FitSymmetry) ? (s.symmetry as FitSymmetry) : DEFAULT_FIT_SETTINGS.symmetry,
   };
 }
 
@@ -99,6 +108,12 @@ export function describeProgressEvent(e: FitProgressEvent, voxelSize: number): s
         (Number.isFinite(e.bestLoss) ? ` (best RMS ${vox(e.bestLoss)} vox)` : '');
     case 'candidate':
       return `depth ${e.depth}: ${e.accepted ? 'accepted' : 'rejected'} ${e.op} ${e.kind}, RMS ${vox(e.loss)} vox`;
+    case 'stage':
+      return e.message;
+    case 'extend':
+      return e.added
+        ? `extend: added ${e.kind} -> ${e.primitives} primitives, RMS ${vox(e.loss)} vox`
+        : `extend: no further gain at ${e.primitives} primitives (RMS ${vox(e.loss)} vox)`;
     case 'done':
       return `done: ${e.primitives} primitive${e.primitives === 1 ? '' : 's'}, RMS ${vox(e.loss)} vox`;
   }

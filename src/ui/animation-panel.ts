@@ -8,7 +8,7 @@ import { RaymarchView } from '../viz';
 import { captureFramesPNG, downloadBlob, frameName, pickVideoMimeType, recordCanvas, zipFrames } from '../viz/recorder';
 import {
   DEFAULT_ANIMATION_SETTINGS, formatDuration, outputFilename, parseResolution, planAnimation, resolveAnimationSettings,
-  type AnimationSettings,
+  suggestedTiming, type AnimationSettings,
 } from './animation-plan';
 import { makeFrameApplier, type FitView } from './fit-view';
 
@@ -53,6 +53,9 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
   let lastTick = 0;
   let recording: AbortController | null = null;
   let lastVideo: Blob | null = null;
+  // Timing follows the primitive count until the user edits it.
+  let timingEdited = false;
+  for (const i of [el.seconds, el.hold]) i.addEventListener('input', () => { timingEdited = true; });
 
   const readSettings = (): AnimationSettings => {
     const r = parseResolution(el.res.value);
@@ -228,6 +231,11 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       if (target) target.onUserInteract = null;
       target = fv;
       lastVideo = null;
+      if (fv && !timingEdited) {
+        const t = suggestedTiming(fv.stepCount);
+        el.seconds.value = String(t.secondsPerPrimitive);
+        el.hold.value = String(t.holdSeconds);
+      }
       if (!fv) el.status.textContent = '';
       refresh();
     },

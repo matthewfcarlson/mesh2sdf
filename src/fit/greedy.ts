@@ -21,8 +21,14 @@
  *     keep the best `beamWidth` partial solutions (beam search), grow them
  *       from their conservative trees, return the best full refine
  *
+ *   the search grows `searchPrimitives` (all of a budget up to 8, else 3);
  *   then, on the best tree (full sample set; the search uses sparser
  *   `searchSampling`, optionally restarted with other seeds):
+ *     greedy extension up to maxPrimitives (`extendGain`): proposals from
+ *       residual peaks (proposeFromPeaks) and regions, also as mirrored
+ *       pairs when the field has a mirror plane (symmetry.ts), fitted against
+ *       the frozen tree; run as a hard chain and in smooth mode
+ *       (`extendSmooth`), the better finished tree is kept
  *     replace pass: re-fit each primitive against the frozen rest, from
  *       itself and from fresh proposals on what the rest gets wrong
  *     smooth refinement: UNION -> SMOOTH_UNION, SUBTRACT -> SMOOTH_SUBTRACT
@@ -39,12 +45,14 @@ import { encodeRPN, type EncodedRPN } from '../rpn/encode';
 import {
   box, cylinder, rotate, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
-import { appendBounds, chainToTree, evaluateNode, fitFrozen, frozenBounds, treeToChain } from './chain';
+import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain } from './chain';
 import { parameterize } from './params';
 import { BatchEvaluator, compileProgram } from './program';
+import { downsampleField } from './downsample';
 import { makeObjective, refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
-import { ALL_GENERATORS, proposeFromRegions, type ProposalGenerator } from './proposals';
+import { ALL_GENERATORS, proposeFromPeaks, proposeFromRegions, type ProposalGenerator } from './proposals';
+import { detectSymmetry, fitFrozenMirrored, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
 import { gridPoints, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
 
 export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
@@ -71,6 +79,21 @@ export type FitProgressEvent =
       accepted: boolean;
       /** Candidates proposed at this expansion */
       proposed: number;
+    }
+  | {
+      /** Greedy extension step (after the beam search) */
+      type: 'extend';
+      primitives: number;
+      loss: number;
+      /** Primitives added by this step (2 for a mirrored pair, 0 if it stopped) */
+      added: number;
+      kind: string;
+    }
+  | {
+      /** A phase of the fit started (extension, replace pass, smoothing, polish) */
+      type: 'stage';
+      stage: 'extend' | 'replace' | 'smooth' | 'polish';
+      message: string;
     }
   | { type: 'done'; loss: number; primitives: number };
 
@@ -173,6 +196,59 @@ export interface FitOptions {
   searchSampling?: SampleOptions;
   /** Independent structure searches with differently seeded search samples; the best is kept. Default 1 */
   searchRestarts?: number;
+  /**
+   * Primitives grown by the beam search; the rest of the budget is filled by
+   * the greedy extension (see `extendGain`). Default maxPrimitives up to 8,
+   * else 3: with a large budget a short search plus the extension does
+   * better than a deep beam search (suzanne, 24 primitives: weighted RMS
+   * 0.26 -> 0.22 voxel).
+   */
+  searchPrimitives?: number;
+  /**
+   * Greedy extension after the search, while the budget lasts: each step
+   * proposes primitives (and mirrored pairs) from what the current tree gets
+   * wrong, fits them against the frozen tree at the end of the chain or
+   * before its first SUBTRACT, full-refines the best `extendWidth`, and
+   * accepts the best gain per primitive if the loss drops by more than this
+   * fraction. Default 0.003; 0 disables the extension.
+   */
+  extendGain?: number;
+  /**
+   * Extension modes, each run from the search result (the best finished
+   * tree is kept): 0 = hard chain with insertions (smoothed afterwards);
+   * k > 0 = smooth mode, where the tree is smoothed first (see
+   * `smoothUnion`) and candidates are appended as SMOOTH_UNION /
+   * SMOOTH_SUBTRACT with blend width k voxels (refined later).
+   * Default [0, 1] (both; doubles the extension time).
+   */
+  extendSmooth?: number | number[];
+  /** Candidates per extension step given a full refine; default 3 */
+  extendWidth?: number;
+  /**
+   * Multiplier on a mirrored pair's gain per primitive when ranking extension
+   * candidates: pairs keep symmetric parts symmetric; default 1.3
+   */
+  pairBias?: number;
+  /**
+   * Mirror symmetry used by the extension: 'auto' (default) detects a plane
+   * (symmetry.ts) and proposes off-plane primitives also as mirrored pairs
+   * with tied parameters; 'none' disables; 'x' / 'y' / 'z' forces a plane
+   * through the volume centre.
+   */
+  symmetry?: 'auto' | 'none' | 'x' | 'y' | 'z';
+  /**
+   * Start from this left-deep UNION / SUBTRACT tree instead of running the
+   * beam search (refined, then extended up to maxPrimitives).
+   */
+  initialTree?: SdfNode;
+  /** History reported for `initialTree` */
+  initialHistory?: FitStep[];
+  /**
+   * Coarse-to-fine: on fields of resolution >= 32 (even), first fit this
+   * fraction of the primitive budget on the 2x box-downsampled field, then
+   * refine that tree on the full field and extend it there. Default 0 (off).
+   */
+  coarseToFine?: number;
   /** Called synchronously as the search progresses */
   onProgress?: (event: FitProgressEvent) => void;
 }
@@ -358,9 +434,20 @@ export function evaluateTreeOnField(tree: SdfNode, field: ReferenceField, points
  * Returns the tree, its RPN encoding, the losses and the step history.
  */
 export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitResult {
+  const c2f = options.coarseToFine ?? 0;
+  if (c2f > 0 && !options.initialTree && field.resolution >= 32 && field.resolution % 2 === 0 && (options.maxPrimitives ?? 4) > 1) {
+    const ds = downsampleField(field.data, field.resolution, 2);
+    const coarse = fitMesh({ data: ds.data, resolution: ds.resolution, bounds: field.bounds }, {
+      ...options, coarseToFine: 0, sampling: { ...options.sampling, band: undefined },
+      maxPrimitives: Math.max(1, Math.round(c2f * (options.maxPrimitives ?? 4))),
+      smoothUnion: false, replacePasses: 0, restarts: 0,
+    });
+    return fitMesh(field, { ...options, coarseToFine: 0, initialTree: coarse.tree, initialHistory: coarse.history });
+  }
   const vs = voxelSizeOf(field);
   const extent = field.bounds.max.x - field.bounds.min.x;
   const maxPrims = options.maxPrimitives ?? 4;
+  const searchPrims = Math.max(1, Math.min(maxPrims, options.searchPrimitives ?? (maxPrims > 8 ? 3 : maxPrims)));
   const kinds = options.primitives ?? ['sphere', 'box', 'cylinder', 'torus', 'plane'];
   const generators = options.generators ?? ALL_GENERATORS;
   const refNormals = generators.length ? referenceNormals(field) : null;
@@ -392,7 +479,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   const refineStart = options.refineStart ?? 'both';
   const lossShape = (options.occupancyWeight ?? 1) !== 1 ? { signMismatch: options.occupancyWeight } : {};
   const requiredDrop = (prims: number) =>
-    options.acceptance !== 'relative' ? (minImp * (maxPrims - prims + 1)) / maxPrims : minImp;
+    options.acceptance !== 'relative' ? (minImp * (searchPrims - prims + 1)) / searchPrims : minImp;
 
   // `res` is the all-parameter (symmetric loss) refine used for ranking and
   // output; `grow` is the conservative tree that later primitives build on.
@@ -592,6 +679,141 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
     return r.loss < cur.loss ? r : cur;
   };
 
+  // Smooth-union refinement: every UNION becomes SMOOTH_UNION(k) (and
+  // SUBTRACT SMOOTH_SUBTRACT); k is a (log) parameter refined with the rest,
+  // tried from a few starting widths; kept if better.
+  const smoothKs = options.smoothUnion === false ? [] : options.smoothUnion === true || options.smoothUnion === undefined ? [0.5, 1.5] : options.smoothUnion;
+  const smoothSub = options.smoothSubtract ?? true;
+  const smoothRefine = (cur: RefineResult): RefineResult => {
+    const hasU = countOps(cur.tree, 'union') > 0, hasS = smoothSub && countOps(cur.tree, 'subtract') > 0;
+    if (!smoothKs.length || !(hasU || hasS)) return cur;
+    let best = cur;
+    for (const kv of smoothKs) {
+      const tree = toSmooth(cur.tree, hasU ? kv * vs : 0, hasS ? kv * vs : 0);
+      const r = refine(tree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
+      if (r.loss < best.loss) best = r;
+    }
+    return best;
+  };
+
+  // Mirror plane for paired proposals in the extension.
+  const symOpt = options.symmetry ?? 'auto';
+  const mirror: MirrorPlane | null = symOpt === 'none' ? null
+    : symOpt === 'auto' ? detectSymmetry(field)
+    : (() => {
+        const axis = ({ x: 0, y: 1, z: 2 } as const)[symOpt];
+        const b = field.bounds;
+        return { axis, center: ([b.min.x + b.max.x, b.min.y + b.max.y, b.min.z + b.max.z][axis]) / 2 };
+      })();
+
+  /**
+   * Greedy extension of a left-deep chain up to maxPrims (see `extendGain`).
+   * Candidates are fitted against the frozen chain on the search samples,
+   * ranked by loss drop per primitive, and the best `extendWidth` get an
+   * all-parameter refine on the full samples. Off-plane proposals are also
+   * tried as mirrored pairs (fitFrozenMirrored) when a mirror plane is known.
+   */
+  const extendGreedy = (start: RefineResult, hist: FitStep[], limit = maxPrims, smoothK = 0): { res: RefineResult; history: FitStep[] } => {
+    const k0 = smoothK * vs;
+    // Smooth mode: smooth the start, then append smooth links (no chain needed).
+    let cur = k0 > 0 ? smoothRefine(start) : start;
+    const history = [...hist];
+    const iterations = options.candidateIterations ?? 60;
+    const width = Math.max(1, options.extendWidth ?? 3);
+    const pairBias = options.pairBias ?? 1.3;
+    const regionOpts = { generators, kinds, maxComponents: Math.max(6, options.maxComponents ?? 3), minComponentSize: 4 };
+    const peakKinds = kinds.filter((k) => k === 'sphere' || k === 'box' || k === 'cylinder');
+    for (;;) {
+      // Hard chains take insertions anywhere (frozen clamp bounds); other trees appends only.
+      const chain = k0 > 0 ? null : treeToChain(cur.tree);
+      const n = countPrimitives(cur.tree);
+      if (n >= limit || cur.distanceLoss <= target) break;
+      const baseVals = chain ? null : evaluateNode(cur.tree, ss);
+      const reflected = mirror ? withReflections(ss, mirror) : undefined;
+      const model = evaluateTreeOnField(cur.tree, field, points);
+      const ops: ('union' | 'subtract')[] = options.allowSubtract === false ? ['union'] : ['union', 'subtract'];
+      const props: { op: 'union' | 'subtract'; kind: string; node: SdfNode }[] = [];
+      const half = mirror ? { axis: mirror.axis, center: mirror.center } : undefined;
+      for (const op of ops) {
+        props.push(...proposeCandidates(field, model, op, kinds));
+        if (refNormals) props.push(...proposeFromRegions(field, refNormals, model, op, regionOpts));
+        props.push(...proposeFromPeaks(field, model, op, { kinds: peakKinds, halfSpace: half }));
+      }
+      // Frozen values of each link on the search samples, and insertion points:
+      // the end, and (UNION only) before the first SUBTRACT so cavities stay cut.
+      const vals = chain ? chain.map((l) => evaluateNode(l.node, ss)) : [];
+      const firstSub = chain ? chain.findIndex((l, k) => k > 0 && l.op === 'subtract') : -1;
+      const baseLoss = makeObjective(parameterize(cur.tree).param, ss).distanceLoss(parameterize(cur.tree).raw);
+      const boundsAt = (k: number, op: 'union' | 'subtract') => {
+        if (!chain) throw new Error('unreachable');
+        const c2 = [...chain.slice(0, k), { op, node: chain[0].node }, ...chain.slice(k)];
+        const v2 = [...vals.slice(0, k), vals[0], ...vals.slice(k)];
+        return frozenBounds(c2, v2, k, op);
+      };
+      type Fit = { op: 'union' | 'subtract'; kind: string; nodes: SdfNode[]; at: number; loss: number; gain: number };
+      const fits: Fit[] = [];
+      const room = limit - n;
+      const boundsCache = new Map<string, ReturnType<typeof boundsAt>>();
+      const bnd = (k: number, op: 'union' | 'subtract') => {
+        const key = `${k}${op}`;
+        let b = boundsCache.get(key);
+        if (!b) boundsCache.set(key, (b = boundsAt(k, op)));
+        return b;
+      };
+      let bestGain = 0;
+      for (const p of props) {
+        if (p.node.type === 'plane' && mirror) continue; // a plane's mirror is another cut; keep cuts to the search
+        const at = [chain ? chain.length : -1];
+        if (p.op === 'union' && firstSub > 0) at.push(firstSub);
+        const off = mirror ? Math.abs(offsetFromPlane(p.node, mirror)) : 0;
+        const variants: ('single' | 'pair')[] = ['single'];
+        if (mirror && room >= 2 && off > vs && Number.isFinite(off)) variants.push('pair');
+        for (const k of at) {
+          for (const v of variants) {
+            const nprim = v === 'pair' ? 2 : 1;
+            // abandon fits that cannot beat half of the best gain per primitive so far
+            const abort = (it: number, L: number) => it === EARLY_REJECT_ITERATION && (baseLoss - L) / nprim < 0.5 * bestGain;
+            const fo = { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3, abort };
+            const r = !chain
+              ? fitAppended(p.node, ss, baseVals, p.op, k0, fo, v === 'pair' ? reflected : undefined)
+              : v === 'pair'
+                ? fitFrozenMirrored(p.node, ss, bnd(k, p.op), mirror!, fo)
+                : fitFrozen(p.node, ss, bnd(k, p.op), fo);
+            const gain = ((baseLoss - r.loss) / nprim) * (v === 'pair' ? pairBias : 1);
+            if (gain > bestGain) bestGain = gain;
+            if (gain > 0) fits.push({ op: p.op, kind: `${p.kind}${v === 'pair' ? ':pair' : ''}`, nodes: v === 'pair' ? [r.node, mirrorNode(r.node, mirror!)] : [r.node], at: k, loss: r.loss, gain });
+          }
+        }
+      }
+      fits.sort((a, b) => b.gain - a.gain);
+      let pick: { res: RefineResult; fit: Fit; gain: number } | null = null;
+      // Refine the best `width` by frozen gain; if none passes, try the next ones (up to 3 rounds).
+      for (let fi = 0; fi < Math.min(fits.length, 3 * width) && !(pick && fi % width === 0); fi++) {
+        const f = fits[fi];
+        const links = f.nodes.map((node) => ({ op: f.op, node }));
+        const tree = chain
+          ? chainToTree([...chain.slice(0, f.at), ...links, ...chain.slice(f.at)])
+          : f.nodes.reduce((t, node) => f.op === 'union'
+            ? (k0 > 0 ? smoothUnion(t, node, k0) : union(t, node))
+            : (k0 > 0 ? smoothSubtract(t, node, k0) : subtract(t, node)), cur.tree);
+        const r = refine(tree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
+        const gain = (cur.loss - r.loss) / f.nodes.length;
+        if (r.loss < cur.loss * (1 - extendGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+      }
+      if (!pick) {
+        emit({ type: 'extend', primitives: n, loss: cur.distanceLoss, added: 0, kind: '' });
+        break;
+      }
+      cur = pick.res;
+      const added = pick.fit.nodes.length;
+      for (let i = 0; i < added; i++) {
+        history.push({ primitives: n + i + 1, op: pick.fit.op, kind: pick.fit.kind, candidateLoss: pick.fit.loss, loss: cur.loss, accepted: true });
+      }
+      emit({ type: 'extend', primitives: n + added, loss: cur.distanceLoss, added, kind: `${pick.fit.op} ${pick.fit.kind}` });
+    }
+    return { res: cur, history };
+  };
+
   /** Beam search over left-deep trees (see the file comment). */
   const search = (): { res: RefineResult; history: FitStep[] } => {
     // Every single-primitive start is kept (the best first primitive by its own
@@ -607,10 +829,10 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
         break;
       }
       const next: State[] = [];
-      const growable = states.filter((s) => s.prims < maxPrims);
+      const growable = states.filter((s) => s.prims < searchPrims);
       if (growable.length) emit({ type: 'depth', depth: growable[0].prims + 1, states: growable.length, bestLoss: Math.min(...states.map((s) => s.res.loss)) });
       for (const s of states) {
-        const kids = s.prims < maxPrims ? expand(s) : [];
+        const kids = s.prims < searchPrims ? expand(s) : [];
         if (kids.length) next.push(...kids);
         else finished.push(s);
       }
@@ -631,6 +853,10 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   // Independent searches on differently seeded search samples (the greedy
   // path is sensitive to them); the best after a full-sample refine wins.
   const restarts = Math.max(1, options.searchRestarts ?? 1);
+  // Greedy extension: fill the rest of the budget (see `extendGain`).
+  const extendGain = options.extendGain ?? 0.003;
+  const extendModes = options.extendSmooth === undefined ? [0, 1] : [options.extendSmooth].flat();
+  const passes = options.replacePasses ?? 1;
   let best: { res: RefineResult; history: FitStep[] } | null = null;
   for (let r = 0; r < restarts; r++) {
     if (r > 0) {
@@ -640,33 +866,40 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       states = [];
       finished.length = 0;
     }
-    const out = search();
-    if (ss !== samples) out.res = refine({ param: out.res.param, raw: out.res.raw }, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
-    if (!best || out.res.loss < best.res.loss) best = out;
+    let out: { res: RefineResult; history: FitStep[] };
+    if (options.initialTree) {
+      out = { res: refine(options.initialTree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 }), history: options.initialHistory ?? [] };
+    } else {
+      out = search();
+      if (ss !== samples) out.res = refine({ param: out.res.param, raw: out.res.raw }, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
+    }
+    // Extend in each mode (hard chain / smooth appends), then replace pass
+    // and smoothing; the best finished tree wins.
+    const modes = extendGain > 0 && countPrimitives(out.res.tree) < maxPrims ? extendModes : [null];
+    for (const k of modes) {
+      if (k !== null) {
+        emit({
+          type: 'stage', stage: 'extend',
+          message: `extending ${countPrimitives(out.res.tree)} -> ${maxPrims} primitives (${k > 0 ? `smooth, k ${k} vox` : 'hard chain'}` +
+            `${mirror ? `, mirror ${'xyz'[mirror.axis]} = ${mirror.center.toPrecision(3)}` : ''})`,
+        });
+      }
+      const o = k === null ? { ...out } : extendGreedy(out.res, out.history, maxPrims, k);
+      // Replace moves: re-fit each primitive against the rest of the tree frozen,
+      // starting from fresh proposals on what the rest gets wrong (and from itself).
+      if (passes > 0 && !normalTerm && treeToChain(o.res.tree)) {
+        emit({ type: 'stage', stage: 'replace', message: `replace pass over ${countPrimitives(o.res.tree)} primitives` });
+        o.res = replacePass(o.res, passes);
+      }
+      emit({ type: 'stage', stage: 'smooth', message: 'smooth blend refinement' });
+      o.res = smoothRefine(o.res);
+      if (!best || o.res.loss < best.res.loss) best = o;
+    }
   }
   ({ res: current, history } = best!);
 
-  // Replace moves: re-fit each primitive against the rest of the tree frozen,
-  // starting from fresh proposals on what the rest gets wrong (and from itself).
-  const passes = options.replacePasses ?? 1;
-  if (passes > 0 && !normalTerm) current = replacePass(current, passes);
-
-  // Smooth-union refinement: every UNION becomes SMOOTH_UNION(k); k is a
-  // (log) parameter refined with the rest, tried from a few starting widths.
-  const smoothKs = options.smoothUnion === false ? [] : options.smoothUnion === true || options.smoothUnion === undefined ? [0.5, 1.5] : options.smoothUnion;
-  const smoothSub = options.smoothSubtract ?? true;
-  const hasU = countOps(current.tree, 'union') > 0, hasS = smoothSub && countOps(current.tree, 'subtract') > 0;
-  if (smoothKs.length && (hasU || hasS)) {
-    let best = current;
-    for (const kv of smoothKs) {
-      const tree = toSmooth(current.tree, hasU ? kv * vs : 0, hasS ? kv * vs : 0);
-      const r = refine(tree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
-      if (r.loss < best.loss) best = r;
-    }
-    current = best;
-  }
-
   // Final polish of all parameters with jittered restarts.
+  emit({ type: 'stage', stage: 'polish', message: `final polish (${countPrimitives(current.tree)} primitives)` });
   const polished = refine({ param: current.param, raw: current.raw }, samples, {
     ...common, iterations: options.refineIterations ?? 150, lr: lr * 0.5,
     restarts: options.restarts ?? 2, jitter: 0.02, patience: 30, tolerance: 1e-4,

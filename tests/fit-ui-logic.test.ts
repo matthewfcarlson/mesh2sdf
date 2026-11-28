@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { downsampleFactor, downsampleField } from '../src/fit/downsample';
 import { formatProgram, formatProgramTree, listPrimitives } from '../src/fit/describe';
 import {
-  isWorkerRequest, isWorkerResponse, resolveFitSettings, DEFAULT_FIT_SETTINGS,
+  isWorkerRequest, isWorkerResponse, resolveFitSettings, DEFAULT_FIT_SETTINGS, describeProgressEvent,
 } from '../src/fit/worker-protocol';
 import { sphere, box, union, subtract, translate } from '../src/rpn/tree';
 
@@ -49,8 +49,18 @@ describe('worker protocol', () => {
   it('resolves and clamps settings', () => {
     expect(resolveFitSettings()).toMatchObject(DEFAULT_FIT_SETTINGS);
     expect(resolveFitSettings({ maxPrimitives: 100, maxFitResolution: 1, targetVoxels: NaN })).toMatchObject({
-      maxPrimitives: 12, maxFitResolution: 8, targetVoxels: 0.1,
+      maxPrimitives: 32, maxFitResolution: 8, targetVoxels: 0.1,
     });
+    expect(resolveFitSettings({ maxPrimitives: 24 }).maxPrimitives).toBe(24);
+    expect(resolveFitSettings({ symmetry: 'none' }).symmetry).toBe('none');
+    expect(resolveFitSettings({ symmetry: 'w' as never }).symmetry).toBe('auto');
+  });
+  it('describes extension and stage progress', () => {
+    const vs = 0.1;
+    expect(describeProgressEvent({ type: 'extend', primitives: 6, loss: 0.0004, added: 2, kind: 'union sphere:peak:pair' }, vs))
+      .toBe('extend: added union sphere:peak:pair -> 6 primitives, RMS 0.200 vox');
+    expect(describeProgressEvent({ type: 'extend', primitives: 6, loss: 0.0004, added: 0, kind: '' }, vs)).toMatch(/no further gain at 6/);
+    expect(describeProgressEvent({ type: 'stage', stage: 'polish', message: 'final polish' }, vs)).toBe('final polish');
   });
   it('validates messages', () => {
     const bounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 1, z: 1 } };

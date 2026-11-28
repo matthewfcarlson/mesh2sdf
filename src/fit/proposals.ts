@@ -479,6 +479,115 @@ export function normalClusters(
   return out;
 }
 
+// ---------- residual peaks ----------
+
+export interface PeakOptions {
+  /** Primitive kinds allowed; default sphere, box, cylinder */
+  kinds?: string[];
+  /** Seeds per call (after non-maximum suppression); default 6 */
+  maxSeeds?: number;
+  /** Smallest seed score (voxels); default 0.5 */
+  minScoreVoxels?: number;
+  /** Keep only seeds with coordinate[axis] >= center - half a voxel (one side of a mirror plane) */
+  halfSpace?: { axis: number; center: number };
+}
+
+/**
+ * Multi-scale seeds from local maxima of the residual, not just the deepest
+ * voxel of the largest region. For UNION the score of a voxel inside the
+ * mesh is min(-ref, model - ref) (how much material is missing there, capped
+ * by the room inside the mesh); for SUBTRACT, min(ref, ref - model) outside
+ * it. Every 26-neighbourhood maximum above `minScoreVoxels` seeds a sphere
+ * (radius: the room on that side of the surface), an axis-aligned box from
+ * the region's extent through the seed, and a cylinder along the region's
+ * longest axis. Seeds closer than the larger radius to a better seed are
+ * suppressed. Thin residuals (under a voxel deep) still yield small seeds.
+ */
+export function proposeFromPeaks(
+  field: ReferenceField, model: Float64Array, op: 'union' | 'subtract', options: PeakOptions = {}
+): Proposal[] {
+  const kinds = new Set(options.kinds ?? ['sphere', 'box', 'cylinder']);
+  const ref = field.data, vs = voxelSizeOf(field), r = field.resolution;
+  const minScore = (options.minScoreVoxels ?? 0.5) * vs;
+  const score = new Float64Array(ref.length);
+  for (let j = 0; j < ref.length; j++) {
+    const s = op === 'union' ? Math.min(-ref[j], model[j] - ref[j]) : Math.min(ref[j], ref[j] - model[j]);
+    score[j] = s > 0 ? s : 0;
+  }
+  const seeds: number[] = [];
+  for (let z = 0; z < r; z++)
+    for (let y = 0; y < r; y++)
+      for (let x = 0; x < r; x++) {
+        const j = (z * r + y) * r + x;
+        const s = score[j];
+        if (s < minScore) continue;
+        let isMax = true;
+        for (let dz = -1; dz <= 1 && isMax; dz++)
+          for (let dy = -1; dy <= 1 && isMax; dy++)
+            for (let dx = -1; dx <= 1; dx++) {
+              const X = x + dx, Y = y + dy, Z = z + dz;
+              if ((!dx && !dy && !dz) || X < 0 || Y < 0 || Z < 0 || X >= r || Y >= r || Z >= r) continue;
+              const k = (Z * r + Y) * r + X;
+              // ties: the lower index wins
+              if (score[k] > s || (score[k] === s && k < j)) { isMax = false; break; }
+            }
+        if (isMax) seeds.push(j);
+      }
+  seeds.sort((a, b) => score[b] - score[a]);
+  const hs = options.halfSpace;
+  const kept: { c: V3; rad: number; j: number }[] = [];
+  for (const j of seeds) {
+    if (kept.length >= (options.maxSeeds ?? 6)) break;
+    const c = voxelCenter(field, j);
+    if (hs && c[hs.axis] < hs.center - 0.5 * vs) continue;
+    const rad = Math.abs(ref[j]);
+    if (kept.some((k) => len(sub(k.c, c)) < Math.max(k.rad, rad, 1.5 * vs))) continue;
+    kept.push({ c, rad, j });
+  }
+  const out: Proposal[] = [];
+  const inRegion = (j: number) => score[j] > 0.25 * vs;
+  for (const { c, rad, j } of kept) {
+    if (kinds.has('sphere')) out.push({ op, kind: 'sphere:peak', node: translate(sphere(Math.max(0.5 * vs, rad)), ...c) });
+    // region extent through the seed along each axis
+    const ext = [0, 1, 2].map((a) => {
+      const m = [0, 0];
+      [1, -1].forEach((dir, k) => {
+        const p = [j % r, Math.floor(j / r) % r, Math.floor(j / (r * r))];
+        for (;;) {
+          p[a] += dir;
+          if (p[a] < 0 || p[a] >= r) break;
+          if (!inRegion((p[2] * r + p[1]) * r + p[0])) break;
+          m[k]++;
+        }
+      });
+      return m;
+    });
+    const half = ext.map(([p, m]) => Math.max(0.5 * vs, ((p + m + 1) * vs) / 2));
+    const cs = c.map((v, a) => v + ((ext[a][0] - ext[a][1]) * vs) / 2) as V3;
+    if (kinds.has('box')) out.push({ op, kind: 'box:peak', node: translate(rotate(box(half[0], half[1], half[2]), 0, 0, 0, 1), ...cs) });
+    if (kinds.has('cylinder')) {
+      const a = half.indexOf(Math.max(...half));
+      const axis: V3 = [0, 0, 0];
+      axis[a] = 1;
+      const radius = Math.max(0.5 * vs, Math.min(...half.filter((_, k) => k !== a)));
+      const t = [...c] as V3;
+      t[a] = cs[a];
+      out.push({ op, kind: 'cylinder:peak', node: orientedCylinder(t, axis, radius, half[a]) });
+      // a disk across the thinnest axis (flat features such as ears)
+      const s = half.indexOf(Math.min(...half));
+      if (s !== a) {
+        const dAxis: V3 = [0, 0, 0];
+        dAxis[s] = 1;
+        const others = half.filter((_, k) => k !== s);
+        const td = [...c] as V3;
+        td[s] = cs[s];
+        out.push({ op, kind: 'cylinder:peak-disk', node: orientedCylinder(td, dAxis, (others[0] + others[1]) / 2, half[s]) });
+      }
+    }
+  }
+  return out;
+}
+
 // ---------- the proposal driver ----------
 
 /**

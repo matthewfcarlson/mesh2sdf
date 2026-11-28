@@ -19,7 +19,7 @@ import { formatProgram, listPrimitives } from './fit/describe';
 import { FitView, queryFitViewElements } from './ui/fit-view';
 import { createAnimationPanel, type AnimationPanel } from './ui/animation-panel';
 import { setupTabs, type Tabs } from './ui/tabs';
-import { isWorkerResponse, type FitRequest, type FitResultMessage } from './fit/worker-protocol';
+import { isWorkerResponse, type FitRequest, type FitResultMessage, type FitSettings } from './fit/worker-protocol';
 
 // UI Elements
 let canvas: HTMLCanvasElement;
@@ -252,6 +252,7 @@ function handleFit(): void {
           maxPrimitives: parseInt(fitMaxPrims.value, 10),
           targetVoxels: parseFloat(fitTarget.value),
           maxFitResolution: parseInt(fitResSelect.value, 10),
+          symmetry: (document.getElementById('fit-symmetry') as HTMLSelectElement).value as FitSettings['symmetry'],
         },
       };
       worker.postMessage(req, [data.buffer]);

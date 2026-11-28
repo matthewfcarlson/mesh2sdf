@@ -5,6 +5,7 @@
  * `chips` on the node they wrap. Binary ops and primitives become boxes. Positions
  * are box centres; layout is Reingold-Tilford-like (subtrees packed by per-level
  * contours, parents centred over their two children, levels stacked top to bottom).
+ * On the spine of a left-deep chain a parent sits above its left child instead.
  */
 
 import type { SdfNode } from '../rpn/tree';
@@ -179,8 +180,12 @@ export function layoutTree(root: SdfNode, options: LayoutOptions = {}): TreeLayo
     let off = 0;
     const shared = Math.min(ca.r.length, cb.l.length);
     for (let d = 0; d < shared; d++) off = Math.max(off, ca.r[d] - cb.l[d] + o.gapX);
-    // children centres at 0 and off; parent centred between them.
-    const mid = off / 2;
+    // children centres at 0 and off; parent centred between them, except on
+    // the spine of a left-deep chain (left child an op, right child a leaf),
+    // where it sits above its left child: long chains become a vertical
+    // column of ops with their primitives beside them, not a diagonal.
+    const spine = n.children[0].children.length > 0 && n.children[1].children.length === 0;
+    const mid = spine ? 0 : off / 2;
     rel.set(n.children[0], -mid);
     rel.set(n.children[1], off - mid);
     const len = Math.max(ca.l.length, cb.l.length);

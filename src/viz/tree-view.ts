@@ -124,7 +124,8 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
       preserveAspectRatio: 'xMidYMin meet',
     });
     svg.style.width = `max(100%, ${Math.round(layout.width * minScale)}px)`;
-    svg.style.maxWidth = `${Math.round(layout.width * 1.5)}px`;
+    // tall trees (long chains) are not scaled up: they would only scroll further
+    svg.style.maxWidth = `${Math.round(layout.width * (layout.height > 2 * layout.width ? 1 : 1.5))}px`;
     svg.style.aspectRatio = `${layout.width} / ${layout.height}`;
     const edgeG = el('g', {}, svg);
     edgeEls = layout.edges.map((e) => ({

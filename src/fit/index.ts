@@ -6,3 +6,4 @@ export * from './greedy';
 export * from './normal-loss';
 export * from './proposals';
 export * from './chain';
+export * from './symmetry';

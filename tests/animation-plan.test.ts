@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ANIMATION_SETTINGS, MAX_FRAMES, clampVisibleCount, formatStepLabel, newestHighlight, outputFilename,
-  parseResolution, planAnimation, resolveAnimationSettings,
+  parseResolution, planAnimation, resolveAnimationSettings, suggestedTiming,
 } from '../src/ui/animation-plan';
 
 describe('animation plan', () => {
@@ -63,5 +63,21 @@ describe('animation plan', () => {
     expect(formatStepLabel(1, 1)).toBe('Showing first 1 of 1 primitive');
     expect(formatStepLabel(2, 6)).toBe('Showing first 2 of 6 primitives');
     expect(outputFilename('a', 'webm', { width: 640, height: 360, fps: 24 })).toBe('a-640x360-24fps.webm');
+  });
+
+  it('shortens per-primitive timing for large builds', () => {
+    expect(suggestedTiming(4)).toEqual({ secondsPerPrimitive: 1, holdSeconds: 0.3 });
+    let last = Infinity;
+    for (const n of [12, 16, 24, 32]) {
+      const t = suggestedTiming(n);
+      const build = n * (t.secondsPerPrimitive + t.holdSeconds);
+      expect(build).toBeGreaterThan(9);
+      expect(build).toBeLessThan(16);
+      expect(t.secondsPerPrimitive).toBeLessThan(last);
+      last = t.secondsPerPrimitive;
+      const plan = planAnimation(resolveAnimationSettings({ ...t }), n);
+      expect(plan.tooLong).toBe(false);
+      expect(plan.duration).toBeLessThan(20);
+    }
   });
 });

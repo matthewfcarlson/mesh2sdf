@@ -30,6 +30,7 @@ self.onmessage = (ev: MessageEvent) => {
         targetLoss: (s.targetVoxels * vs) ** 2,
         primitives: s.primitives,
         generators: s.generators,
+        symmetry: s.symmetry,
         onProgress: (event) => post({ type: 'progress', message: describeProgressEvent(event, vs), event }),
       }
     );

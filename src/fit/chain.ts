@@ -150,3 +150,66 @@ export function fitFrozen(node: SdfNode, samples: SampleSet, bounds: FrozenBound
   });
   return { node: decode(param, res.x), param, raw: res.x, loss: res.loss };
 }
+
+/**
+ * Fit a node appended to a frozen tree with values `base` on the samples:
+ * final = op(base, node) for op UNION / SUBTRACT, smooth with blend width
+ * k > 0 (SMOOTH_UNION / SMOOTH_SUBTRACT, src/rpn/math.ts). With `reflect`
+ * (the samples' reflections, see symmetry.ts withReflections) the node and
+ * its mirror image act together as min(node(p), node(Mp)) (a mirrored pair
+ * with tied parameters; for smooth ops this approximates two consecutive
+ * links, exact when the two halves do not overlap within k).
+ */
+export function fitAppended(
+  node: SdfNode, samples: SampleSet, base: Float64Array | null, op: 'union' | 'subtract', k: number,
+  options: FrozenFitOptions = {}, reflect?: PointSet
+): FrozenFitResult {
+  const { param, raw } = parameterize(node);
+  const f = appendedObjective(param, samples, base, op, k, options.asymmetry, reflect);
+  const stepScale = stepScaleFor(param, options.lengthScale ?? 1);
+  const res = adam(f, normalizeRaw(param, raw), {
+    iterations: options.iterations ?? 60, lr: options.lr ?? 0.02, stepScale,
+    project: (x) => void normalizeRaw(param, x), patience: options.patience, tolerance: options.tolerance,
+    abort: options.abort,
+  });
+  return { node: decode(param, res.x), param, raw: res.x, loss: res.loss };
+}
+
+/** Objective (loss, gradient into g) of fitAppended. */
+export function appendedObjective(
+  param: Parameterization, samples: SampleSet, base: Float64Array | null, op: 'union' | 'subtract', k: number,
+  asymmetry?: LossAsymmetry, reflect?: PointSet
+): (x: Float64Array, g: Float64Array) => number {
+  const n = samples.x.length;
+  const pts = reflect ?? samples;
+  const ev = new BatchEvaluator(compileProgram(param), pts);
+  const d = new Float64Array(n), dd = new Float64Array(n), seed = new Float64Array(n), seedAll = new Float64Array(pts.x.length);
+  const pick = new Int32Array(n);
+  const f = (x: Float64Array, g: Float64Array): number => {
+    const c = ev.forward(x);
+    for (let i = 0; i < n; i++) {
+      const j = reflect && c[n + i] < c[i] ? n + i : i;
+      pick[i] = j;
+      const b = c[j];
+      if (!base) { d[i] = b; dd[i] = 1; continue; }
+      const a = base[i];
+      if (op === 'union') {
+        if (k > 0) {
+          const h = Math.max(k - Math.abs(a - b), 0) / k;
+          d[i] = Math.min(a, b) - (h * h * k) / 4;
+          dd[i] = b < a ? 1 - h / 2 : h / 2;
+        } else { d[i] = b < a ? b : a; dd[i] = b < a ? 1 : 0; }
+      } else if (k > 0) {
+        const h = Math.max(k - Math.abs(a + b), 0) / k;
+        d[i] = Math.max(a, -b) + (h * h * k) / 4;
+        dd[i] = -(b < -a ? 1 - h / 2 : h / 2);
+      } else { d[i] = -b > a ? -b : a; dd[i] = -b > a ? -1 : 0; }
+    }
+    const L = residualLoss(d, samples.ref, samples.weight, asymmetry, seed);
+    seedAll.fill(0);
+    for (let i = 0; i < n; i++) seedAll[pick[i]] = seed[i] * dd[i];
+    ev.vjp(x, seedAll, g);
+    return L;
+  };
+  return f;
+}
