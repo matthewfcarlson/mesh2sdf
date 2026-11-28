@@ -31,8 +31,17 @@ export const JOB = {
   outOff: 12, histOff: 13, iters: 14, patience: 15,
   neg: 16, pos: 17, clampV: 18, signMis: 19,
   invW: 20, lr0: 21, lrEnd: 22, b1: 23,
-  b2: 24, eps: 25, tol: 26,
+  b2: 24, eps: 25, tol: 26, outerMode: 27,
+  outerOff: 28, outerSign: 29, outerK: 30,
 } as const;
+
+/**
+ * Frozen-outer modes (see GpuJobOuter): the job's program is the free part
+ * only and its value c is combined per sample with precomputed frozen data:
+ * 0 none; 1 clamp: min(max(sign * c, lo), hi); 2 smooth union with a frozen
+ * base: smin(base, c, k); 3 smooth subtract: smax(base, -c, k).
+ */
+export const OUTER_MODE = { none: 0, clamp: 1, smoothUnion: 2, smoothSubtract: 3 } as const;
 
 export const KIND_CODE = { free: 0, log: 1, quat: 2, normal: 3 } as const;
 
@@ -171,6 +180,11 @@ export interface JobLayout {
   outOff: number;
   histOff: number;
   invW: number;
+  /** Frozen-outer mode (OUTER_MODE), offset (vec2 units) into the outer buffer, sign and smooth k */
+  outerMode?: number;
+  outerOff?: number;
+  outerSign?: number;
+  outerK?: number;
 }
 
 /** One Job struct. */
@@ -190,6 +204,8 @@ export function packJob(l: JobLayout, s: JobSettings, out = new ArrayBuffer(JOB_
   f[JOB.invW] = l.invW;
   f[JOB.lr0] = s.lr; f[JOB.lrEnd] = s.lr * s.lrFinalFraction;
   f[JOB.b1] = s.beta1; f[JOB.b2] = s.beta2; f[JOB.eps] = s.eps; f[JOB.tol] = s.tolerance;
+  u[JOB.outerMode] = l.outerMode ?? 0; u[JOB.outerOff] = l.outerOff ?? 0;
+  f[JOB.outerSign] = l.outerSign ?? 1; f[JOB.outerK] = l.outerK ?? 1;
   return out;
 }
 

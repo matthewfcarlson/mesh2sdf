@@ -21,7 +21,7 @@ import { stepScaleFor, type RefineOptions, type RefineResult } from '../fit/opti
 import { makeRng, type SampleSet } from '../fit/samples';
 import type { SdfNode } from '../rpn/tree';
 import {
-  GPU_WG, INSTRUCTION_WORDS, JOB_WORDS, JSTATE_WORDS, PSTATE_WORDS,
+  FLT_BIG, GPU_WG, INSTRUCTION_WORDS, JOB_WORDS, JSTATE_WORDS, OUTER_MODE, PSTATE_WORDS,
   packInstructions, packJob, packJobState, packParamInfo, packParamState, packSamples,
   samplesPerThread, sizeClassFor, specializeAdamShader, specializeEvalShader, unpackJobState,
   type JobSettings, type SizeClass,
@@ -52,6 +52,18 @@ export interface GpuJobOptions {
   asymmetry?: LossAsymmetry;
 }
 
+/**
+ * Frozen rest of a tree around the job's (free) program, per sample of the
+ * job's set (src/fit/chain.ts): 'clamp' gives min(max(sign * c, lo), hi)
+ * (a link of a left-deep UNION / SUBTRACT chain with the other links
+ * frozen, see frozenBounds / appendBounds); 'smoothUnion' / 'smoothSubtract'
+ * give SMOOTH_UNION(base, c, k) / SMOOTH_SUBTRACT(base, c, k) (fitAppended).
+ * Arrays shared by several jobs (same object) are uploaded once.
+ */
+export type GpuJobOuter =
+  | { mode: 'clamp'; sign: 1 | -1; lo: ArrayLike<number>; hi: ArrayLike<number> }
+  | { mode: 'smoothUnion' | 'smoothSubtract'; base: ArrayLike<number>; k: number };
+
 export interface GpuJob {
   param: Parameterization;
   raw: ArrayLike<number>;
@@ -59,6 +71,8 @@ export interface GpuJob {
   samples?: number;
   /** Overrides of the batch options for this job */
   options?: GpuJobOptions;
+  /** Frozen rest of the tree (default none: the program is the whole model) */
+  outer?: GpuJobOuter;
 }
 
 export interface GpuBatchOptions extends GpuJobOptions {
@@ -75,6 +89,12 @@ export interface GpuBatchOptions extends GpuJobOptions {
    * can only lower its best loss.
    */
   abort?: (job: number, iteration: number, loss: number) => boolean;
+  /**
+   * Cross-job early rejection: once every job has run `iteration`, `decide`
+   * gets each job's loss at that iteration (its best loss if it stopped
+   * earlier, NaN if it never got there) and returns the jobs to stop.
+   */
+  batchAbort?: { iteration: number; decide: (losses: Float64Array) => boolean[] };
   /** Approximate thread count per dispatch used to pick samples per thread; default 65536 */
   targetThreads?: number;
 }
@@ -114,6 +134,7 @@ interface Batch {
   partials: GPUBuffer;
   gradOut: GPUBuffer;
   hist: GPUBuffer;
+  outer: GPUBuffer;
   paramOff: number[];
   histOff: number[];
   iters: number[];
@@ -208,6 +229,17 @@ export class GpuRefiner {
     const pinfo = new Uint32Array(Math.max(1, totalParams));
     const jstate = new ArrayBuffer(J * JSTATE_WORDS * 4);
     const paramOff: number[] = [], histOff: number[] = [], iters: number[] = [];
+    // frozen-outer data: one vec2 block per distinct (array, array) pair
+    const outerBlocks: { a: ArrayLike<number>; b: ArrayLike<number> | null; off: number; count: number }[] = [];
+    let outerLen = 0;
+    const outerOffset = (a: ArrayLike<number>, b: ArrayLike<number> | null, count: number) => {
+      const hit = outerBlocks.find((o) => o.a === a && o.b === b && o.count === count);
+      if (hit) return hit.off;
+      if (a.length < count || (b && b.length < count)) throw new Error('GpuRefiner: outer arrays shorter than the sample set');
+      outerBlocks.push({ a, b, off: outerLen, count });
+      outerLen += count;
+      return outerLen - count;
+    };
     let codeOff = 0, pOff = 0, partialOff = 0, outOff = 0, hOff = 0, maxWg = 1;
     jobs.forEach((job, k) => {
       const prog = progs[k];
@@ -226,10 +258,14 @@ export class GpuRefiner {
         iterations: o.iterations, lr: o.lr, lrFinalFraction: o.lrFinalFraction, beta1: o.beta1, beta2: o.beta2,
         eps: o.eps, patience: o.patience, tolerance: o.tolerance, asymmetry: o.asymmetry,
       };
+      const ou = job.outer;
+      const outerFields = !ou ? {} : ou.mode === 'clamp'
+        ? { outerMode: OUTER_MODE.clamp, outerOff: outerOffset(ou.lo, ou.hi, set.count), outerSign: ou.sign }
+        : { outerMode: OUTER_MODE[ou.mode], outerOff: outerOffset(ou.base, null, set.count), outerK: ou.k };
       packJob({
         codeOff, codeLen: prog.code.length, paramOff: pOff, paramCount: prog.param.size, root: prog.root,
         slotCount: prog.slotCount, frameCount: prog.frameCount, partialOff, wgCount, spt,
-        sampleOff: set.offset, sampleCount: set.count, outOff, histOff: hOff, invW: set.invW,
+        sampleOff: set.offset, sampleCount: set.count, outOff, histOff: hOff, invW: set.invW, ...outerFields,
       }, settings, jobBuf, k * JOB_WORDS * 4);
       packJobState(jstate, k * JSTATE_WORDS * 4);
       paramOff.push(pOff); histOff.push(hOff); iters.push(o.iterations);
@@ -239,7 +275,16 @@ export class GpuRefiner {
       outOff += set.count;
       hOff += Math.max(1, o.iterations);
     });
+    const outerData = new Float32Array(Math.max(1, outerLen) * 2);
+    const big = (v: number) => (v > FLT_BIG ? FLT_BIG : v < -FLT_BIG ? -FLT_BIG : v);
+    for (const o of outerBlocks) {
+      for (let i = 0; i < o.count; i++) {
+        outerData[(o.off + i) * 2] = big(o.a[i]);
+        outerData[(o.off + i) * 2 + 1] = o.b ? big(o.b[i]) : 0;
+      }
+    }
     const buffers = {
+      outer: this.buffer(outerData),
       code: this.buffer(code),
       jobs: this.buffer(jobBuf),
       pstate: this.buffer(pstate),
@@ -266,6 +311,7 @@ export class GpuRefiner {
         { binding: 4, resource: { buffer: b.pstate } },
         { binding: 5, resource: { buffer: b.jstate } },
         { binding: 6, resource: { buffer: b.partials } },
+        { binding: 8, resource: { buffer: b.outer } },
       ],
     });
   }
@@ -300,6 +346,7 @@ export class GpuRefiner {
           { binding: 3, resource: { buffer: b.jobs } },
           { binding: 4, resource: { buffer: b.pstate } },
           { binding: 7, resource: { buffer: dist } },
+          { binding: 8, resource: { buffer: b.outer } },
         ],
       });
       const enc = this.device.createCommandEncoder();
@@ -362,8 +409,12 @@ export class GpuRefiner {
       const chunk = every > 0 ? every : total;
       const checked = new Array<number>(b.jobCount).fill(0);
       const jsBytes = b.jobCount * JSTATE_WORDS * 4;
+      // iteration index `it` is evaluated by the (it + 1)-th dispatch pair
+      const ba = options.batchAbort && options.batchAbort.iteration < total - 1 ? options.batchAbort : undefined;
+      let baPending = !!ba;
       for (let done = 0; done < total;) {
-        const n = Math.min(chunk, total - done);
+        let n = Math.min(chunk, total - done);
+        if (baPending && done < ba!.iteration + 1) n = Math.min(n, ba!.iteration + 1 - done);
         const enc = this.device.createCommandEncoder();
         const pass = enc.beginComputePass();
         for (let k = 0; k < n; k++) {
@@ -377,9 +428,26 @@ export class GpuRefiner {
         pass.end();
         this.device.queue.submit([enc.finish()]);
         done += n;
-        if (done >= total || every <= 0) continue;
+        const baNow = baPending && done >= ba!.iteration + 1;
+        if (done >= total || (every <= 0 && !baNow)) continue;
         const js = await this.read(b.jstate, jsBytes);
         const states = Array.from({ length: b.jobCount }, (_, k) => unpackJobState(js, k));
+        if (baNow) {
+          baPending = false;
+          const hist = new Float32Array(await this.read(b.hist, b.totalHist * 4));
+          const it = ba!.iteration;
+          const losses = Float64Array.from(states, (s, k) =>
+            it < b.iters[k] && s.it > it ? hist[b.histOff[k] + it] : s.done || s.it <= it ? (s.best < FLT_BIG ? s.best : NaN) : NaN);
+          const stop = ba!.decide(losses);
+          states.forEach((s, k) => {
+            if (s.done || !stop[k]) return;
+            const u = new Uint32Array(js, k * JSTATE_WORDS * 4, JSTATE_WORDS);
+            u[2] = 1;
+            u[3] = s.it;
+            s.done = true;
+            this.device.queue.writeBuffer(b.jstate, k * JSTATE_WORDS * 4, js, k * JSTATE_WORDS * 4, JSTATE_WORDS * 4);
+          });
+        }
         if (options.abort) {
           const hist = new Float32Array(await this.read(b.hist, b.totalHist * 4));
           states.forEach((s, k) => {

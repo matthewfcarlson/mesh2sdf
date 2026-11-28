@@ -45,14 +45,16 @@ import { encodeRPN, type EncodedRPN } from '../rpn/encode';
 import {
   box, cylinder, rotate, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
-import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain } from './chain';
-import { parameterize } from './params';
+import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain, type FrozenBounds } from './chain';
+import { decode, parameterize } from './params';
+import { annealStructure, treeToLinks, type AnnealOptions, type AnnealProgress } from './anneal';
+import { parallel, runFitCpu, runJobs, type FitGen, type FitJob, type GpuJobOuterSpec, type JobOptions } from './jobs';
 import { BatchEvaluator, compileProgram } from './program';
 import { downsampleField } from './downsample';
 import { makeObjective, refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
 import { ALL_GENERATORS, proposeFromPeaks, proposeFromRegions, type ProposalGenerator } from './proposals';
-import { detectSymmetry, fitFrozenMirrored, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
+import { detectSymmetry, fitFrozenMirrored, mirroredSamples, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
 import { gridPoints, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
 
 export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
@@ -92,9 +94,13 @@ export type FitProgressEvent =
   | {
       /** A phase of the fit started (extension, replace pass, smoothing, polish) */
       type: 'stage';
-      stage: 'extend' | 'replace' | 'smooth' | 'polish';
+      stage: 'extend' | 'replace' | 'smooth' | 'polish' | 'anneal';
       message: string;
     }
+  | ({
+      /** One iteration of the annealing stage (see anneal.ts) */
+      type: 'anneal';
+    } & AnnealProgress)
   | { type: 'done'; loss: number; primitives: number };
 
 export interface FitOptions {
@@ -251,6 +257,18 @@ export interface FitOptions {
   coarseToFine?: number;
   /** Called synchronously as the search progresses */
   onProgress?: (event: FitProgressEvent) => void;
+  /**
+   * 'cpu' (default): fitMesh. 'gpu': batched WebGPU refines, async; call
+   * fitMeshGpu(device, field, options) from src/fit-gpu (fitMesh throws).
+   */
+  backend?: 'cpu' | 'gpu';
+  /**
+   * Opt-in annealing over the tree structure after the greedy result (see
+   * anneal.ts): add / delete / merge / swap op / change kind / reorder /
+   * jitter / mirror-split moves with short refines, Metropolis acceptance on
+   * loss / voxel^2 + lambda * primitives. Default off.
+   */
+  anneal?: AnnealOptions;
 }
 
 export interface FitStep {
@@ -394,6 +412,11 @@ function proposeCandidates(
   return out;
 }
 
+/** Primitive type under a node's transforms. */
+function primitiveKindOf(n: SdfNode): string {
+  return n.type === 'translate' || n.type === 'rotate' || n.type === 'scale' ? primitiveKindOf(n.child) : n.type;
+}
+
 function countPrimitives(n: SdfNode): number {
   switch (n.type) {
     case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': return countPrimitives(n.a) + countPrimitives(n.b);
@@ -430,19 +453,60 @@ export function evaluateTreeOnField(tree: SdfNode, field: ReferenceField, points
 }
 
 /**
- * Fit a primitive CSG tree to a reference distance field.
+ * Fit a primitive CSG tree to a reference distance field (CPU backend).
  * Returns the tree, its RPN encoding, the losses and the step history.
+ * For `backend: 'gpu'` use fitMeshGpu (src/fit-gpu/fit-mesh.ts), which is async.
  */
 export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitResult {
+  if (options.backend === 'gpu') throw new Error("fitMesh: backend 'gpu' is async; use fitMeshGpu(device, field, options)");
+  return runFitCpu(fitMeshCore(field, options, CPU_BACKEND));
+}
+
+/** How the core batches its work (see jobs.ts). */
+export interface FitBackendInfo {
+  /** Merge independent sub-searches (beam states, extension modes) into one batch per round */
+  lockstep: boolean;
+  /** Jobs run on the GPU: mirrored pairs use reflected sample sets, losses are re-scored in f64 at the end */
+  gpu: boolean;
+}
+
+export const CPU_BACKEND: FitBackendInfo = { lockstep: false, gpu: false };
+
+/** Mirror plane used by the extension for `options.symmetry` (null: none). */
+export function resolveMirror(field: ReferenceField, symmetry: FitOptions['symmetry'] = 'auto'): MirrorPlane | null {
+  if (symmetry === 'none') return null;
+  if (symmetry === 'auto') return detectSymmetry(field);
+  const axis = ({ x: 0, y: 1, z: 2 } as const)[symmetry];
+  const b = field.bounds;
+  return { axis, center: ([b.min.x + b.max.x, b.min.y + b.max.y, b.min.z + b.max.z][axis]) / 2 };
+}
+
+/** Clamp bounds as a GPU outer spec. */
+const clampOuter = (b: FrozenBounds): GpuJobOuterSpec => ({ mode: 'clamp', sign: b.sign, lo: b.lo, hi: b.hi });
+
+/** Memoize a lazily computed value. */
+function lazy<T>(f: () => T): () => T {
+  let v: T | undefined, done = false;
+  return () => {
+    if (!done) { v = f(); done = true; }
+    return v as T;
+  };
+}
+
+/**
+ * The fit as a generator of job batches (see jobs.ts): drive it with
+ * runFitCpu (fitMesh) or the GPU driver (fitMeshGpu).
+ */
+export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
   const c2f = options.coarseToFine ?? 0;
   if (c2f > 0 && !options.initialTree && field.resolution >= 32 && field.resolution % 2 === 0 && (options.maxPrimitives ?? 4) > 1) {
     const ds = downsampleField(field.data, field.resolution, 2);
-    const coarse = fitMesh({ data: ds.data, resolution: ds.resolution, bounds: field.bounds }, {
+    const coarse = yield* fitMeshCore({ data: ds.data, resolution: ds.resolution, bounds: field.bounds }, {
       ...options, coarseToFine: 0, sampling: { ...options.sampling, band: undefined },
       maxPrimitives: Math.max(1, Math.round(c2f * (options.maxPrimitives ?? 4))),
       smoothUnion: false, replacePasses: 0, restarts: 0,
-    });
-    return fitMesh(field, { ...options, coarseToFine: 0, initialTree: coarse.tree, initialHistory: coarse.history });
+    }, backend);
+    return yield* fitMeshCore(field, { ...options, coarseToFine: 0, initialTree: coarse.tree, initialHistory: coarse.history }, backend);
   }
   const vs = voxelSizeOf(field);
   const extent = field.bounds.max.x - field.bounds.min.x;
@@ -465,6 +529,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   const nw = options.normalWeight ?? 0, ew = options.eikonalWeight ?? 0;
   let normalTerm: NormalTermOptions | undefined;
   if (nw > 0 || ew > 0) {
+    if (backend.gpu) throw new Error('fitMeshCore: the normal / eikonal term is CPU only');
     if (!samples.nx) attachNormals(samples, referenceNormals(field));
     if (!ss.nx) attachNormals(ss, referenceNormals(field));
     normalTerm = {
@@ -480,6 +545,29 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   const lossShape = (options.occupancyWeight ?? 1) !== 1 ? { signMismatch: options.occupancyWeight } : {};
   const requiredDrop = (prims: number) =>
     options.acceptance !== 'relative' ? (minImp * (searchPrims - prims + 1)) / searchPrims : minImp;
+  const refineIters = options.refineIterations ?? 150;
+  const candIters = options.candidateIterations ?? 60;
+  /** Job options of an all-parameter refine (`iterations` refineIterations). */
+  const fullJobOpts = (extra: Partial<JobOptions> = {}): JobOptions =>
+    ({ iterations: refineIters, lr, lengthScale: extent, patience: 30, tolerance: 1e-4, ...extra });
+  /** An all-parameter refine job (CPU: refine(start, set, {...common, ...cpuExtra})). */
+  const fullJob = (
+    start: SdfNode | { param: RefineResult['param']; raw: Float64Array }, set: SampleSet, extra: Partial<JobOptions> & { normalTerm?: NormalTermOptions } = {}
+  ): FitJob => {
+    const tree = 'type' in start ? start : decode(start.param, start.raw);
+    const { normalTerm: nt, ...jobExtra } = extra;
+    return {
+      kind: 'full', tree, start: 'type' in start ? undefined : start, samples: set, opts: fullJobOpts(jobExtra),
+      cpu: () => {
+        const r = refine(start, set, { ...common, ...(nt !== undefined ? { normalTerm: nt } : {}), iterations: refineIters, patience: 30, tolerance: 1e-4, ...jobExtra });
+        return { loss: r.loss, nodes: [r.tree], res: r };
+      },
+    };
+  };
+  function* refineOne(start: Parameters<typeof fullJob>[0], set: SampleSet, extra: Parameters<typeof fullJob>[2] = {}): FitGen<RefineResult> {
+    const [r] = yield* runJobs([fullJob(start, set, extra)]);
+    return r.res!;
+  }
 
   // `res` is the all-parameter (symmetric loss) refine used for ranking and
   // output; `grow` is the conservative tree that later primitives build on.
@@ -535,7 +623,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
    * the region generators look at what the full refine (`res`) still gets
    * wrong, so they also find concavities to subtract, and build on it.
    */
-  const expand = (state: State | null): State[] => {
+  function* expand(state: State | null): FitGen<State[]> {
     const prims = (state?.prims ?? 0) + 1;
     const grow = state?.grow ?? null;
     const full = state?.res.tree ?? null;
@@ -567,69 +655,109 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       if (!v) baseVals.set(b, (v = evaluateNode(b, ss)));
       return v;
     };
+    // GPU outer specs per (base, op), shared by the jobs on the same base.
+    const outers = new Map<string, () => GpuJobOuterSpec>();
+    const baseIds = new Map<SdfNode, number>();
+    const outerOf = (b: SdfNode, op: 'union' | 'subtract') => {
+      if (!baseIds.has(b)) baseIds.set(b, baseIds.size);
+      const key = `${baseIds.get(b)}${op}`;
+      let o = outers.get(key);
+      if (!o) outers.set(key, (o = lazy(() => clampOuter(appendBounds(valsOf(b), op, ss.ref.length)))));
+      return o;
+    };
     // Early rejection: only the best `keep` quick fits get a full refine, so a
     // candidate far behind the current keep-th best after a few iterations is dropped.
     const keep = state ? Math.min(expandWidth, unique.length) : unique.length;
-    const finals: number[] = [];
-    const abort = earlyReject > 0 ? (it: number, L: number) => {
-      if (it !== EARLY_REJECT_ITERATION || finals.length < keep) return false;
-      return L > earlyReject * finals[keep - 1];
-    } : undefined;
-    const quick = unique.map((cand) => {
+    const iterations = candIters;
+    const quickJobs: FitJob[] = unique.map((cand) => {
       const base = cand.base;
       // UNION: penalize claiming material outside the mesh; SUBTRACT: penalize cutting into it.
       const asymmetry = cand.op === 'union' ? { negative: asym, ...lossShape } : { positive: asym, ...lossShape };
-      const iterations = options.candidateIterations ?? 60;
-      let res: RefineResult;
+      const opts: JobOptions = { iterations, lr, lengthScale: extent, asymmetry, patience: 15, tolerance: 1e-3 };
       if (options.normalInCandidates && normalTerm) {
         const tree = base ? (cand.op === 'union' ? union(base, cand.node) : subtract(base, cand.node)) : cand.node;
-        const { param, raw } = parameterize(tree);
-        const candSize = parameterize(cand.node).param.size;
-        // Parameters are laid out in pre-order, so the new primitive's block is last.
-        const mask = Array.from({ length: param.size }, (_, i) => i >= param.size - candSize);
-        res = refine({ param, raw }, ss, { ...candCommon, iterations, mask, asymmetry, patience: 15, tolerance: 1e-3 });
-      } else {
-        // Frozen base: only the new primitive is evaluated per iteration (chain.ts).
-        const bounds = appendBounds(base ? valsOf(base) : null, cand.op, ss.ref.length);
-        const r = fitFrozen(cand.node, ss, bounds, { iterations, lr, lengthScale: extent, asymmetry, patience: 15, tolerance: 1e-3, abort });
-        const tree = base ? (cand.op === 'union' ? union(base, r.node) : subtract(base, r.node)) : r.node;
+        return {
+          kind: 'full', tree, samples: ss, opts,
+          cpu: () => {
+            const { param, raw } = parameterize(tree);
+            const candSize = parameterize(cand.node).param.size;
+            // Parameters are laid out in pre-order, so the new primitive's block is last.
+            const mask = Array.from({ length: param.size }, (_, i) => i >= param.size - candSize);
+            const res = refine({ param, raw }, ss, { ...candCommon, iterations, mask, asymmetry, patience: 15, tolerance: 1e-3 });
+            return { loss: res.loss, nodes: [cand.node], res };
+          },
+        };
+      }
+      return {
+        kind: 'frozen', tree: cand.node, samples: ss, opts,
+        outer: base ? outerOf(base, cand.op) : undefined,
+        cpu: (abort) => {
+          // Frozen base: only the new primitive is evaluated per iteration (chain.ts).
+          const bounds = appendBounds(base ? valsOf(base) : null, cand.op, ss.ref.length);
+          const r = fitFrozen(cand.node, ss, bounds, { iterations, lr, lengthScale: extent, asymmetry, patience: 15, tolerance: 1e-3, abort });
+          return { loss: r.loss, nodes: [r.node] };
+        },
+      };
+    });
+    const quickRes = yield* runJobs(quickJobs, earlyReject > 0 ? { type: 'keep', at: EARLY_REJECT_ITERATION, keep, factor: earlyReject } : undefined);
+    const quick = unique.map((cand, i) => {
+      const r = quickRes[i];
+      let res: RefineResult;
+      if (r.res) res = r.res;
+      else {
+        const node = r.nodes[0];
+        const tree = cand.base ? (cand.op === 'union' ? union(cand.base, node) : subtract(cand.base, node)) : node;
         const { param, raw } = parameterize(tree);
         res = { tree, param, raw, loss: r.loss, distanceLoss: r.loss, history: [] };
       }
-      finals.push(res.loss);
-      finals.sort((a, b) => a - b);
       return { cand, res };
     });
     quick.sort((a, b) => a.res.loss - b.res.loss);
-    const children: State[] = [];
     // The first level has a single parent, so every first primitive gets a full refine.
-    for (const { cand, res } of state ? quick.slice(0, expandWidth) : quick) {
-      const iters = options.refineIterations ?? 150;
-      const fullOpts = { ...common, iterations: iters, patience: 30, tolerance: 1e-4 };
+    const selected = state ? quick.slice(0, expandWidth) : quick;
+    // Second start: the parent's refined tree plus the candidate, re-fitted
+    // against it (frozen, symmetric loss): never much worse than the parent.
+    const parentStart = !!state && refineStart !== 'grow';
+    const parentJobs: FitJob[] = parentStart ? selected.map(({ cand, res }) => {
+      const node = cand.base ? (res.tree as { b: SdfNode }).b : res.tree;
+      const opts: JobOptions = { iterations: candIters, lr, lengthScale: extent, patience: 15, tolerance: 1e-3 };
+      return {
+        kind: 'frozen', tree: node, samples: ss, opts, outer: outerOf(state!.res.tree, cand.op),
+        cpu: () => {
+          const r = fitFrozen(node, ss, appendBounds(valsOf(state!.res.tree), cand.op, ss.ref.length), {
+            iterations: candIters, lr, lengthScale: extent, patience: 15, tolerance: 1e-3,
+          });
+          return { loss: r.loss, nodes: [r.node] };
+        },
+      };
+    }) : [];
+    const parentRes = yield* runJobs(parentJobs);
+    const startsOf = selected.map(({ cand, res }, i) => {
       const starts: { param: RefineResult['param']; raw: Float64Array }[] = [];
       if (!state || refineStart !== 'parent') starts.push({ param: res.param, raw: res.raw });
-      if (state && refineStart !== 'grow') {
-        // Also start from the parent's refined tree plus the candidate, re-fitted
-        // against it (frozen, symmetric loss): never much worse than the parent.
-        const node = cand.base ? (res.tree as { b: SdfNode }).b : res.tree;
-        const r = fitFrozen(node, ss, appendBounds(valsOf(state.res.tree), cand.op, ss.ref.length), {
-          iterations: options.candidateIterations ?? 60, lr, lengthScale: extent, patience: 15, tolerance: 1e-3,
-        });
-        starts.push(parameterize(cand.op === 'union' ? union(state.res.tree, r.node) : subtract(state.res.tree, r.node)));
+      if (parentStart) {
+        const node = parentRes[i].nodes[0];
+        starts.push(parameterize(cand.op === 'union' ? union(state!.res.tree, node) : subtract(state!.res.tree, node)));
       }
-      let full: RefineResult | null = null;
-      for (const st of starts) {
-        const r = refine(st, ss, fullOpts);
-        if (!full || r.loss < full.loss) full = r;
+      return starts;
+    });
+    const fullRes = yield* runJobs(startsOf.flat().map((st) => fullJob(st, ss)));
+    const children: State[] = [];
+    let fi = 0;
+    selected.forEach(({ cand, res }, i) => {
+      let fullR: RefineResult | null = null;
+      for (let s = 0; s < startsOf[i].length; s++) {
+        const r = fullRes[fi++].res!;
+        if (!fullR || r.loss < fullR.loss) fullR = r;
       }
-      if (!full) continue;
-      const accepted = !state || full.loss < state.res.loss * (1 - requiredDrop(prims));
-      const step: FitStep = { primitives: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: full.loss, accepted };
-      emit({ type: 'candidate', depth: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: full.loss, accepted, proposed: unique.length });
-      if (accepted) children.push({ res: full, grow: res.tree, prims, history: [...(state?.history ?? []), step] });
-    }
+      if (!fullR) return;
+      const accepted = !state || fullR.loss < state.res.loss * (1 - requiredDrop(prims));
+      const step: FitStep = { primitives: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: fullR.loss, accepted };
+      emit({ type: 'candidate', depth: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: fullR.loss, accepted, proposed: unique.length });
+      if (accepted) children.push({ res: fullR, grow: res.tree, prims, history: [...(state?.history ?? []), step] });
+    });
     return children;
-  };
+  }
 
   /**
    * One or more passes over the primitives of a left-deep chain: for each
@@ -638,11 +766,11 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
    * against the frozen rest with the symmetric loss, and keep the best if it
    * beats the current loss. Ends with an all-parameter refine if anything changed.
    */
-  const replacePass = (cur: RefineResult, npass: number): RefineResult => {
+  function* replacePass(cur: RefineResult, npass: number): FitGen<RefineResult> {
     const chain = treeToChain(cur.tree);
     if (!chain || chain.length < 2) return cur;
     let loss = cur.loss, changed = false;
-    const iterations = options.candidateIterations ?? 60;
+    const iterations = candIters;
     for (let pass = 0; pass < npass; pass++) {
       let passChanged = false;
       for (let k = 0; k < chain.length; k++) {
@@ -658,53 +786,52 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
           cands.push(...proposeCandidates(field, model, op, kinds));
           if (refNormals) cands.push(...proposeFromRegions(field, refNormals, model, op, regionOpts));
         }
+        const boundsOf = { union: lazy(() => frozenBounds(chain, vals, k, 'union')), subtract: lazy(() => frozenBounds(chain, vals, k, 'subtract')) };
+        const outerOf = { union: lazy(() => clampOuter(boundsOf.union())), subtract: lazy(() => clampOuter(boundsOf.subtract())) };
+        const used = cands.filter((c) => !(k === 0 && c.op === 'subtract'));
+        const jobs: FitJob[] = used.map((c) => ({
+          kind: 'frozen', tree: c.node, samples, opts: { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3 },
+          outer: outerOf[c.op],
+          cpu: (abort) => {
+            const r = fitFrozen(c.node, samples, frozenBounds(chain, vals, k, c.op), { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3, abort });
+            return { loss: r.loss, nodes: [r.node] };
+          },
+        }));
+        const res = yield* runJobs(jobs, { type: 'best', at: EARLY_REJECT_ITERATION, factor: 1.5 });
         let best: { op: 'union' | 'subtract'; node: SdfNode; loss: number } | null = null;
-        for (const c of cands) {
-          if (k === 0 && c.op === 'subtract') continue;
-          const bounds = frozenBounds(chain, vals, k, c.op);
-          const abort = best ? (it: number, L: number) => it === EARLY_REJECT_ITERATION && L > 1.5 * best!.loss : undefined;
-          const r = fitFrozen(c.node, samples, bounds, { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3, abort });
-          if (!best || r.loss < best.loss) best = { op: c.op, node: r.node, loss: r.loss };
-        }
-        if (best && best.loss < loss * (1 - 1e-3)) {
-          chain[k] = { op: k === 0 ? 'union' : best.op, node: best.node };
-          loss = best.loss;
+        used.forEach((c, i) => {
+          if (!best || res[i].loss < best.loss) best = { op: c.op, node: res[i].nodes[0], loss: res[i].loss };
+        });
+        const b = best as { op: 'union' | 'subtract'; node: SdfNode; loss: number } | null;
+        if (b && b.loss < loss * (1 - 1e-3)) {
+          chain[k] = { op: k === 0 ? 'union' : b.op, node: b.node };
+          loss = b.loss;
           passChanged = changed = true;
         }
       }
       if (!passChanged) break;
     }
     if (!changed) return cur;
-    const r = refine(chainToTree(chain), samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
+    const r = yield* refineOne(chainToTree(chain), samples);
     return r.loss < cur.loss ? r : cur;
-  };
+  }
 
   // Smooth-union refinement: every UNION becomes SMOOTH_UNION(k) (and
   // SUBTRACT SMOOTH_SUBTRACT); k is a (log) parameter refined with the rest,
   // tried from a few starting widths; kept if better.
   const smoothKs = options.smoothUnion === false ? [] : options.smoothUnion === true || options.smoothUnion === undefined ? [0.5, 1.5] : options.smoothUnion;
   const smoothSub = options.smoothSubtract ?? true;
-  const smoothRefine = (cur: RefineResult): RefineResult => {
+  function* smoothRefine(cur: RefineResult): FitGen<RefineResult> {
     const hasU = countOps(cur.tree, 'union') > 0, hasS = smoothSub && countOps(cur.tree, 'subtract') > 0;
     if (!smoothKs.length || !(hasU || hasS)) return cur;
     let best = cur;
-    for (const kv of smoothKs) {
-      const tree = toSmooth(cur.tree, hasU ? kv * vs : 0, hasS ? kv * vs : 0);
-      const r = refine(tree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
-      if (r.loss < best.loss) best = r;
-    }
+    const res = yield* runJobs(smoothKs.map((kv) => fullJob(toSmooth(cur.tree, hasU ? kv * vs : 0, hasS ? kv * vs : 0), samples)));
+    for (const r of res) if (r.res!.loss < best.loss) best = r.res!;
     return best;
-  };
+  }
 
   // Mirror plane for paired proposals in the extension.
-  const symOpt = options.symmetry ?? 'auto';
-  const mirror: MirrorPlane | null = symOpt === 'none' ? null
-    : symOpt === 'auto' ? detectSymmetry(field)
-    : (() => {
-        const axis = ({ x: 0, y: 1, z: 2 } as const)[symOpt];
-        const b = field.bounds;
-        return { axis, center: ([b.min.x + b.max.x, b.min.y + b.max.y, b.min.z + b.max.z][axis]) / 2 };
-      })();
+  const mirror: MirrorPlane | null = resolveMirror(field, options.symmetry ?? 'auto');
 
   /**
    * Greedy extension of a left-deep chain up to maxPrims (see `extendGain`).
@@ -713,16 +840,18 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
    * all-parameter refine on the full samples. Off-plane proposals are also
    * tried as mirrored pairs (fitFrozenMirrored) when a mirror plane is known.
    */
-  const extendGreedy = (start: RefineResult, hist: FitStep[], limit = maxPrims, smoothK = 0): { res: RefineResult; history: FitStep[] } => {
+  function* extendGreedy(start: RefineResult, hist: FitStep[], limit = maxPrims, smoothK = 0): FitGen<{ res: RefineResult; history: FitStep[] }> {
     const k0 = smoothK * vs;
     // Smooth mode: smooth the start, then append smooth links (no chain needed).
-    let cur = k0 > 0 ? smoothRefine(start) : start;
+    let cur = k0 > 0 ? yield* smoothRefine(start) : start;
     const history = [...hist];
-    const iterations = options.candidateIterations ?? 60;
+    const iterations = candIters;
     const width = Math.max(1, options.extendWidth ?? 3);
     const pairBias = options.pairBias ?? 1.3;
     const regionOpts = { generators, kinds, maxComponents: Math.max(6, options.maxComponents ?? 3), minComponentSize: 4 };
     const peakKinds = kinds.filter((k) => k === 'sphere' || k === 'box' || k === 'cylinder');
+    // GPU: mirrored pairs run untied on the search samples plus their reflections (see mirroredJob)
+    const ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
     for (;;) {
       // Hard chains take insertions anywhere (frozen clamp bounds); other trees appends only.
       const chain = k0 > 0 ? null : treeToChain(cur.tree);
@@ -744,10 +873,10 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       const vals = chain ? chain.map((l) => evaluateNode(l.node, ss)) : [];
       const firstSub = chain ? chain.findIndex((l, k) => k > 0 && l.op === 'subtract') : -1;
       const baseLoss = makeObjective(parameterize(cur.tree).param, ss).distanceLoss(parameterize(cur.tree).raw);
-      const boundsAt = (k: number, op: 'union' | 'subtract') => {
+      const boundsAt = (k: number, op: 'union' | 'subtract', v: Float64Array[] = vals) => {
         if (!chain) throw new Error('unreachable');
         const c2 = [...chain.slice(0, k), { op, node: chain[0].node }, ...chain.slice(k)];
-        const v2 = [...vals.slice(0, k), vals[0], ...vals.slice(k)];
+        const v2 = [...v.slice(0, k), v[0], ...v.slice(k)];
         return frozenBounds(c2, v2, k, op);
       };
       type Fit = { op: 'union' | 'subtract'; kind: string; nodes: SdfNode[]; at: number; loss: number; gain: number };
@@ -760,7 +889,25 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
         if (!b) boundsCache.set(key, (b = boundsAt(k, op)));
         return b;
       };
-      let bestGain = 0;
+      // GPU-only data: outer specs on ss and on the mirrored set ssM, and the base loss on ssM.
+      const outerCache = new Map<string, () => GpuJobOuterSpec>();
+      const cachedOuter = (key: string, f: () => GpuJobOuterSpec) => {
+        let o = outerCache.get(key);
+        if (!o) outerCache.set(key, (o = lazy(f)));
+        return o;
+      };
+      const valsM = lazy(() => chain!.map((l) => evaluateNode(l.node, ssM!)));
+      const baseValsM = lazy(() => evaluateNode(cur.tree, ssM!));
+      const baseLossM = ssM ? makeObjective(parameterize(cur.tree).param, ssM).distanceLoss(parameterize(cur.tree).raw) : baseLoss;
+      const appendOuter = (op: 'union' | 'subtract', base: Float64Array): GpuJobOuterSpec => k0 > 0
+        ? { mode: op === 'union' ? 'smoothUnion' : 'smoothSubtract', base, k: k0 }
+        : clampOuter(appendBounds(base, op, base.length));
+      const gpuOuter = (k: number, op: 'union' | 'subtract', pair: boolean) => cachedOuter(`${k}${op}${pair}`, () => {
+        if (!chain) return appendOuter(op, pair ? baseValsM() : baseVals!);
+        return clampOuter(pair ? boundsAt(k, op, valsM()) : bnd(k, op));
+      });
+      const jobs: FitJob[] = [];
+      const meta: { p: (typeof props)[number]; k: number; v: 'single' | 'pair' }[] = [];
       for (const p of props) {
         if (p.node.type === 'plane' && mirror) continue; // a plane's mirror is another cut; keep cuts to the search
         const at = [chain ? chain.length : -1];
@@ -770,57 +917,78 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
         if (mirror && room >= 2 && off > vs && Number.isFinite(off)) variants.push('pair');
         for (const k of at) {
           for (const v of variants) {
-            const nprim = v === 'pair' ? 2 : 1;
-            // abandon fits that cannot beat half of the best gain per primitive so far
-            const abort = (it: number, L: number) => it === EARLY_REJECT_ITERATION && (baseLoss - L) / nprim < 0.5 * bestGain;
-            const fo = { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3, abort };
-            const r = !chain
-              ? fitAppended(p.node, ss, baseVals, p.op, k0, fo, v === 'pair' ? reflected : undefined)
-              : v === 'pair'
-                ? fitFrozenMirrored(p.node, ss, bnd(k, p.op), mirror!, fo)
-                : fitFrozen(p.node, ss, bnd(k, p.op), fo);
-            const gain = ((baseLoss - r.loss) / nprim) * (v === 'pair' ? pairBias : 1);
-            if (gain > bestGain) bestGain = gain;
-            if (gain > 0) fits.push({ op: p.op, kind: `${p.kind}${v === 'pair' ? ':pair' : ''}`, nodes: v === 'pair' ? [r.node, mirrorNode(r.node, mirror!)] : [r.node], at: k, loss: r.loss, gain });
+            const pair = v === 'pair';
+            const opts: JobOptions = { iterations, lr, lengthScale: extent, patience: 15, tolerance: 1e-3 };
+            jobs.push({
+              kind: 'frozen', tree: pair ? union(p.node, mirrorNode(p.node, mirror!)) : p.node,
+              samples: pair && ssM ? ssM : ss, opts, outer: gpuOuter(k, p.op, pair),
+              nprim: pair ? 2 : 1, bias: pair ? pairBias : 1, gpuBase: pair ? baseLossM : baseLoss,
+              cpu: (abort) => {
+                const fo = { ...opts, abort };
+                const r = !chain
+                  ? fitAppended(p.node, ss, baseVals, p.op, k0, fo, pair ? reflected : undefined)
+                  : pair
+                    ? fitFrozenMirrored(p.node, ss, bnd(k, p.op), mirror!, fo)
+                    : fitFrozen(p.node, ss, bnd(k, p.op), fo);
+                return { loss: r.loss, nodes: pair ? [r.node, mirrorNode(r.node, mirror!)] : [r.node] };
+              },
+            });
+            meta.push({ p, k, v });
           }
         }
       }
+      // abandon fits that cannot beat half of the best gain per primitive so far
+      const quick = yield* runJobs(jobs, { type: 'gain', at: EARLY_REJECT_ITERATION, base: baseLoss, fraction: 0.5 });
+      quick.forEach((r, i) => {
+        const { p, k, v } = meta[i];
+        const pair = v === 'pair';
+        const base = backend.gpu && pair ? baseLossM : baseLoss;
+        const gain = ((base - r.loss) / (pair ? 2 : 1)) * (pair ? pairBias : 1);
+        if (gain > 0) fits.push({ op: p.op, kind: `${p.kind}${pair ? ':pair' : ''}`, nodes: r.nodes, at: k, loss: r.loss, gain });
+      });
       fits.sort((a, b) => b.gain - a.gain);
       let pick: { res: RefineResult; fit: Fit; gain: number } | null = null;
-      // Refine the best `width` by frozen gain; if none passes, try the next ones (up to 3 rounds).
-      for (let fi = 0; fi < Math.min(fits.length, 3 * width) && !(pick && fi % width === 0); fi++) {
-        const f = fits[fi];
+      const treeOf = (f: Fit) => {
         const links = f.nodes.map((node) => ({ op: f.op, node }));
-        const tree = chain
+        return chain
           ? chainToTree([...chain.slice(0, f.at), ...links, ...chain.slice(f.at)])
           : f.nodes.reduce((t, node) => f.op === 'union'
             ? (k0 > 0 ? smoothUnion(t, node, k0) : union(t, node))
             : (k0 > 0 ? smoothSubtract(t, node, k0) : subtract(t, node)), cur.tree);
-        const r = refine(tree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
-        const gain = (cur.loss - r.loss) / f.nodes.length;
-        if (r.loss < cur.loss * (1 - extendGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+      };
+      // Refine the best `width` by frozen gain; if none passes, try the next ones (up to 3 rounds).
+      const limitFi = Math.min(fits.length, 3 * width);
+      for (let r0 = 0; r0 < limitFi && !pick; r0 += width) {
+        const round = fits.slice(r0, Math.min(limitFi, r0 + width));
+        const res = yield* runJobs(round.map((f) => fullJob(treeOf(f), samples)));
+        round.forEach((f, i) => {
+          const r = res[i].res!;
+          const gain = (cur.loss - r.loss) / f.nodes.length;
+          if (r.loss < cur.loss * (1 - extendGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+        });
       }
-      if (!pick) {
+      const pk = pick as { res: RefineResult; fit: Fit; gain: number } | null;
+      if (!pk) {
         emit({ type: 'extend', primitives: n, loss: cur.distanceLoss, added: 0, kind: '' });
         break;
       }
-      cur = pick.res;
-      const added = pick.fit.nodes.length;
+      cur = pk.res;
+      const added = pk.fit.nodes.length;
       for (let i = 0; i < added; i++) {
-        history.push({ primitives: n + i + 1, op: pick.fit.op, kind: pick.fit.kind, candidateLoss: pick.fit.loss, loss: cur.loss, accepted: true });
+        history.push({ primitives: n + i + 1, op: pk.fit.op, kind: pk.fit.kind, candidateLoss: pk.fit.loss, loss: cur.loss, accepted: true });
       }
-      emit({ type: 'extend', primitives: n + added, loss: cur.distanceLoss, added, kind: `${pick.fit.op} ${pick.fit.kind}` });
+      emit({ type: 'extend', primitives: n + added, loss: cur.distanceLoss, added, kind: `${pk.fit.op} ${pk.fit.kind}` });
     }
     return { res: cur, history };
-  };
+  }
 
   /** Beam search over left-deep trees (see the file comment). */
-  const search = (): { res: RefineResult; history: FitStep[] } => {
+  function* search(): FitGen<{ res: RefineResult; history: FitStep[] }> {
     // Every single-primitive start is kept (the best first primitive by its own
     // loss is often not the best foundation, e.g. one cylinder spanning two
     // spheres); deeper levels keep the best `beam` partial solutions.
     emit({ type: 'depth', depth: 1, states: 1, bestLoss: Infinity });
-    states = expand(null);
+    states = yield* expand(null);
     const reached = () => [...finished, ...states].some((s) => s.res.distanceLoss <= target);
     while (states.length) {
       if (reached()) {
@@ -831,11 +999,12 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       const next: State[] = [];
       const growable = states.filter((s) => s.prims < searchPrims);
       if (growable.length) emit({ type: 'depth', depth: growable[0].prims + 1, states: growable.length, bestLoss: Math.min(...states.map((s) => s.res.loss)) });
-      for (const s of states) {
-        const kids = s.prims < searchPrims ? expand(s) : [];
+      const kidsAll = yield* parallel(states.map((s) => (s.prims < searchPrims ? expand(s) : (function* (): FitGen<State[]> { return []; })())), backend.lockstep);
+      states.forEach((s, i) => {
+        const kids = kidsAll[i];
         if (kids.length) next.push(...kids);
         else finished.push(s);
-      }
+      });
       next.sort((a, b) => a.res.loss - b.res.loss);
       states = refNormals ? distinctStates(next, beam) : next.slice(0, beam);
     }
@@ -847,7 +1016,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
     });
     if (!finished[0]) throw new Error('fitMesh: reference field has no interior voxels to fit');
     return { res: finished[0].res, history: finished[0].history };
-  };
+  }
 
   let current: RefineResult, history: FitStep[];
   // Independent searches on differently seeded search samples (the greedy
@@ -868,15 +1037,15 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
     }
     let out: { res: RefineResult; history: FitStep[] };
     if (options.initialTree) {
-      out = { res: refine(options.initialTree, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 }), history: options.initialHistory ?? [] };
+      out = { res: yield* refineOne(options.initialTree, samples), history: options.initialHistory ?? [] };
     } else {
-      out = search();
-      if (ss !== samples) out.res = refine({ param: out.res.param, raw: out.res.raw }, samples, { ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4 });
+      out = yield* search();
+      if (ss !== samples) out.res = yield* refineOne({ param: out.res.param, raw: out.res.raw }, samples);
     }
     // Extend in each mode (hard chain / smooth appends), then replace pass
     // and smoothing; the best finished tree wins.
     const modes = extendGain > 0 && countPrimitives(out.res.tree) < maxPrims ? extendModes : [null];
-    for (const k of modes) {
+    const runMode = function* (k: number | null): FitGen<{ res: RefineResult; history: FitStep[] }> {
       if (k !== null) {
         emit({
           type: 'stage', stage: 'extend',
@@ -884,25 +1053,26 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
             `${mirror ? `, mirror ${'xyz'[mirror.axis]} = ${mirror.center.toPrecision(3)}` : ''})`,
         });
       }
-      const o = k === null ? { ...out } : extendGreedy(out.res, out.history, maxPrims, k);
+      const o = k === null ? { ...out } : yield* extendGreedy(out.res, out.history, maxPrims, k);
       // Replace moves: re-fit each primitive against the rest of the tree frozen,
       // starting from fresh proposals on what the rest gets wrong (and from itself).
       if (passes > 0 && !normalTerm && treeToChain(o.res.tree)) {
         emit({ type: 'stage', stage: 'replace', message: `replace pass over ${countPrimitives(o.res.tree)} primitives` });
-        o.res = replacePass(o.res, passes);
+        o.res = yield* replacePass(o.res, passes);
       }
       emit({ type: 'stage', stage: 'smooth', message: 'smooth blend refinement' });
-      o.res = smoothRefine(o.res);
-      if (!best || o.res.loss < best.res.loss) best = o;
-    }
+      o.res = yield* smoothRefine(o.res);
+      return o;
+    };
+    const outs = yield* parallel(modes.map(runMode), backend.lockstep);
+    for (const o of outs) if (!best || o.res.loss < best.res.loss) best = o;
   }
   ({ res: current, history } = best!);
 
   // Final polish of all parameters with jittered restarts.
   emit({ type: 'stage', stage: 'polish', message: `final polish (${countPrimitives(current.tree)} primitives)` });
-  const polished = refine({ param: current.param, raw: current.raw }, samples, {
-    ...common, iterations: options.refineIterations ?? 150, lr: lr * 0.5,
-    restarts: options.restarts ?? 2, jitter: 0.02, patience: 30, tolerance: 1e-4,
+  const polished = yield* refineOne({ param: current.param, raw: current.raw }, samples, {
+    lr: lr * 0.5, restarts: options.restarts ?? 2, jitter: 0.02,
   });
   if (polished.loss < current.loss) current = polished;
 
@@ -912,14 +1082,34 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   if (options.polishClamp?.length) {
     let x: RefineResult = current;
     for (const c of options.polishClamp) {
-      x = refine({ param: x.param, raw: x.raw }, samples, {
-        ...common, iterations: options.refineIterations ?? 150, lr: lr * 0.5, patience: 30, tolerance: 1e-4,
-        asymmetry: { clamp: c * vs },
-      });
+      x = yield* refineOne({ param: x.param, raw: x.raw }, samples, { lr: lr * 0.5, asymmetry: { clamp: c * vs } });
     }
     const { distanceLoss } = makeObjective(x.param, samples);
     const L = distanceLoss(x.raw);
     if (L <= current.distanceLoss * (1 + (options.polishClampTolerance ?? 0))) current = { ...x, loss: L, distanceLoss: L };
+  }
+
+  if (options.anneal) {
+    const a0 = options.anneal;
+    emit({ type: 'stage', stage: 'anneal', message: `annealing structure (${a0.chains ?? 4} chains x ${a0.proposals ?? 6} neighbours, lambda ${a0.lambda ?? 2e-4})` });
+    const a = yield* annealStructure(current, {
+      field, samples, kinds, mirror, maxPrimitives: maxPrims, allowSubtract: options.allowSubtract !== false, lr, extent,
+      evaluateOnGrid: (t) => evaluateTreeOnField(t, field, points),
+      onProgress: (p) => emit({ type: 'anneal', ...p }),
+    }, a0);
+    if (a.changed) {
+      current = a.res;
+      const links = treeToLinks(current.tree) ?? [];
+      history = links.map((l, i) => ({
+        primitives: i + 1, op: l.op, kind: `${primitiveKindOf(l.node)}:anneal`, candidateLoss: current.loss, loss: current.loss, accepted: true,
+      }));
+    }
+  }
+
+  // GPU losses are f32 sums: re-score the winner in f64 on the CPU.
+  if (backend.gpu) {
+    const L = makeObjective(current.param, samples).distanceLoss(current.raw);
+    current = { ...current, loss: L, distanceLoss: L };
   }
 
   emit({ type: 'done', loss: current.distanceLoss, primitives: countPrimitives(current.tree) });

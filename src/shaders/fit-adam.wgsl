@@ -21,8 +21,8 @@ struct Job {
   outOff: u32, histOff: u32, iters: u32, patience: u32,
   neg: f32, pos: f32, clampV: f32, signMis: f32,
   invW: f32, lr0: f32, lrEnd: f32, b1: f32,
-  b2: f32, eps: f32, tol: f32, pad0: f32,
-  pad1: f32, pad2: f32, pad3: f32, pad4: f32,
+  b2: f32, eps: f32, tol: f32, outerMode: u32,
+  outerOff: u32, outerSign: f32, outerK: f32, pad4: f32,
 }
 struct PState { x: f32, nat: f32, m: f32, v: f32, best: f32, step: f32, pad0: f32, pad1: f32 }
 struct JState { it: u32, sinceBest: u32, done: u32, iterations: u32, best: f32, last: f32, pad0: f32, pad1: f32 }

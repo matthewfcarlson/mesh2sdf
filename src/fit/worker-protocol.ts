@@ -19,7 +19,11 @@ export interface FitSettings {
   generators?: ProposalGenerator[];
   /** Mirror symmetry for paired proposals (fitMesh `symmetry`); default 'auto' */
   symmetry?: FitSymmetry;
+  /** Run the refines on the GPU (fitMeshGpu); default 'cpu' */
+  backend?: FitBackend;
 }
+
+export type FitBackend = 'cpu' | 'gpu';
 
 export type FitSymmetry = 'auto' | 'none' | 'x' | 'y' | 'z';
 const SYMMETRY_VALUES: readonly FitSymmetry[] = ['auto', 'none', 'x', 'y', 'z'];
@@ -31,6 +35,7 @@ export interface ResolvedFitSettings {
   primitives?: PrimitiveKind[];
   generators?: ProposalGenerator[];
   symmetry: FitSymmetry;
+  backend: FitBackend;
 }
 
 export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto' } as const;
@@ -47,6 +52,7 @@ export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
     primitives: s.primitives,
     generators: s.generators,
     symmetry: SYMMETRY_VALUES.includes(s.symmetry as FitSymmetry) ? (s.symmetry as FitSymmetry) : DEFAULT_FIT_SETTINGS.symmetry,
+    backend: s.backend === 'gpu' ? 'gpu' : 'cpu',
   };
 }
 
@@ -73,6 +79,8 @@ export interface FitResultMessage {
   history: FitStep[];
   fitResolution: number;
   elapsedMs: number;
+  /** Backend the fit ran on */
+  backend?: FitBackend;
 }
 
 export interface FitProgressMessage {
@@ -85,7 +93,8 @@ export interface FitProgressMessage {
 export type WorkerResponse =
   | FitProgressMessage
   | FitResultMessage
-  | { type: 'error'; message: string };
+  /** code 'no-worker-gpu': the worker has no WebGPU; the page may run the GPU fit itself */
+  | { type: 'error'; message: string; code?: 'no-worker-gpu' };
 
 export function isWorkerRequest(m: unknown): m is WorkerRequest {
   if (!m || typeof m !== 'object') return false;
@@ -114,6 +123,8 @@ export function describeProgressEvent(e: FitProgressEvent, voxelSize: number): s
       return e.added
         ? `extend: added ${e.kind} -> ${e.primitives} primitives, RMS ${vox(e.loss)} vox`
         : `extend: no further gain at ${e.primitives} primitives (RMS ${vox(e.loss)} vox)`;
+    case 'anneal':
+      return `anneal ${e.iteration}: best ${e.bestPrimitives} primitives, energy ${e.bestEnergy.toFixed(4)} (T ${e.temperature.toPrecision(2)}, ${e.accepted}/${e.proposed} accepted)`;
     case 'done':
       return `done: ${e.primitives} primitive${e.primitives === 1 ? '' : 's'}, RMS ${vox(e.loss)} vox`;
   }

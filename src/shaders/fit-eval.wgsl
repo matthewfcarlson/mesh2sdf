@@ -46,8 +46,8 @@ struct Job {
   outOff: u32, histOff: u32, iters: u32, patience: u32,
   neg: f32, pos: f32, clampV: f32, signMis: f32,
   invW: f32, lr0: f32, lrEnd: f32, b1: f32,
-  b2: f32, eps: f32, tol: f32, pad0: f32,
-  pad1: f32, pad2: f32, pad3: f32, pad4: f32,
+  b2: f32, eps: f32, tol: f32, outerMode: u32,
+  outerOff: u32, outerSign: f32, outerK: f32, pad4: f32,
 }
 
 // Per global parameter (8 x f32)
@@ -64,6 +64,8 @@ struct JState { it: u32, sinceBest: u32, done: u32, iterations: u32, best: f32, 
 @group(0) @binding(5) var<storage, read> jstate: array<JState>;
 @group(0) @binding(6) var<storage, read_write> partials: array<f32>;
 @group(0) @binding(7) var<storage, read_write> dist: array<f32>;
+// Frozen-outer data per (job, sample): (lo, hi) for clamp mode, (base, -) for smooth modes
+@group(0) @binding(8) var<storage, read> outer: array<vec2f>;
 
 var<private> vals: array<f32, MAX_SLOTS>;
 var<private> adj: array<f32, MAX_SLOTS>;
@@ -147,6 +149,27 @@ fn forward(job: Job, pos: vec3f) -> f32 {
     }
   }
   return vals[job.root];
+}
+
+// Frozen outer (src/fit/chain.ts frozenObjective / appendedObjective): final
+// value of the job at sample s from the free program's value c, and d(final)/dc.
+fn applyOuter(job: Job, s: u32, c: f32) -> vec2f {
+  if (job.outerMode == 0u) { return vec2f(c, 1.0); }
+  let o = outer[job.outerOff + s];
+  if (job.outerMode == 1u) {
+    let v = job.outerSign * c;
+    if (v < o.x) { return vec2f(o.x, 0.0); }
+    if (v > o.y) { return vec2f(o.y, 0.0); }
+    return vec2f(v, job.outerSign);
+  }
+  let k = job.outerK;
+  let a = o.x;
+  if (job.outerMode == 2u) {
+    let h = max(k - abs(a - c), 0.0) / k;
+    return vec2f(min(a, c) - h * h * k * 0.25, select(h * 0.5, 1.0 - h * 0.5, c < a));
+  }
+  let h = max(k - abs(a + c), 0.0) / k;
+  return vec2f(max(a, -c) + h * h * k * 0.25, -select(h * 0.5, 1.0 - h * 0.5, c < -a));
 }
 
 fn sgn(x: f32) -> f32 {
@@ -334,7 +357,7 @@ fn forward_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
   let s = wid.x * WG + lid;
   if (s >= job.sampleCount) { return; }
   let smp = samples[job.sampleOff + s];
-  dist[job.outOff + s] = forward(job, smp.xyz);
+  dist[job.outOff + s] = applyOuter(job, s, forward(job, smp.xyz)).x;
 }
 
 // Per-workgroup partial sums of dL/d(natural params) (unnormalized: the
@@ -359,7 +382,8 @@ fn grad_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
     if (s < job.sampleCount) {
       let smp = samples[job.sampleOff + s];
       let w = weights[job.sampleOff + s];
-      let d = forward(job, smp.xyz);
+      let od = applyOuter(job, s, forward(job, smp.xyz));
+      let d = od.x;
       var di = d;
       var keep = 1.0;
       if (di > c) { di = c; keep = 0.0; } else if (di < -c) { di = -c; keep = 0.0; }
@@ -368,7 +392,7 @@ fn grad_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
       var ew = w * select(job.pos, job.neg, e < 0.0);
       if (d * smp.w < 0.0) { ew *= job.signMis; }
       lossAcc += ew * e * e;
-      let seed = 2.0 * ew * e * keep;
+      let seed = 2.0 * ew * e * keep * od.y;
       if (seed != 0.0) {
         for (var k = 0u; k < job.slotCount; k++) { adj[k] = 0.0; }
         for (var k = 0u; k < job.frameCount; k++) { gp[k] = vec3f(0.0); }

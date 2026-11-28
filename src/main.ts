@@ -19,7 +19,9 @@ import { formatProgram, listPrimitives } from './fit/describe';
 import { FitView, queryFitViewElements } from './ui/fit-view';
 import { createAnimationPanel, type AnimationPanel } from './ui/animation-panel';
 import { setupTabs, type Tabs } from './ui/tabs';
-import { isWorkerResponse, type FitRequest, type FitResultMessage, type FitSettings } from './fit/worker-protocol';
+import { isWorkerResponse, type FitRequest, type FitResultMessage, type FitSettings, type WorkerResponse } from './fit/worker-protocol';
+import { runFitRequest } from './fit-gpu/run-fit-request';
+import { GpuRefiner } from './fit-gpu/refiner';
 
 // UI Elements
 let canvas: HTMLCanvasElement;
@@ -39,6 +41,7 @@ let fitInfo: HTMLElement;
 let fitMaxPrims: HTMLInputElement;
 let fitTarget: HTMLInputElement;
 let fitResSelect: HTMLSelectElement;
+let fitGpuCheckbox: HTMLInputElement;
 let viewModeSelect: HTMLSelectElement;
 
 // State
@@ -48,6 +51,10 @@ let currentDiagnostics: MeshDiagnostics | null = null;
 let currentDistanceField: DistanceField | null = null;
 let sliceViewer: SliceViewer | null = null;
 let fitWorker: Worker | null = null;
+/** Main-thread GPU fit (when the worker has no WebGPU); aborting cancels it between GPU batches */
+let fitMainAbort: AbortController | null = null;
+let mainRefiner: GpuRefiner | null = null;
+const fitRunning = () => fitWorker !== null || fitMainAbort !== null;
 let stopFitTick: (() => void) | null = null;
 let fittedBuffer: GPUBuffer | null = null;
 let evaluator: SdfEvaluator | null = null;
@@ -109,8 +116,8 @@ function setMesh(mesh: Mesh): Mesh {
 function updateUI(): void {
   const canCompute = gpuContext !== null && currentMesh !== null;
   computeBtn.disabled = !canCompute; // recomputing mid-fit cancels the fit
-  fitBtn.disabled = currentDistanceField === null || fitWorker !== null;
-  fitCancelBtn.style.display = fitWorker ? 'block' : 'none';
+  fitBtn.disabled = currentDistanceField === null || fitRunning();
+  fitCancelBtn.style.display = fitRunning() ? 'block' : 'none';
 }
 
 function disposeFitView(): void {
@@ -133,9 +140,11 @@ function clearFit(): void {
 }
 
 function cancelFit(): void {
-  if (!fitWorker) return;
-  fitWorker.terminate();
+  if (!fitRunning()) return;
+  fitWorker?.terminate();
   fitWorker = null;
+  fitMainAbort?.abort();
+  fitMainAbort = null;
   stopFitTick?.();
   stopFitTick = null;
   fitInfo.style.display = 'none';
@@ -180,14 +189,15 @@ async function finishFit(res: FitResultMessage): Promise<void> {
     `\nProgram (${res.instructionCount} instr):\n  ${formatProgram(res.tree)}`;
   fitInfo.style.display = 'block';
   setStatus(
-    `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid; ` +
+    `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid` +
+      `${res.backend ? ` (${res.backend.toUpperCase()})` : ''}; ` +
       `RMS ${(rms / vs).toFixed(2)} voxels`
   );
 }
 
 function handleFit(): void {
   const df = currentDistanceField;
-  if (!gpuContext || !df || fitWorker) return;
+  if (!gpuContext || !df || fitRunning()) return;
   clearError();
   clearFit();
   const worker = new Worker(new URL('./fit/worker.ts', import.meta.url), { type: 'module' });
@@ -195,8 +205,11 @@ function handleFit(): void {
   const started = performance.now();
   let lastProgress = '';
   const progressLog: string[] = [];
+  // the fit is current while its worker (or its main-thread abort controller) is the active one
+  let mainAbort: AbortController | null = null;
+  const current = () => (mainAbort ? fitMainAbort === mainAbort : fitWorker === worker);
   const tick = window.setInterval(() => {
-    if (fitWorker === worker) {
+    if (current()) {
       setStatus(
         `Fitting... ${((performance.now() - started) / 1000).toFixed(0)}s elapsed` +
           (lastProgress ? ` - ${lastProgress}` : '')
@@ -206,16 +219,46 @@ function handleFit(): void {
   stopFitTick = () => window.clearInterval(tick);
   const done = () => {
     window.clearInterval(tick);
-    if (fitWorker === worker) stopFitTick = null;
-    if (fitWorker === worker) {
+    if (current()) {
+      stopFitTick = null;
       worker.terminate();
-      fitWorker = null;
+      if (fitWorker === worker) fitWorker = null;
+      if (mainAbort && fitMainAbort === mainAbort) fitMainAbort = null;
     }
     updateUI();
   };
-  worker.onmessage = (ev: MessageEvent) => {
-    if (!isWorkerResponse(ev.data)) return;
-    const m = ev.data;
+  const settings: FitSettings = {
+    maxPrimitives: parseInt(fitMaxPrims.value, 10),
+    targetVoxels: parseFloat(fitTarget.value),
+    maxFitResolution: parseInt(fitResSelect.value, 10),
+    symmetry: (document.getElementById('fit-symmetry') as HTMLSelectElement).value as FitSettings['symmetry'],
+    backend: fitGpuCheckbox.checked && !fitGpuCheckbox.disabled ? 'gpu' : 'cpu',
+  };
+  const readRequest = async (): Promise<FitRequest> => ({
+    type: 'fit', data: await readDistanceFieldData(gpuContext!, df), resolution: df.resolution, bounds: df.bounds, settings,
+  });
+  /** No WebGPU in the worker: run the GPU fit on this thread (async between GPU batches, cancellable). */
+  const runOnMainThread = () => {
+    worker.terminate();
+    if (fitWorker === worker) fitWorker = null;
+    mainAbort = new AbortController();
+    fitMainAbort = mainAbort;
+    const abort = mainAbort;
+    lastProgress = 'running the GPU fit on the main thread (no WebGPU in workers)';
+    console.info('[fit] running the GPU fit on the main thread');
+    readRequest()
+      .then((req) => {
+        if (abort.signal.aborted) return;
+        mainRefiner ??= new GpuRefiner(gpuContext!.device);
+        return runFitRequest(req, (m) => { if (!abort.signal.aborted) onMessage(m); }, { refiner: mainRefiner, signal: abort.signal });
+      })
+      .catch((e) => {
+        if (abort.signal.aborted) return; // cancelled
+        showError(`Fit failed: ${e instanceof Error ? e.message : e}`);
+        done();
+      });
+  };
+  const onMessage = (m: WorkerResponse) => {
     if (m.type === 'progress') {
       lastProgress = m.message;
       setStatus(`Fit: ${m.message}`);
@@ -226,6 +269,10 @@ function handleFit(): void {
         fitInfo.style.display = 'block';
       }
     } else if (m.type === 'error') {
+      if (m.code === 'no-worker-gpu' && current()) {
+        runOnMainThread();
+        return;
+      }
       showError(`Fit failed: ${m.message}`);
       done();
     } else {
@@ -234,28 +281,24 @@ function handleFit(): void {
       finishFit(m).catch((e) => showError(`Fit evaluation failed: ${e instanceof Error ? e.message : e}`));
     }
   };
+  worker.onmessage = (ev: MessageEvent) => {
+    if (isWorkerResponse(ev.data) && fitWorker === worker) onMessage(ev.data);
+  };
   worker.onerror = (e) => {
     showError(`Fit worker error: ${e.message}`);
     done();
   };
   updateUI();
+  // ?fitMainThread: run the GPU fit on this thread even if the worker has WebGPU (exercises the fallback)
+  if (settings.backend === 'gpu' && new URLSearchParams(location.search).has('fitMainThread')) {
+    runOnMainThread();
+    return;
+  }
   setStatus('Reading back reference field...');
-  readDistanceFieldData(gpuContext, df)
-    .then((data) => {
+  readRequest()
+    .then((req) => {
       if (fitWorker !== worker) return; // cancelled
-      const req: FitRequest = {
-        type: 'fit',
-        data,
-        resolution: df.resolution,
-        bounds: df.bounds,
-        settings: {
-          maxPrimitives: parseInt(fitMaxPrims.value, 10),
-          targetVoxels: parseFloat(fitTarget.value),
-          maxFitResolution: parseInt(fitResSelect.value, 10),
-          symmetry: (document.getElementById('fit-symmetry') as HTMLSelectElement).value as FitSettings['symmetry'],
-        },
-      };
-      worker.postMessage(req, [data.buffer]);
+      worker.postMessage(req, [req.data.buffer]);
       setStatus('Fitting...');
     })
     .catch((e) => {
@@ -397,6 +440,7 @@ async function init(): Promise<void> {
   fitMaxPrims = document.getElementById('fit-max-prims') as HTMLInputElement;
   fitTarget = document.getElementById('fit-target') as HTMLInputElement;
   fitResSelect = document.getElementById('fit-res') as HTMLSelectElement;
+  fitGpuCheckbox = document.getElementById('fit-gpu') as HTMLInputElement;
   viewModeSelect = document.getElementById('view-mode') as HTMLSelectElement;
 
   // Set up event listeners
@@ -420,6 +464,9 @@ async function init(): Promise<void> {
   try {
     gpuContext = await initWebGPU(canvas);
     sliceViewer = new SliceViewer(gpuContext);
+    // GPU fitting is on by default whenever WebGPU works
+    fitGpuCheckbox.disabled = false;
+    fitGpuCheckbox.checked = true;
     setStatus('WebGPU ready. Load a mesh to begin.');
   } catch (err) {
     if (err instanceof WebGPUError) {

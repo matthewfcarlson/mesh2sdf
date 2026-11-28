@@ -54,6 +54,9 @@ describe('worker protocol', () => {
     expect(resolveFitSettings({ maxPrimitives: 24 }).maxPrimitives).toBe(24);
     expect(resolveFitSettings({ symmetry: 'none' }).symmetry).toBe('none');
     expect(resolveFitSettings({ symmetry: 'w' as never }).symmetry).toBe('auto');
+    expect(resolveFitSettings().backend).toBe('cpu');
+    expect(resolveFitSettings({ backend: 'gpu' }).backend).toBe('gpu');
+    expect(resolveFitSettings({ backend: 'x' as never }).backend).toBe('cpu');
   });
   it('describes extension and stage progress', () => {
     const vs = 0.1;

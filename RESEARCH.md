@@ -299,3 +299,93 @@ quality within the seed noise. The search depth, smooth mode and pair
 ranking matter most. The 48^3 results are no better than the 32^3 results
 in world units, so the limit there is still the proposals, not the
 resolution.
+
+
+### Status: GPU backend for fitMesh, annealing over structure
+
+**GPU backend** (`fitMeshGpu(device | GpuRefiner, field, options)`,
+`src/fit-gpu/fit-mesh.ts`; the sync CPU `fitMesh` is unchanged and throws
+for `backend: 'gpu'`). The search in `greedy.ts` is now a generator
+(`fitMeshCore`) that yields batches of independent refine jobs
+(`src/fit/jobs.ts`). The CPU driver runs each job's original closure in
+order: the CPU results are bit-identical to before (checked with
+`scripts/fit-baseline.ts`). The GPU driver runs each batch as one
+`refineBatch`. Beam states of a depth and the two extension modes run in
+lockstep, so they share batches. Frozen-rest fits evaluate only the free
+primitive on the GPU. The frozen part is passed per sample, as clamp bounds
+or as a smooth-blend base (new `outer` job modes in `fit-eval.wgsl`).
+Mirrored pairs are fitted untied on the search samples plus their
+reflections, from an exactly mirrored start. That loss is invariant under
+swapping the two halves through the mirror, so Adam keeps the pair mirrored
+(the same as the CPU's tied fit). Early rejection works across the batch
+(`batchAbort`): at iteration 20 each job is compared with the others at
+the same iteration. On the CPU it is compared with the jobs that finished
+before it. Polish restarts run as one parallel batch. The winner is
+re-scored in f64. The normal / eikonal term falls back to the CPU.
+
+32^3, mean ± sd over sampling seeds 1-3. All distances are in voxels.
+Weighted RMS is on the default sample set. Near RMS / max is for
+|ref| <= 2 voxels. Hausdorff-like is max(|model| where |ref| <= 0.5 voxel,
+|ref| where |model| <= 0.5 voxel). Wall times are Node + Dawn (Metal),
+one process.
+
+| mesh | budget | CPU wRMS / near / max / Haus. (prims, s) | GPU wRMS / near / max / Haus. (prims, s) |
+|---|---|---|---|
+| suzanne | 12 | 0.268±0.017 / 0.308 / 1.44 / 1.54 (12, 16.5 s) | 0.256±0.028 / 0.291 / 1.32 / 1.55 (12, 2.6 s) |
+| suzanne | 24 | 0.197±0.010 / 0.224 / 1.01 / 1.25 (24, 35.2 s) | 0.217±0.024 / 0.239 / 1.22 / 1.51 (24, 8.0 s) |
+| teapot | 12 | 0.218±0.005 / 0.230 / 1.10 / 1.42 (12, 14.8 s) | 0.206±0.005 / 0.221 / 1.17 / 1.40 (12, 2.0 s) |
+| teapot | 24 | 0.195±0.019 / 0.205 / 0.94 / 1.20 (17, 19.8 s) | 0.184±0.040 / 0.200 / 1.05 / 1.26 (16.3, 3.0 s) |
+| bunny | 12 | 0.388±0.016 / 0.389 / 1.83 / 1.93 (12, 19.5 s) | 0.383±0.019 / 0.381 / 1.79 / 1.88 (12, 3.2 s) |
+| bunny | 24 | 0.256±0.004 / 0.256 / 1.24 / 1.47 (24, 33.9 s) | 0.265±0.026 / 0.264 / 1.26 / 1.52 (24, 8.1 s) |
+
+The two backends have the same quality within the seed noise, and the GPU
+is 4-7x faster. The paths differ because of f32 and the batch-wise early
+rejection. Cube, sphere and torus recover the same single primitive as the
+CPU.
+
+**Annealing** (`anneal: {...}`, opt-in, `src/fit/anneal.ts`). It runs
+after the greedy result. Each iteration, K = 4 chains (temperatures
+T0 * 3^c, geometric cooling, reheat after 6 stalled iterations, replica
+exchange every 2) each propose M = 6 neighbours. The moves are: add a
+residual-peak proposal (at the full budget, a random link is dropped
+first), delete, merge the nearest same-op pair, swap op (union <->
+subtract, hard <-> smooth), change kind, reorder two links, jitter, and
+mirrored split. New primitives get a masked pre-fit, then every neighbour
+gets a 40-step refine at 0.25x lr. Each of these steps is one batch for
+all K*M neighbours. The energy is wloss / vox^2 + lambda * n (lambda
+2e-4). Each chain takes its best neighbour if it passes Metropolis. The
+best-ever state is polished and kept only if its energy beats the start.
+Results are deterministic for a seed and iteration count. GPU backend,
+3 seeds, wRMS (near max / Hausdorff-like):
+
+| mesh | budget | greedy (1x) | anneal, +1x time (2x) | +2x (3x) | searchRestarts 2 (2x) | restarts 3 (3x) |
+|---|---|---|---|---|---|---|
+| suzanne | 24 | 0.217 (1.22/1.51) | 0.212 (1.11/1.39) | 0.206 (1.16/1.37) | 0.196 (1.15/1.44) | 0.195 (1.17/1.37) |
+| suzanne | 12 | 0.256 (1.32/1.55) | 0.253 (1.29/1.48) | 0.249 (1.30/1.41) | 0.247 (1.33/1.67) | 0.240 (1.11/1.40) |
+| teapot | 24 | 0.184 (1.05/1.26) | 0.166 (1.04/1.21) | 0.161 (0.89/1.08) | 0.146 (0.96/1.17) | 0.146 |
+| teapot | 12 | 0.206 (1.17/1.40) | 0.197 (1.18/1.41) | 0.196 (1.15/1.37) | 0.183 (1.31/1.56) | 0.183 |
+| bunny | 24 | 0.265 (1.26/1.52) | 0.259 (1.25/1.50) | 0.257 (1.29/1.53) | 0.255 (1.22/1.49) | 0.247 (1.24/1.56) |
+| bunny | 12 | 0.383 (1.79/1.88) | 0.369 (1.75/1.80) | 0.364 (1.78/1.82) | 0.370 (1.64/1.96) | 0.370 |
+
+Annealing improved every one of the 18 runs, by a paired mean of -0.0095
+(1x) and -0.013 (2x) wRMS, and it usually lowers the Hausdorff-like max.
+Its gain is smaller than the seed spread (+-0.02-0.04), and spending the same
+time on `searchRestarts` does better on average (-0.019 at 2x, -0.022 at 3x,
+though restarts win only 10-12 of 18). It stays off by default. Moves that
+lowered the best-ever energy (summed over all runs): jitter 236, reorder
+58, add 30, kind 25, split 22, swapOp 18, delete 13, merge 5. Short
+low-lr refines are mostly a parameter-noise search. Structural moves rarely
+pay off after only 40 steps, against a tree that has already been
+polished. The primitive count changes little at lambda 2e-4 (teapot 16 ->
+18; everything else stays at the budget).
+
+The annealing gain adds to that of restarts. `searchRestarts: 2` followed
+by anneal for 1x the greedy time (3x in total) against `searchRestarts: 3`
+at the same wall time (budget 24):
+suzanne 0.191 (Haus. 1.32) vs 0.195 (1.37), teapot 0.128 (0.97) vs 0.146
+(1.17), bunny 0.250 (1.52) vs 0.247 (1.56). So annealing pays off as a
+last stage once restarts stop helping, but not in their place.
+Limitations: the GPU batch cost grows with the tree size (each neighbour
+is a full-tree refine), so only about 0.5-0.6 s per iteration of 24
+neighbours at 24 primitives. Wall-clock budgets break determinism (use
+`iterations`). Pairs are mirrored only through `add` / `split`.
