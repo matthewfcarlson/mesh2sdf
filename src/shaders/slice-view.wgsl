@@ -26,12 +26,9 @@ fn vs(@builtin(vertex_index) i: u32) -> VSOut {
   return out;
 }
 
-@fragment
-fn fs(in: VSOut) -> @location(0) vec4<f32> {
-  let res = i32(params.resolution);
-  let a = clamp(i32(in.uv.x * f32(res)), 0, res - 1);
-  let b = clamp(i32((1.0 - in.uv.y) * f32(res)), 0, res - 1);
-  let s = i32(params.slice);
+fn load(ab: vec2<i32>, s: i32, res: i32) -> f32 {
+  let a = clamp(ab.x, 0, res - 1);
+  let b = clamp(ab.y, 0, res - 1);
   var coord: vec3<i32>;
   if (params.axis == 0u) {
     coord = vec3<i32>(s, a, b);
@@ -40,7 +37,22 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
   } else {
     coord = vec3<i32>(a, b, s);
   }
-  let d = textureLoad(field, coord, 0).r;
+  return textureLoad(field, coord, 0).r;
+}
+
+@fragment
+fn fs(in: VSOut) -> @location(0) vec4<f32> {
+  let res = i32(params.resolution);
+  let s = i32(params.slice);
+  // Bilinear sample within the slice plane (voxel centers at integer + 0.5)
+  let p = vec2<f32>(in.uv.x, 1.0 - in.uv.y) * f32(res) - vec2<f32>(0.5);
+  let p0 = vec2<i32>(floor(p));
+  let f = p - floor(p);
+  let d00 = load(p0, s, res);
+  let d10 = load(p0 + vec2<i32>(1, 0), s, res);
+  let d01 = load(p0 + vec2<i32>(0, 1), s, res);
+  let d11 = load(p0 + vec2<i32>(1, 1), s, res);
+  let d = mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
 
   let t = clamp(abs(d) / params.range, 0.0, 1.0);
   var color: vec3<f32>;

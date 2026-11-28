@@ -187,9 +187,9 @@ Option B: **2D texture**
 - [x] Mesh data upload to GPU
 - [x] Distance-to-triangle compute shader
 - [x] Inside/outside determination
-- [ ] 3D texture output and visualization
+- [x] 3D texture output and visualization (slice viewer, unverified)
 
-Known issues: closest-point clamping and sign computation being corrected; CPU reference + analytic tests being added; slice visualization in progress
+Known issues: closest-point and pseudonormal-sign bugs are fixed; a CPU reference with analytic tests exists (`src/sdf/cpu-distance-field.ts`); sign is only reliable on closed, outward-wound meshes (open meshes such as bunny/teapot/suzanne may have wrong signs near holes, under investigation); distance search is brute force (O(voxels x triangles)) with no BVH yet; slice visualization added but not yet browser-verified
 
 ### Phase 3: SDF Encoding & Evaluation
 - [ ] Define instruction binary format
