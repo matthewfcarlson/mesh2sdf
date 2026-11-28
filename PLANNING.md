@@ -204,9 +204,11 @@ Known issues: closest-point and pseudonormal-sign bugs are fixed; a CPU referenc
 - [ ] Loss reduction shader
 - [ ] Visualization of error
 
-### Phase 5: Optimization (Future)
-- [ ] Parameter optimization strategy
-- [ ] Structure optimization (which primitives)
+### Phase 5: Optimization
+- [x] Parameter optimization strategy (CPU, `src/fit/`): unconstrained parameter vector (log for positive values, normalized quaternions/normals), near-surface-weighted MSE on stratified + near-surface voxel samples, Adam with exact reverse-mode gradients (finite differences available as a check/fallback), jittered restarts
+- [x] Structure optimization (which primitives): beam search growing left-deep UNION/SUBTRACT trees from residual-region seeds (deepest uncovered voxel -> sphere / box / axis-aligned cylinders / tori), conservative one-sided fitting of each new primitive, `fitMesh(field, options)`
+- [ ] Move the fitting loop's evaluation to the GPU (instruction list in `src/fit/program.ts` mirrors the RPN layout, parameters by index)
+- [ ] UI integration
 - [ ] Interactive editing
 
 ## File Structure (Planned)

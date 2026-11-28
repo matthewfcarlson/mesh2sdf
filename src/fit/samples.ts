@@ -1,0 +1,126 @@
+/** Reference-field access and sample selection for fitting. */
+
+import type { BoundingBox } from '../mesh/types';
+import type { PointSet } from './program';
+
+/** Any cubic voxel field in the computeDistanceFieldCPU layout (CpuDistanceField satisfies this). */
+export interface ReferenceField {
+  /** index = (z*res + y)*res + x, voxel centres */
+  data: Float32Array;
+  resolution: number;
+  bounds: BoundingBox;
+}
+
+export function voxelSizeOf(field: ReferenceField): number {
+  return (field.bounds.max.x - field.bounds.min.x) / field.resolution;
+}
+
+/** Voxel-centre position of linear index i. */
+export function voxelCenter(field: ReferenceField, i: number): [number, number, number] {
+  const r = field.resolution, vs = voxelSizeOf(field);
+  const x = i % r, y = Math.floor(i / r) % r, z = Math.floor(i / (r * r));
+  return [
+    field.bounds.min.x + (x + 0.5) * vs,
+    field.bounds.min.y + (y + 0.5) * vs,
+    field.bounds.min.z + (z + 0.5) * vs,
+  ];
+}
+
+/** All voxel centres of the field, as a PointSet. */
+export function gridPoints(field: ReferenceField): PointSet {
+  const n = field.data.length;
+  const pts = { x: new Float64Array(n), y: new Float64Array(n), z: new Float64Array(n) };
+  for (let i = 0; i < n; i++) {
+    const c = voxelCenter(field, i);
+    pts.x[i] = c[0]; pts.y[i] = c[1]; pts.z[i] = c[2];
+  }
+  return pts;
+}
+
+/** Small deterministic PRNG (mulberry32). */
+export function makeRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface SampleSet extends PointSet {
+  ref: Float64Array;
+  weight: Float64Array;
+  /** Voxel index of each sample */
+  index: Uint32Array;
+}
+
+export interface SampleOptions {
+  /** Near-surface half-width (distance units); default 2 voxels */
+  band?: number;
+  /** Stratification block edge in voxels for far samples; default 2 */
+  stride?: number;
+  /** Cap on near-surface samples (randomly subsampled beyond); default 4000 */
+  maxNear?: number;
+  seed?: number;
+}
+
+/**
+ * Pick sample voxels: every voxel with |ref| <= band (capped at maxNear), plus
+ * one random far voxel per stride^3 block. Each sample carries an
+ * inverse-probability weight (so the weighted sum estimates the full grid)
+ * times the near-surface emphasis 1 / (1 + |ref| / band).
+ */
+export function selectSamples(field: ReferenceField, options: SampleOptions = {}): SampleSet {
+  const res = field.resolution;
+  const band = options.band ?? 2 * voxelSizeOf(field);
+  const stride = Math.max(1, Math.floor(options.stride ?? 2));
+  const maxNear = options.maxNear ?? 4000;
+  const rng = makeRng(options.seed ?? 1);
+  const d = field.data;
+
+  const near: number[] = [];
+  for (let i = 0; i < d.length; i++) if (Math.abs(d[i]) <= band) near.push(i);
+  let nearWeight = 1;
+  if (near.length > maxNear) {
+    for (let i = near.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [near[i], near[j]] = [near[j], near[i]];
+    }
+    nearWeight = near.length / maxNear;
+    near.length = maxNear;
+  }
+
+  const idx: number[] = [...near];
+  const pw: number[] = near.map(() => nearWeight);
+  const block: number[] = [];
+  for (let bz = 0; bz < res; bz += stride)
+    for (let by = 0; by < res; by += stride)
+      for (let bx = 0; bx < res; bx += stride) {
+        block.length = 0;
+        for (let z = bz; z < Math.min(res, bz + stride); z++)
+          for (let y = by; y < Math.min(res, by + stride); y++)
+            for (let x = bx; x < Math.min(res, bx + stride); x++) {
+              const i = (z * res + y) * res + x;
+              if (Math.abs(d[i]) > band) block.push(i);
+            }
+        if (block.length) {
+          idx.push(block[Math.floor(rng() * block.length)]);
+          pw.push(block.length);
+        }
+      }
+
+  const n = idx.length;
+  const s: SampleSet = {
+    x: new Float64Array(n), y: new Float64Array(n), z: new Float64Array(n),
+    ref: new Float64Array(n), weight: new Float64Array(n), index: Uint32Array.from(idx),
+  };
+  for (let k = 0; k < n; k++) {
+    const c = voxelCenter(field, idx[k]);
+    s.x[k] = c[0]; s.y[k] = c[1]; s.z[k] = c[2];
+    s.ref[k] = d[idx[k]];
+    s.weight[k] = pw[k] / (1 + Math.abs(d[idx[k]]) / band);
+  }
+  return s;
+}
