@@ -10,7 +10,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:gpu": "vitest run --config vitest.gpu.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "q:test-gpu": "node scripts/queue/mq.mjs run --needs gpu --limit 1500 --out report.json -- npx vitest run --config vitest.gpu.config.ts --reporter=default --reporter=json --outputFile.json=report.json",
+    "q:bench": "node scripts/queue/mq.mjs run --needs any --limit 3000 --out out --"
   },
   "devDependencies": {
     "@types/node": "^25.2.3",
