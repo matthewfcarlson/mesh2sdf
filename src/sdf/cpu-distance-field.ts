@@ -20,7 +20,14 @@ import {
   TriangleFeature,
   type MeshPseudonormals,
 } from './pseudonormals';
-import { resolveSignMode, windingNumber, type SignMode } from './winding-number';
+import { resolveSignMode, windingNumber, triangleSolidAngle, type SignMode } from './winding-number';
+import {
+  buildBvh,
+  bvhClosestTriangle,
+  bvhWindingNumber,
+  BVH_TRIANGLE_THRESHOLD,
+  type Bvh,
+} from './bvh';
 
 export type Vec3Tuple = [number, number, number];
 
@@ -187,6 +194,16 @@ export interface SignedDistanceOptions {
    * pseudonormal (default 0: only exact surface hits).
    */
   surfaceEps?: number;
+  /**
+   * Triangle BVH (from `buildBvh(mesh)`) to accelerate the closest-triangle
+   * search; results are identical to brute force. Omit for brute force.
+   */
+  bvh?: Bvh;
+  /**
+   * With a `bvh` and winding sign mode: use the exact O(T) winding number
+   * instead of the hierarchical approximation (default false).
+   */
+  exactWinding?: boolean;
 }
 
 /**
@@ -225,17 +242,35 @@ export function meshSignedDistance(
   const q: Vec3Tuple = Array.isArray(p) ? p : [p.x, p.y, p.z];
   let best: ClosestPointResult | null = null;
   let bestTri = 0;
-
-  for (let t = 0; t < mesh.triangleCount; t++) {
-    const r = closestPointOnTriangle(
+  const triResult = (t: number) =>
+    closestPointOnTriangle(
       q,
       vertexAt(mesh, mesh.indices[t * 3]),
       vertexAt(mesh, mesh.indices[t * 3 + 1]),
       vertexAt(mesh, mesh.indices[t * 3 + 2])
     );
-    if (best === null || r.distSq < best.distSq) {
-      best = r;
-      bestTri = t;
+
+  if (options.bvh && mesh.triangleCount > 0) {
+    let cand: ClosestPointResult | null = null;
+    const tri = bvhClosestTriangle(options.bvh, q, (t) => {
+      const r = triResult(t);
+      // Keep the record of the best candidate so far (strictly better, or an
+      // equal-distance lower index, mirroring bvhClosestTriangle's rule).
+      if (cand === null || r.distSq < cand.distSq || (r.distSq === cand.distSq && t < bestTri)) {
+        cand = r;
+        bestTri = t;
+      }
+      return r.distSq;
+    });
+    best = cand;
+    bestTri = tri;
+  } else {
+    for (let t = 0; t < mesh.triangleCount; t++) {
+      const r = triResult(t);
+      if (best === null || r.distSq < best.distSq) {
+        best = r;
+        bestTri = t;
+      }
     }
   }
 
@@ -251,7 +286,21 @@ export function meshSignedDistance(
   };
   let s: number;
   if (signMode === 'winding') {
-    s = windingNumber(mesh, q) > 0.5 ? -1 : 1;
+    let w: number;
+    if (options.bvh && !options.exactWinding) {
+      const idx = mesh.indices;
+      w = bvhWindingNumber(options.bvh, q, (t) =>
+        triangleSolidAngle(
+          q,
+          vertexAt(mesh, idx[t * 3]),
+          vertexAt(mesh, idx[t * 3 + 1]),
+          vertexAt(mesh, idx[t * 3 + 2])
+        )
+      );
+    } else {
+      w = windingNumber(mesh, q);
+    }
+    s = w > 0.5 ? -1 : 1;
   } else {
     s = dot(sub(q, r.point), pseudonormal()) < 0 ? -1 : 1;
   }
@@ -281,13 +330,25 @@ export interface CpuDistanceField {
   normals?: Float32Array;
 }
 
+export interface CpuFieldOptions {
+  /**
+   * Closest-triangle acceleration: 'auto' (default) builds a BVH when the
+   * mesh has at least BVH_TRIANGLE_THRESHOLD triangles, 'bvh' always does,
+   * 'brute' never does (the exact oracle).
+   */
+  accel?: 'auto' | 'bvh' | 'brute';
+  /** Use exact (O(T)) winding numbers even when a BVH is used. */
+  exactWinding?: boolean;
+}
+
 /**
  * CPU equivalent of `computeDistanceField`: samples voxel centres of the
  * same padded cubic volume. `signMode` defaults to 'auto'.
  */
 export function computeDistanceFieldCPU(
   mesh: Mesh,
-  config: Partial<DistanceFieldConfig> = {}
+  config: Partial<DistanceFieldConfig> = {},
+  cpuOptions: CpuFieldOptions = {}
 ): CpuDistanceField {
   const cfg: DistanceFieldConfig = { resolution: 64, padding: 0.1, ...config };
   const { bounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
@@ -298,6 +359,12 @@ export function computeDistanceFieldCPU(
   const data = new Float32Array(res * res * res);
   const outNormals = withNormals ? new Float32Array(res * res * res * 3) : undefined;
   const surfaceEps = SURFACE_EPS_VOXELS * voxelSize;
+  const accel = cpuOptions.accel ?? 'auto';
+  const bvh =
+    accel === 'bvh' || (accel === 'auto' && mesh.triangleCount >= BVH_TRIANGLE_THRESHOLD)
+      ? buildBvh(mesh)
+      : undefined;
+  const exactWinding = cpuOptions.exactWinding;
 
   for (let z = 0; z < res; z++) {
     for (let y = 0; y < res; y++) {
@@ -308,7 +375,7 @@ export function computeDistanceFieldCPU(
           bounds.min.z + (z + 0.5) * voxelSize,
         ];
         const i = (z * res + y) * res + x;
-        const r = meshSignedDistance(mesh, p, normals, { signMode, surfaceEps });
+        const r = meshSignedDistance(mesh, p, normals, { signMode, surfaceEps, bvh, exactWinding });
         data[i] = r.distance;
         if (outNormals) outNormals.set(r.normal, i * 3);
       }
