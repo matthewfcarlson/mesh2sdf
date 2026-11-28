@@ -4,8 +4,9 @@
  *
  * Distance: exact closest point on each triangle (Ericson, "Real-Time
  * Collision Detection", 5.1.5), with a segment-based fallback for degenerate
- * triangles. Sign: angle-weighted pseudonormal of the closest feature
- * (Baerentzen & Aanaes 2005).
+ * triangles. Sign: either the angle-weighted pseudonormal of the closest
+ * feature (Baerentzen & Aanaes 2005), or the generalized winding number
+ * (Jacobson et al. 2013), which is robust to holes in the mesh.
  *
  * Keep this in sync with the WGSL shader; it exists so the algorithm can be
  * tested in Node where no GPU is available.
@@ -19,6 +20,7 @@ import {
   TriangleFeature,
   type MeshPseudonormals,
 } from './pseudonormals';
+import { resolveSignMode, windingNumber, type SignMode } from './winding-number';
 
 export type Vec3Tuple = [number, number, number];
 
@@ -168,6 +170,11 @@ export interface SignedDistanceResult {
   closestPoint: Vec3Tuple;
 }
 
+export interface SignedDistanceOptions {
+  /** Sign determination (default 'pseudonormal') */
+  signMode?: SignMode;
+}
+
 /**
  * Signed distance from `p` to `mesh` (brute force over all triangles).
  * Pass precomputed `normals` when evaluating many points.
@@ -175,8 +182,10 @@ export interface SignedDistanceResult {
 export function meshSignedDistance(
   mesh: Mesh,
   p: Vec3Tuple | Vec3,
-  normals: MeshPseudonormals = computePseudonormals(mesh)
+  normals?: MeshPseudonormals,
+  options: SignedDistanceOptions = {}
 ): SignedDistanceResult {
+  const signMode = options.signMode ?? 'pseudonormal';
   const q: Vec3Tuple = Array.isArray(p) ? p : [p.x, p.y, p.z];
   let best: ClosestPointResult | null = null;
   let bestTri = 0;
@@ -198,8 +207,13 @@ export function meshSignedDistance(
     return { distance: Infinity, triangle: -1, feature: TriangleFeature.Face, closestPoint: [0, 0, 0] };
   }
 
-  const n = getPseudonormal(normals, bestTri, best.feature);
-  const s = dot(sub(q, best.point), n) < 0 ? -1 : 1;
+  let s: number;
+  if (signMode === 'winding') {
+    s = windingNumber(mesh, q) > 0.5 ? -1 : 1;
+  } else {
+    const n = getPseudonormal(normals ?? computePseudonormals(mesh), bestTri, best.feature);
+    s = dot(sub(q, best.point), n) < 0 ? -1 : 1;
+  }
   return {
     distance: s * Math.sqrt(best.distSq),
     triangle: bestTri,
@@ -214,11 +228,13 @@ export interface CpuDistanceField {
   resolution: number;
   bounds: BoundingBox;
   voxelSize: number;
+  /** Sign mode actually used (after resolving 'auto') */
+  signMode: SignMode;
 }
 
 /**
  * CPU equivalent of `computeDistanceField`: samples voxel centres of the
- * same padded cubic volume.
+ * same padded cubic volume. `signMode` defaults to 'auto'.
  */
 export function computeDistanceFieldCPU(
   mesh: Mesh,
@@ -227,7 +243,8 @@ export function computeDistanceFieldCPU(
   const cfg: DistanceFieldConfig = { resolution: 64, padding: 0.1, ...config };
   const { bounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
   const res = cfg.resolution;
-  const normals = computePseudonormals(mesh);
+  const signMode = resolveSignMode(mesh, cfg.signMode);
+  const normals = signMode === 'pseudonormal' ? computePseudonormals(mesh) : undefined;
   const data = new Float32Array(res * res * res);
 
   for (let z = 0; z < res; z++) {
@@ -238,10 +255,10 @@ export function computeDistanceFieldCPU(
           bounds.min.y + (y + 0.5) * voxelSize,
           bounds.min.z + (z + 0.5) * voxelSize,
         ];
-        data[(z * res + y) * res + x] = meshSignedDistance(mesh, p, normals).distance;
+        data[(z * res + y) * res + x] = meshSignedDistance(mesh, p, normals, { signMode }).distance;
       }
     }
   }
 
-  return { data, resolution: res, bounds, voxelSize };
+  return { data, resolution: res, bounds, voxelSize, signMode };
 }

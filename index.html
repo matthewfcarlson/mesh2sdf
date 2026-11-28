@@ -106,6 +106,16 @@
         font-family: monospace;
         color: #aaa;
       }
+      #mesh-warning {
+        margin-top: 1rem;
+        padding: 0.75rem;
+        background: #3a3020;
+        border-left: 3px solid #e0a030;
+        border-radius: 4px;
+        font-size: 0.75rem;
+        color: #f0d090;
+        display: none;
+      }
       #error {
         color: #ff6b6b;
         background: #2a1a1a;
@@ -164,6 +174,7 @@
           <label for="slice-pos">Slice: <span id="slice-label">-</span></label>
           <input type="range" id="slice-pos" min="0" max="63" value="32" step="1" disabled style="width: 100%" />
         </div>
+        <div id="mesh-warning"></div>
         <div id="status">Initializing WebGPU...</div>
         <div id="error"></div>
       </div>

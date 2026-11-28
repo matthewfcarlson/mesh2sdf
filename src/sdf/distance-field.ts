@@ -6,12 +6,19 @@ import { GPUContext, createBuffer, createShaderModule } from '../webgpu/context'
 import { Mesh, BoundingBox, boundsCenter, boundsSize } from '../mesh/types';
 import distanceFieldShader from '../shaders/mesh-distance.wgsl?raw';
 import { computePseudonormals } from './pseudonormals';
+import { resolveSignMode, SIGN_MODE_ID, type SignMode, type SignModeOption } from './winding-number';
 
 export interface DistanceFieldConfig {
   /** Resolution of the 3D texture (e.g., 64 for 64³) */
   resolution: number;
   /** Padding around the mesh bounds (as fraction of max extent) */
   padding: number;
+  /**
+   * Sign determination: 'pseudonormal', 'winding' (generalized winding
+   * number, robust to holes), or 'auto' (default): winding when
+   * computeMeshDiagnostics reports the mesh is not watertight.
+   */
+  signMode?: SignModeOption;
 }
 
 export interface DistanceField {
@@ -23,6 +30,8 @@ export interface DistanceField {
   bounds: BoundingBox;
   /** Size of one voxel in world units */
   voxelSize: number;
+  /** Sign mode actually used (after resolving 'auto') */
+  signMode: SignMode;
 }
 
 /** Per-axis compute workgroup size of mesh-distance.wgsl. */
@@ -83,6 +92,7 @@ export async function computeDistanceField(
   const { device, queue } = ctx;
 
   const { bounds: volumeBounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
+  const signMode = resolveSignMode(mesh, cfg.signMode);
 
   // Create output 3D texture
   const texture = device.createTexture({
@@ -124,7 +134,7 @@ export async function computeDistanceField(
   const uniformData = new Float32Array([
     volumeBounds.min.x, volumeBounds.min.y, volumeBounds.min.z, 0, // min (vec3 + padding)
     volumeBounds.max.x, volumeBounds.max.y, volumeBounds.max.z, 0, // max (vec3 + padding)
-    cfg.resolution, mesh.triangleCount, 0, 0, // resolution, triangleCount, padding
+    cfg.resolution, mesh.triangleCount, SIGN_MODE_ID[signMode], 0, // resolution, triangleCount, signMode, padding
   ]);
 
   const uniformBuffer = createBuffer(
@@ -187,6 +197,7 @@ export async function computeDistanceField(
     resolution: cfg.resolution,
     bounds: volumeBounds,
     voxelSize,
+    signMode,
   };
 }
 

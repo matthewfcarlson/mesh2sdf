@@ -3,9 +3,11 @@
 //
 // Distance: exact closest point on each triangle (Ericson, "Real-Time
 // Collision Detection", 5.1.5) with a segment fallback for degenerate
-// triangles. Sign: angle-weighted pseudonormal of the closest feature
-// (Baerentzen & Aanaes 2005), precomputed on the CPU
-// (src/sdf/pseudonormals.ts). Keep in sync with src/sdf/cpu-distance-field.ts.
+// triangles. Sign (uniforms.sign_mode): either the angle-weighted
+// pseudonormal of the closest feature (Baerentzen & Aanaes 2005), precomputed
+// on the CPU (src/sdf/pseudonormals.ts), or the generalized winding number
+// (Jacobson et al. 2013; src/sdf/winding-number.ts), which is robust to holes.
+// Keep in sync with src/sdf/cpu-distance-field.ts.
 
 struct Uniforms {
     volume_min: vec3f,
@@ -14,7 +16,7 @@ struct Uniforms {
     _pad1: f32,
     resolution: f32,
     triangle_count: f32,
-    _pad2: f32,
+    sign_mode: f32,
     _pad3: f32,
 }
 
@@ -27,6 +29,14 @@ const FEATURE_VERTEX0: u32 = 4u;
 const FEATURE_VERTEX1: u32 = 5u;
 const FEATURE_VERTEX2: u32 = 6u;
 const NORMALS_PER_TRIANGLE: u32 = 7u;
+
+// Must match SIGN_MODE_ID in src/sdf/winding-number.ts.
+const SIGN_MODE_PSEUDONORMAL: u32 = 0u;
+const SIGN_MODE_WINDING: u32 = 1u;
+
+// Must match WINDING_VERTEX_EPS in src/sdf/winding-number.ts.
+const WINDING_VERTEX_EPS: f32 = 1e-20;
+const INV_4PI: f32 = 0.07957747154594767;
 
 // Must match DEGENERATE_EPS in src/sdf/cpu-distance-field.ts.
 const DEGENERATE_EPS: f32 = 1e-12;
@@ -154,6 +164,30 @@ fn closest_point_on_triangle(p: vec3f, a: vec3f, b: vec3f, c: vec3f) -> ClosestP
     return ClosestPoint(a + ab * v + ac * w, FEATURE_FACE);
 }
 
+// Signed solid angle of triangle (a, b, c) seen from p (Van Oosterom &
+// Strackee), using unit vectors so all terms are O(1) in f32. Returns 0 when
+// p coincides with a vertex (solid angle undefined; p is on the surface).
+fn triangle_solid_angle(p: vec3f, a: vec3f, b: vec3f, c: vec3f) -> f32 {
+    let da = a - p;
+    let db = b - p;
+    let dc = c - p;
+    let la2 = dot(da, da);
+    let lb2 = dot(db, db);
+    let lc2 = dot(dc, dc);
+    if la2 <= WINDING_VERTEX_EPS || lb2 <= WINDING_VERTEX_EPS || lc2 <= WINDING_VERTEX_EPS {
+        return 0.0;
+    }
+    let u = da * inverseSqrt(la2);
+    let v = db * inverseSqrt(lb2);
+    let w = dc * inverseSqrt(lc2);
+    let num = dot(u, cross(v, w));
+    let den = 1.0 + dot(u, v) + dot(v, w) + dot(w, u);
+    if num == 0.0 && den == 0.0 {
+        return 0.0;
+    }
+    return 2.0 * atan2(num, den);
+}
+
 // 4x4x4 = 64 invocations: within WebGPU's default limit of 256
 // (8x8x8 = 512 fails pipeline creation on default device limits).
 // Must match WORKGROUP_SIZE in src/sdf/distance-field.ts.
@@ -176,9 +210,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     var closest_point = p;
     var closest_feature = FEATURE_FACE;
     let tri_count = u32(uniforms.triangle_count);
+    let sign_mode = u32(uniforms.sign_mode);
+    var solid_angle_sum = 0.0;
 
     for (var i = 0u; i < tri_count; i++) {
         let tri = get_triangle(i);
+        if sign_mode == SIGN_MODE_WINDING {
+            solid_angle_sum += triangle_solid_angle(p, tri[0], tri[1], tri[2]);
+        }
         let r = closest_point_on_triangle(p, tri[0], tri[1], tri[2]);
         let d = dist_sq(p, r.point);
         if d < min_dist_sq {
@@ -189,9 +228,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
 
-    // Sign from the angle-weighted pseudonormal of the closest feature
-    let n = tri_normals[closest_tri * NORMALS_PER_TRIANGLE + closest_feature].xyz;
-    let s = select(1.0, -1.0, dot(p - closest_point, n) < 0.0);
+    var inside = false;
+    if sign_mode == SIGN_MODE_WINDING {
+        // Generalized winding number: inside when w > 0.5
+        inside = solid_angle_sum * INV_4PI > 0.5;
+    } else {
+        // Angle-weighted pseudonormal of the closest feature
+        let n = tri_normals[closest_tri * NORMALS_PER_TRIANGLE + closest_feature].xyz;
+        inside = dot(p - closest_point, n) < 0.0;
+    }
+    let s = select(1.0, -1.0, inside);
 
     // Write signed distance
     textureStore(output, gid, vec4f(s * sqrt(min_dist_sq), 0.0, 0.0, 0.0));

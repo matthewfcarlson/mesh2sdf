@@ -3,9 +3,17 @@
  */
 
 import { initWebGPU, GPUContext, WebGPUError } from './webgpu';
-import { loadOBJFromFile, loadOBJFromURL, loadSTLFromFile, loadSTLFromURL, Mesh } from './mesh';
+import {
+  loadOBJFromFile,
+  loadOBJFromURL,
+  loadSTLFromFile,
+  loadSTLFromURL,
+  computeMeshDiagnostics,
+  Mesh,
+  MeshDiagnostics,
+} from './mesh';
 import { SliceViewer, SliceAxis } from './viz';
-import { computeDistanceField, DistanceField } from './sdf';
+import { computeDistanceField, DistanceField, SignMode } from './sdf';
 
 // UI Elements
 let canvas: HTMLCanvasElement;
@@ -18,10 +26,12 @@ let sliceInput: HTMLInputElement;
 let sliceLabel: HTMLElement;
 let statusDiv: HTMLElement;
 let errorDiv: HTMLElement;
+let meshWarningDiv: HTMLElement;
 
 // State
 let gpuContext: GPUContext | null = null;
 let currentMesh: Mesh | null = null;
+let currentDiagnostics: MeshDiagnostics | null = null;
 let currentDistanceField: DistanceField | null = null;
 let sliceViewer: SliceViewer | null = null;
 
@@ -38,6 +48,40 @@ function showError(message: string): void {
 
 function clearError(): void {
   errorDiv.style.display = 'none';
+}
+
+/**
+ * Show a warning when the mesh is not watertight, naming the sign mode that
+ * was (or will be) used. Pass `signMode` once a field has been computed.
+ */
+function updateMeshWarning(signMode?: SignMode): void {
+  const d = currentDiagnostics;
+  if (!d || d.isWatertight) {
+    meshWarningDiv.style.display = 'none';
+    meshWarningDiv.textContent = '';
+    return;
+  }
+  const problems: string[] = [];
+  if (d.boundaryEdgeCount) problems.push(`${d.boundaryEdgeCount} boundary edges`);
+  if (d.nonManifoldEdgeCount) problems.push(`${d.nonManifoldEdgeCount} non-manifold edges`);
+  if (d.inconsistentEdgeCount) problems.push(`${d.inconsistentEdgeCount} inconsistently oriented edges`);
+  if (d.signedVolume <= 0) problems.push('non-positive signed volume');
+  const mode = signMode ?? 'winding';
+  const modeText =
+    mode === 'winding'
+      ? 'generalized winding number (robust to holes)'
+      : 'angle-weighted pseudonormals (may be wrong near holes)';
+  meshWarningDiv.textContent =
+    `Warning: mesh is not watertight (${problems.join(', ')}). ` +
+    `Sign mode${signMode ? '' : ' (on compute)'}: ${modeText}.`;
+  meshWarningDiv.style.display = 'block';
+}
+
+function setMesh(mesh: Mesh): Mesh {
+  currentMesh = mesh;
+  currentDiagnostics = computeMeshDiagnostics(mesh);
+  updateMeshWarning();
+  return mesh;
 }
 
 function updateUI(): void {
@@ -57,13 +101,15 @@ async function handleFileLoad(event: Event): Promise<void> {
   setStatus(`Loading ${file.name}...`);
 
   try {
-    currentMesh = file.name.toLowerCase().endsWith('.stl')
-      ? await loadSTLFromFile(file)
-      : await loadOBJFromFile(file);
+    const mesh = setMesh(
+      file.name.toLowerCase().endsWith('.stl')
+        ? await loadSTLFromFile(file)
+        : await loadOBJFromFile(file)
+    );
     sampleSelect.value = '';
     setStatus(
-      `Loaded mesh: ${currentMesh.triangleCount} triangles, ` +
-        `${currentMesh.vertices.length / 3} vertices`
+      `Loaded mesh: ${mesh.triangleCount} triangles, ` +
+        `${mesh.vertices.length / 3} vertices`
     );
     updateUI();
   } catch (err) {
@@ -80,13 +126,13 @@ async function handleSampleLoad(): Promise<void> {
   setStatus(`Loading ${name}...`);
   try {
     const url = `/meshes/${name}`;
-    currentMesh = name.toLowerCase().endsWith('.stl')
-      ? await loadSTLFromURL(url)
-      : await loadOBJFromURL(url);
+    const mesh = setMesh(
+      name.toLowerCase().endsWith('.stl') ? await loadSTLFromURL(url) : await loadOBJFromURL(url)
+    );
     fileInput.value = '';
     setStatus(
-      `Loaded mesh: ${currentMesh.triangleCount} triangles, ` +
-        `${currentMesh.vertices.length / 3} vertices`
+      `Loaded mesh: ${mesh.triangleCount} triangles, ` +
+        `${mesh.vertices.length / 3} vertices`
     );
     updateUI();
   } catch (err) {
@@ -123,7 +169,9 @@ async function handleCompute(): Promise<void> {
 
     currentDistanceField = await computeDistanceField(gpuContext, currentMesh, {
       resolution,
+      signMode: 'auto',
     });
+    updateMeshWarning(currentDistanceField.signMode);
 
     if (sliceViewer) {
       sliceViewer.setField(currentDistanceField);
@@ -137,7 +185,7 @@ async function handleCompute(): Promise<void> {
     const elapsed = performance.now() - startTime;
     setStatus(
       `Distance field computed in ${elapsed.toFixed(1)}ms ` +
-        `(${resolution}³ = ${resolution ** 3} voxels)`
+        `(${resolution}³ = ${resolution ** 3} voxels, sign: ${currentDistanceField.signMode})`
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -160,6 +208,7 @@ async function init(): Promise<void> {
   sliceLabel = document.getElementById('slice-label') as HTMLElement;
   statusDiv = document.getElementById('status') as HTMLElement;
   errorDiv = document.getElementById('error') as HTMLElement;
+  meshWarningDiv = document.getElementById('mesh-warning') as HTMLElement;
 
   // Set up event listeners
   fileInput.addEventListener('change', handleFileLoad);
