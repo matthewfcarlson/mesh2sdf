@@ -17,6 +17,7 @@
  *     PLANE         nx, ny, nz, offset    (unit normal; d = dot(n,p) - offset)
  *     UNION/INTERSECT/SUBTRACT            (pop b, pop a, push combined; SUBTRACT = a minus b)
  *     SMOOTH_UNION  k                     (polynomial smooth min, blend width k)
+ *     SMOOTH_SUBTRACT k                   (a minus b with the same polynomial blend: -smin(-a, b, k))
  *     TRANSLATE     tx, ty, tz            (begin scope)
  *     ROTATE        qx, qy, qz, qw        (unit quaternion, begin scope)
  *     SCALE         s                     (uniform, s > 0, begin scope)
@@ -62,6 +63,7 @@ export const Op = {
   INTERSECT: 0x11,
   SUBTRACT: 0x12,
   SMOOTH_UNION: 0x13,
+  SMOOTH_SUBTRACT: 0x14,
   TRANSLATE: 0x20,
   ROTATE: 0x21,
   SCALE: 0x22,

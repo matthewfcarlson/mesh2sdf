@@ -26,6 +26,7 @@ const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
 const OP_SMOOTH_UNION: u32 = 0x13u;
+const OP_SMOOTH_SUBTRACT: u32 = 0x14u;
 const OP_TRANSLATE: u32 = 0x20u;
 const OP_ROTATE: u32 = 0x21u;
 const OP_SCALE: u32 = 0x22u;
@@ -86,7 +87,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             }
             vs[vsp] = v;
             vsp++;
-        } else if (op >= OP_UNION && op <= OP_SMOOTH_UNION) {
+        } else if (op >= OP_UNION && op <= OP_SMOOTH_SUBTRACT) {
             if (vsp < 2u) { bad = true; break; }
             let b = vs[vsp - 1u];
             let a = vs[vsp - 2u];
@@ -95,7 +96,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             if (op == OP_UNION) { v = min(a, b); }
             else if (op == OP_INTERSECT) { v = max(a, b); }
             else if (op == OP_SUBTRACT) { v = max(a, -b); }
-            else { v = smooth_min(a, b, r0.y); }
+            else if (op == OP_SMOOTH_UNION) { v = smooth_min(a, b, r0.y); }
+            else { v = -smooth_min(-a, b, r0.y); }
             vs[vsp - 1u] = v;
         } else if (op == OP_TRANSLATE || op == OP_ROTATE || op == OP_SCALE) {
             if (xsp >= MAX_DEPTH) { bad = true; break; }

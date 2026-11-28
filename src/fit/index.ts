@@ -5,3 +5,4 @@ export * from './optimize';
 export * from './greedy';
 export * from './normal-loss';
 export * from './proposals';
+export * from './chain';

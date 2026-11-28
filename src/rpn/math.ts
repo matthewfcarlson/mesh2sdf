@@ -24,6 +24,12 @@ export function smoothMin(a: number, b: number, k: number): number {
   const h = Math.max(k - Math.abs(a - b), 0) / k;
   return Math.min(a, b) - (h * h * k) / 4;
 }
+/** Smooth a minus b: max(a, -b) + h^2 k / 4 with h = max(k - |a + b|, 0) / k (= -smoothMin(-a, b, k)). */
+export function smoothSubtract(a: number, b: number, k: number): number {
+  if (!(k > 0)) return Math.max(a, -b);
+  const h = Math.max(k - Math.abs(a + b), 0) / k;
+  return Math.max(a, -b) + (h * h * k) / 4;
+}
 /** Rotate p by the INVERSE of unit quaternion q (maps world point into child space). */
 export function rotateInv(p: V3, q: [number, number, number, number]): V3 {
   // conjugate quaternion c = (-qx,-qy,-qz,qw); v' = v + 2w(c.xyz x v) + 2 c.xyz x (c.xyz x v)

@@ -8,7 +8,7 @@ import type { EncodedRPN } from './encode';
 import { RPNError } from './encode';
 import type { SdfNode } from './tree';
 import {
-  primBox, primCylinder, primPlane, primSphere, primTorus, rotateInv, smoothMin, type V3,
+  primBox, primCylinder, primPlane, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
 } from './math';
 
 export function evaluateTree(n: SdfNode, p: V3): number {
@@ -22,6 +22,7 @@ export function evaluateTree(n: SdfNode, p: V3): number {
     case 'intersect': return Math.max(evaluateTree(n.a, p), evaluateTree(n.b, p));
     case 'subtract': return Math.max(evaluateTree(n.a, p), -evaluateTree(n.b, p));
     case 'smoothUnion': return smoothMin(evaluateTree(n.a, p), evaluateTree(n.b, p), n.k);
+    case 'smoothSubtract': return smoothSubtract(evaluateTree(n.a, p), evaluateTree(n.b, p), n.k);
     case 'translate': return evaluateTree(n.child, [p[0] - n.t[0], p[1] - n.t[1], p[2] - n.t[2]]);
     case 'rotate': return evaluateTree(n.child, rotateInv(p, n.q));
     case 'scale': return evaluateTree(n.child, [p[0] / n.s, p[1] / n.s, p[2] / n.s]) * n.s;
@@ -73,6 +74,7 @@ export function evaluateRPN(program: EncodedRPN | Float32Array, point: V3): numb
       case Op.INTERSECT: { const y = pop(), x = pop(); push(Math.max(x, y)); break; }
       case Op.SUBTRACT: { const y = pop(), x = pop(); push(Math.max(x, -y)); break; }
       case Op.SMOOTH_UNION: { const y = pop(), x = pop(); push(smoothMin(x, y, a)); break; }
+      case Op.SMOOTH_SUBTRACT: { const y = pop(), x = pop(); push(smoothSubtract(x, y, a)); break; }
       case Op.TRANSLATE: begin(1, [p[0] - a, p[1] - b, p[2] - c]); break;
       case Op.ROTATE: begin(1, rotateInv(p, [a, b, c, d])); break;
       case Op.SCALE: begin(a, [p[0] / a, p[1] / a, p[2] / a]); break;

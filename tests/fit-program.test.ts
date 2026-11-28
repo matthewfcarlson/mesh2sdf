@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  box, cylinder, evaluateTree, intersect, plane, rotateAxisAngle, scale, smoothUnion, sphere, subtract,
+  box, cylinder, evaluateTree, intersect, plane, rotateAxisAngle, scale, smoothSubtract, smoothUnion, sphere, subtract,
   torus, translate, union, type SdfNode,
 } from '../src/rpn';
 import {
@@ -14,7 +14,11 @@ const kitchenSink: SdfNode = smoothUnion(
     scale(translate(cylinder(0.15, 0.5), 0.05, 0, 0.1), 1.3)
   ),
   intersect(
-    union(translate(sphere(0.3), -0.4, 0.3, 0), rotateAxisAngle(torus(0.35, 0.1), 0, 0, 1, 0.4)),
+    smoothSubtract(
+      union(translate(sphere(0.3), -0.4, 0.3, 0), rotateAxisAngle(torus(0.35, 0.1), 0, 0, 1, 0.4)),
+      translate(sphere(0.2), -0.3, 0.4, 0.1),
+      0.15
+    ),
     plane(0.2, 1, 0.1, 0.25)
   ),
   0.12

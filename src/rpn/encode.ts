@@ -41,13 +41,13 @@ export function encodeRPN(root: SdfNode, maxDepth: number = MAX_STACK_DEPTH): En
       case 'cylinder': emit(Op.CYLINDER, n.r, n.halfHeight); pushV(); break;
       case 'torus': emit(Op.TORUS, n.major, n.minor); pushV(); break;
       case 'plane': emit(Op.PLANE, ...n.n, n.offset); pushV(); break;
-      case 'union': case 'intersect': case 'subtract': case 'smoothUnion': {
+      case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': {
         walk(n.a);
         walk(n.b);
         if (n.type === 'union') emit(Op.UNION);
         else if (n.type === 'intersect') emit(Op.INTERSECT);
         else if (n.type === 'subtract') emit(Op.SUBTRACT);
-        else emit(Op.SMOOTH_UNION, (n as { k: number }).k);
+        else emit(n.type === 'smoothUnion' ? Op.SMOOTH_UNION : Op.SMOOTH_SUBTRACT, (n as { k: number }).k);
         vd--;
         break;
       }

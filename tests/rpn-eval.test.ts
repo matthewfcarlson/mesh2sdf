@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  sphere, box, cylinder, torus, plane, union, intersect, subtract, smoothUnion,
+  sphere, box, cylinder, torus, plane, union, intersect, subtract, smoothUnion, smoothSubtract,
   translate, rotateAxisAngle, rotate, scale, encodeRPN, evaluateRPN, evaluateTree,
   INSTRUCTION_FLOATS, Op, RPNError, type SdfNode,
 } from '../src/rpn';
@@ -65,6 +65,17 @@ describe('CSG', () => {
     expect(evaluateTree(smoothUnion(a, b, k), p)).toBeCloseTo(evaluateTree(smoothUnion(b, a, k), p), 9);
     // k=0 degenerates to union
     expect(both(smoothUnion(a, b, 0), p)).toBeCloseTo(evaluateTree(union(a, b), p));
+  });
+  it('smooth subtract properties', () => {
+    const k = 0.5;
+    pts.forEach((p) => {
+      const s = both(smoothSubtract(a, b, k), p);
+      const d = evaluateTree(subtract(a, b), p);
+      expect(s).toBeGreaterThanOrEqual(d - 1e-9);
+      expect(s).toBeLessThanOrEqual(d + k / 4 + 1e-9);
+    });
+    expect(both(smoothSubtract(a, b, k), [-0.9, 0, 0])).toBeCloseTo(evaluateTree(subtract(a, b), [-0.9, 0, 0]));
+    expect(both(smoothSubtract(a, b, 0), [0.4, 0.2, 0.1])).toBeCloseTo(evaluateTree(subtract(a, b), [0.4, 0.2, 0.1]));
   });
 });
 

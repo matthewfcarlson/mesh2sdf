@@ -24,6 +24,8 @@ export interface AdamOptions {
   tolerance?: number;
   /** Called after each step (e.g. to renormalize quaternions) */
   project?: (x: Float64Array) => void;
+  /** Stop early when this returns true (iteration, loss at that iteration) */
+  abort?: (iteration: number, loss: number) => boolean;
 }
 
 export interface AdamResult {
@@ -58,7 +60,7 @@ export function adam(
       best = L;
       bestX.set(x);
     }
-    if (sinceBest > patience || !(L > 0)) break;
+    if (sinceBest > patience || !(L > 0) || options.abort?.(it, L)) break;
     const lr = lrEnd + 0.5 * (lr0 - lrEnd) * (1 + Math.cos((Math.PI * it) / iters));
     const c1 = 1 - b1 ** (it + 1), c2 = 1 - b2 ** (it + 1);
     for (let i = 0; i < n; i++) {

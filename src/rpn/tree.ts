@@ -8,6 +8,7 @@ export type SdfNode =
   | { type: 'plane'; n: [number, number, number]; offset: number }
   | { type: 'union' | 'intersect' | 'subtract'; a: SdfNode; b: SdfNode }
   | { type: 'smoothUnion'; a: SdfNode; b: SdfNode; k: number }
+  | { type: 'smoothSubtract'; a: SdfNode; b: SdfNode; k: number }
   | { type: 'translate'; child: SdfNode; t: [number, number, number] }
   | { type: 'rotate'; child: SdfNode; q: [number, number, number, number] }
   | { type: 'scale'; child: SdfNode; s: number };
@@ -27,6 +28,8 @@ export const intersect = (a: SdfNode, b: SdfNode): SdfNode => ({ type: 'intersec
 /** a minus b */
 export const subtract = (a: SdfNode, b: SdfNode): SdfNode => ({ type: 'subtract', a, b });
 export const smoothUnion = (a: SdfNode, b: SdfNode, k: number): SdfNode => ({ type: 'smoothUnion', a, b, k });
+/** a minus b with a smooth blend of width k (k -> 0 gives subtract) */
+export const smoothSubtract = (a: SdfNode, b: SdfNode, k: number): SdfNode => ({ type: 'smoothSubtract', a, b, k });
 export const translate = (child: SdfNode, x: number, y: number, z: number): SdfNode => ({
   type: 'translate',
   child,

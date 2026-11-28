@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  box, encodeRPN, evaluateOnGrid, rotateAxisAngle, scale, sphere, subtract, translate, union, type SdfNode,
+  box, encodeRPN, evaluateOnGrid, rotateAxisAngle, scale, smoothSubtract, smoothUnion, sphere, subtract, translate, union, type SdfNode,
 } from '../src/rpn';
 import { fitMesh, refine, selectSamples, voxelSizeOf, type ReferenceField } from '../src/fit';
 
@@ -78,6 +78,34 @@ describe('fitMesh recovers structure', () => {
     const fit = fitMesh(fieldOf(truth));
     expect(fit.loss).toBeLessThan((0.1 * vs) ** 2);
     expect(fit.history.some((h) => h.accepted && h.op === 'subtract')).toBe(true);
+  });
+});
+
+describe('fitMesh smooth refinement', () => {
+  const hasType = (n: SdfNode, t: string): boolean =>
+    n.type === t || ('a' in n && (hasType(n.a, t) || hasType(n.b, t))) || ('child' in n && hasType(n.child, t));
+
+  it('fits a smooth union with a SMOOTH_UNION node', () => {
+    const truth = smoothUnion(translate(sphere(0.35), -0.3, 0, 0), translate(sphere(0.3), 0.35, 0.05, 0), 0.3);
+    const field = fieldOf(truth);
+    // a hard union is off by up to k/4 (~0.9 voxel) along the seam
+    const soft = fitMesh(field, { maxPrimitives: 2 });
+    expect(hasType(soft.tree, 'smoothUnion')).toBe(true);
+    expect(soft.loss).toBeLessThan((0.1 * vs) ** 2);
+    // the encoded program reproduces the fit
+    const g = evaluateOnGrid(soft.encoded, bounds, RES);
+    let mse = 0;
+    for (let i = 0; i < g.length; i++) mse += (g[i] - field.data[i]) ** 2;
+    expect(mse / g.length).toBeCloseTo(soft.fieldLoss.mse, 8);
+  });
+
+  it('refines a smooth subtract back to its blend width', () => {
+    const truth = smoothSubtract(sphere(0.6), translate(sphere(0.35), 0.45, 0.2, 0), 0.25);
+    const field = fieldOf(truth);
+    const start = smoothSubtract(sphere(0.55), translate(sphere(0.3), 0.4, 0.15, 0), 0.1);
+    const res = refine(start, selectSamples(field), { lengthScale: 2, iterations: 300 });
+    expect(res.loss).toBeLessThan(1e-6);
+    expect((res.tree as { k: number }).k).toBeCloseTo(0.25, 2);
   });
 });
 

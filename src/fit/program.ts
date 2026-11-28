@@ -46,6 +46,22 @@ export interface CompiledProgram {
   root: number;
 }
 
+// Opcodes as module constants (hot loops; avoids repeated namespace property reads).
+const OP_BOX = Op.BOX;
+const OP_CYLINDER = Op.CYLINDER;
+const OP_INTERSECT = Op.INTERSECT;
+const OP_PLANE = Op.PLANE;
+const OP_POP_XFORM = Op.POP_XFORM;
+const OP_ROTATE = Op.ROTATE;
+const OP_SCALE = Op.SCALE;
+const OP_SMOOTH_UNION = Op.SMOOTH_UNION;
+const OP_SMOOTH_SUBTRACT = Op.SMOOTH_SUBTRACT;
+const OP_SPHERE = Op.SPHERE;
+const OP_SUBTRACT = Op.SUBTRACT;
+const OP_TORUS = Op.TORUS;
+const OP_TRANSLATE = Op.TRANSLATE;
+const OP_UNION = Op.UNION;
+
 export function compileProgram(param: Parameterization): CompiledProgram {
   const code: Instruction[] = [];
   let slots = 0, frames = 1, pIndex = 0;
@@ -61,28 +77,28 @@ export function compileProgram(param: Parameterization): CompiledProgram {
       return out;
     };
     switch (n.type) {
-      case 'sphere': return prim(Op.SPHERE);
-      case 'box': return prim(Op.BOX);
-      case 'cylinder': return prim(Op.CYLINDER);
-      case 'torus': return prim(Op.TORUS);
-      case 'plane': return prim(Op.PLANE);
-      case 'union': case 'intersect': case 'subtract': case 'smoothUnion': {
+      case 'sphere': return prim(OP_SPHERE);
+      case 'box': return prim(OP_BOX);
+      case 'cylinder': return prim(OP_CYLINDER);
+      case 'torus': return prim(OP_TORUS);
+      case 'plane': return prim(OP_PLANE);
+      case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': {
         const [ca, cb] = children(n);
         const a = walk(ca, frame);
         const b = walk(cb, frame);
-        const op = n.type === 'union' ? Op.UNION : n.type === 'intersect' ? Op.INTERSECT
-          : n.type === 'subtract' ? Op.SUBTRACT : Op.SMOOTH_UNION;
+        const op = n.type === 'union' ? OP_UNION : n.type === 'intersect' ? OP_INTERSECT
+          : n.type === 'subtract' ? OP_SUBTRACT : n.type === 'smoothUnion' ? OP_SMOOTH_UNION : OP_SMOOTH_SUBTRACT;
         const out = slots++;
         code.push(ins({ op, p, frame, a, b, out }));
         return out;
       }
       case 'translate': case 'rotate': case 'scale': {
-        const scopeOp = n.type === 'translate' ? Op.TRANSLATE : n.type === 'rotate' ? Op.ROTATE : Op.SCALE;
+        const scopeOp = n.type === 'translate' ? OP_TRANSLATE : n.type === 'rotate' ? OP_ROTATE : OP_SCALE;
         const childFrame = frames++;
         code.push(ins({ op: scopeOp, p, frame, childFrame }));
         const a = walk(n.child, childFrame);
         const out = slots++;
-        code.push(ins({ op: Op.POP_XFORM, p, frame, childFrame, a, out, scopeOp }));
+        code.push(ins({ op: OP_POP_XFORM, p, frame, childFrame, a, out, scopeOp }));
         return out;
       }
     }
@@ -91,10 +107,66 @@ export function compileProgram(param: Parameterization): CompiledProgram {
   return { param, code, slotCount: slots, frameCount: frames, root };
 }
 
-/** Per-sign residual multipliers (residual = model - reference). */
+/**
+ * Shape of the per-sample distance loss (residual = model - reference).
+ * `negative` / `positive` multiply the squared residual where the model is
+ * below / above the reference. The rest is additive and off by default.
+ */
 export interface LossAsymmetry {
   negative?: number;
   positive?: number;
+  /**
+   * Clamp model and reference to [-clamp, clamp] before differencing
+   * (DeepSDF-style): errors far from the surface stop counting once both
+   * sides are beyond the clamp. Default Infinity (off).
+   */
+  clamp?: number;
+  /**
+   * Extra multiplier where model and reference disagree in sign (the voxel is
+   * on the wrong side of the surface): an occupancy term. Default 1 (off).
+   */
+  signMismatch?: number;
+}
+
+/**
+ * Weighted squared-error loss of distances `d` against `ref` (see
+ * LossAsymmetry), sum_i w_i a_i (d_i - ref_i)^2 / sum_i w_i. If `seed` is
+ * given, dL/dd_i is written into it.
+ */
+export function residualLoss(
+  d: ArrayLike<number>,
+  ref: ArrayLike<number>,
+  weight: ArrayLike<number>,
+  asymmetry?: LossAsymmetry,
+  seed?: Float64Array
+): number {
+  const N = d.length;
+  const neg = asymmetry?.negative ?? 1, pos = asymmetry?.positive ?? 1;
+  const c = asymmetry?.clamp ?? Infinity, sm = asymmetry?.signMismatch ?? 1;
+  let wsum = 0;
+  for (let i = 0; i < N; i++) wsum += weight[i];
+  const inv = wsum > 0 ? 1 / wsum : 0;
+  let L = 0;
+  if (c === Infinity && sm === 1) {
+    for (let i = 0; i < N; i++) {
+      const e = d[i] - ref[i];
+      const ew = weight[i] * (e < 0 ? neg : pos);
+      L += ew * e * e;
+      if (seed) seed[i] = 2 * ew * e * inv;
+    }
+    return L * inv;
+  }
+  for (let i = 0; i < N; i++) {
+    let di = d[i], pass = 1;
+    if (di > c) { di = c; pass = 0; } else if (di < -c) { di = -c; pass = 0; }
+    const r = ref[i] > c ? c : ref[i] < -c ? -c : ref[i];
+    const e = di - r;
+    let ew = weight[i] * (e < 0 ? neg : pos);
+    if (d[i] * ref[i] < 0) ew *= sm;
+    L += ew * e * e;
+    if (seed) seed[i] = 2 * ew * e * inv * pass;
+  }
+  return L * inv;
 }
 
 export interface PointSet {
@@ -146,12 +218,12 @@ export class BatchEvaluator {
     for (const I of this.prog.code) {
       const p = I.p;
       switch (I.op) {
-        case Op.SPHERE: {
+        case OP_SPHERE: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out], r = nat[p];
           for (let i = 0; i < N; i++) o[i] = Math.sqrt(X[i] * X[i] + Y[i] * Y[i] + Z[i] * Z[i]) - r;
           break;
         }
-        case Op.BOX: {
+        case OP_BOX: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
           const hx = nat[p], hy = nat[p + 1], hz = nat[p + 2];
           for (let i = 0; i < N; i++) {
@@ -162,7 +234,7 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.CYLINDER: {
+        case OP_CYLINDER: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
           const r = nat[p], hh = nat[p + 1];
           for (let i = 0; i < N; i++) {
@@ -173,7 +245,7 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.TORUS: {
+        case OP_TORUS: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
           const R = nat[p], r = nat[p + 1];
           for (let i = 0; i < N; i++) {
@@ -182,17 +254,27 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.PLANE: {
+        case OP_PLANE: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
           const nx = nat[p], ny = nat[p + 1], nz = nat[p + 2], off = nat[p + 3];
           for (let i = 0; i < N; i++) o[i] = X[i] * nx + Y[i] * ny + Z[i] * nz - off;
           break;
         }
-        case Op.UNION: case Op.INTERSECT: case Op.SUBTRACT: case Op.SMOOTH_UNION: {
+        case OP_SMOOTH_SUBTRACT: {
           const A = vals[I.a], B = vals[I.b], o = vals[I.out];
-          if (I.op === Op.UNION) for (let i = 0; i < N; i++) o[i] = A[i] < B[i] ? A[i] : B[i];
-          else if (I.op === Op.INTERSECT) for (let i = 0; i < N; i++) o[i] = A[i] > B[i] ? A[i] : B[i];
-          else if (I.op === Op.SUBTRACT) for (let i = 0; i < N; i++) o[i] = A[i] > -B[i] ? A[i] : -B[i];
+          const k = nat[p];
+          for (let i = 0; i < N; i++) {
+            const m = A[i] > -B[i] ? A[i] : -B[i];
+            const h = Math.max(k - Math.abs(A[i] + B[i]), 0) / k;
+            o[i] = m + (h * h * k) / 4;
+          }
+          break;
+        }
+        case OP_UNION: case OP_INTERSECT: case OP_SUBTRACT: case OP_SMOOTH_UNION: {
+          const A = vals[I.a], B = vals[I.b], o = vals[I.out];
+          if (I.op === OP_UNION) for (let i = 0; i < N; i++) o[i] = A[i] < B[i] ? A[i] : B[i];
+          else if (I.op === OP_INTERSECT) for (let i = 0; i < N; i++) o[i] = A[i] > B[i] ? A[i] : B[i];
+          else if (I.op === OP_SUBTRACT) for (let i = 0; i < N; i++) o[i] = A[i] > -B[i] ? A[i] : -B[i];
           else {
             const k = nat[p];
             for (let i = 0; i < N; i++) {
@@ -203,7 +285,7 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.TRANSLATE: {
+        case OP_TRANSLATE: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame];
           const CX = fx[I.childFrame], CY = fy[I.childFrame], CZ = fz[I.childFrame];
           const tx = nat[p], ty = nat[p + 1], tz = nat[p + 2];
@@ -212,7 +294,7 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.ROTATE: {
+        case OP_ROTATE: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame];
           const CX = fx[I.childFrame], CY = fy[I.childFrame], CZ = fz[I.childFrame];
           // inverse rotation p' = R^T p, same formula as rpn/math.ts rotateInv
@@ -226,7 +308,7 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.SCALE: {
+        case OP_SCALE: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame];
           const CX = fx[I.childFrame], CY = fy[I.childFrame], CZ = fz[I.childFrame];
           const inv = 1 / nat[p];
@@ -235,9 +317,9 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.POP_XFORM: {
+        case OP_POP_XFORM: {
           const A = vals[I.a], o = vals[I.out];
-          const f = I.scopeOp === Op.SCALE ? nat[p] : 1;
+          const f = I.scopeOp === OP_SCALE ? nat[p] : 1;
           for (let i = 0; i < N; i++) o[i] = A[i] * f;
           break;
         }
@@ -260,22 +342,10 @@ export class BatchEvaluator {
     asymmetry?: LossAsymmetry
   ): number {
     const d = this.forward(raw);
-    const N = this.n;
-    const neg = asymmetry?.negative ?? 1, pos = asymmetry?.positive ?? 1;
-    let wsum = 0, L = 0;
-    const ew = this.ew;
-    for (let i = 0; i < N; i++) {
-      const e = d[i] - ref[i];
-      ew[i] = weight[i] * (e < 0 ? neg : pos);
-      L += ew[i] * e * e;
-      wsum += weight[i];
-    }
-    const inv = wsum > 0 ? 1 / wsum : 0;
-    if (!grad) return L * inv;
-    const seed = this.ew;
-    for (let i = 0; i < N; i++) seed[i] = 2 * ew[i] * (d[i] - ref[i]) * inv;
-    this.vjp(raw, seed, grad);
-    return L * inv;
+    if (!grad) return residualLoss(d, ref, weight, asymmetry);
+    const L = residualLoss(d, ref, weight, asymmetry, this.ew);
+    this.vjp(raw, this.ew, grad);
+    return L;
   }
 
   /**
@@ -308,7 +378,7 @@ export class BatchEvaluator {
       const wantP = f !== 0;
       const GX = gx[f], GY = gy[f], GZ = gz[f];
       switch (I.op) {
-        case Op.SPHERE: {
+        case OP_SPHERE: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           let gr = 0;
           for (let i = 0; i < N; i++) {
@@ -326,7 +396,7 @@ export class BatchEvaluator {
           g[p] += gr;
           break;
         }
-        case Op.BOX: {
+        case OP_BOX: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const hx = nat[p], hy = nat[p + 1], hz = nat[p + 2];
           let g0 = 0, g1 = 0, g2 = 0;
@@ -355,7 +425,7 @@ export class BatchEvaluator {
           g[p] += g0; g[p + 1] += g1; g[p + 2] += g2;
           break;
         }
-        case Op.CYLINDER: {
+        case OP_CYLINDER: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const r = nat[p], hh = nat[p + 1];
           let gr = 0, gh = 0;
@@ -383,7 +453,7 @@ export class BatchEvaluator {
           g[p] += gr; g[p + 1] += gh;
           break;
         }
-        case Op.TORUS: {
+        case OP_TORUS: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const R = nat[p];
           let gR = 0, gr = 0;
@@ -408,7 +478,7 @@ export class BatchEvaluator {
           g[p] += gR; g[p + 1] += gr;
           break;
         }
-        case Op.PLANE: {
+        case OP_PLANE: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const nx = nat[p], ny = nat[p + 1], nz = nat[p + 2];
           let g0 = 0, g1 = 0, g2 = 0, go = 0;
@@ -423,21 +493,30 @@ export class BatchEvaluator {
           g[p] += g0; g[p + 1] += g1; g[p + 2] += g2; g[p + 3] += go;
           break;
         }
-        case Op.UNION: case Op.INTERSECT: case Op.SUBTRACT: {
+        case OP_UNION: case OP_INTERSECT: case OP_SUBTRACT: {
           const A = vals[I.a], B = vals[I.b], O = adj[I.out], AA = adj[I.a], AB = adj[I.b];
-          for (let i = 0; i < N; i++) {
-            const o = O[i];
-            if (o === 0) continue;
-            if (I.op === Op.UNION) {
+          if (I.op === OP_UNION) {
+            for (let i = 0; i < N; i++) {
+              const o = O[i];
+              if (o === 0) continue;
               if (A[i] < B[i]) AA[i] += o; else AB[i] += o;
-            } else if (I.op === Op.INTERSECT) {
+            }
+          } else if (I.op === OP_INTERSECT) {
+            for (let i = 0; i < N; i++) {
+              const o = O[i];
+              if (o === 0) continue;
               if (A[i] > B[i]) AA[i] += o; else AB[i] += o;
-            } else if (A[i] > -B[i]) AA[i] += o;
-            else AB[i] -= o;
+            }
+          } else {
+            for (let i = 0; i < N; i++) {
+              const o = O[i];
+              if (o === 0) continue;
+              if (A[i] > -B[i]) AA[i] += o; else AB[i] -= o;
+            }
           }
           break;
         }
-        case Op.SMOOTH_UNION: {
+        case OP_SMOOTH_UNION: {
           const A = vals[I.a], B = vals[I.b], O = adj[I.out], AA = adj[I.a], AB = adj[I.b];
           const k = nat[p];
           let gk = 0;
@@ -458,9 +537,31 @@ export class BatchEvaluator {
           g[p] += gk;
           break;
         }
-        case Op.POP_XFORM: {
+        case OP_SMOOTH_SUBTRACT: {
+          // f = max(a, -b) + h^2 k / 4, h = 1 - |a + b| / k inside the blend
+          const A = vals[I.a], B = vals[I.b], O = adj[I.out], AA = adj[I.a], AB = adj[I.b];
+          const k = nat[p];
+          let gk = 0;
+          for (let i = 0; i < N; i++) {
+            const o = O[i];
+            if (o === 0) continue;
+            const sum = A[i] + B[i], ad = Math.abs(sum);
+            const aMax = A[i] > -B[i];
+            if (ad >= k) {
+              if (aMax) AA[i] += o; else AB[i] -= o;
+              continue;
+            }
+            const h = 1 - ad / k, s = Math.sign(sum);
+            AA[i] += o * ((aMax ? 1 : 0) - (h * s) / 2);
+            AB[i] += o * ((aMax ? 0 : -1) - (h * s) / 2);
+            gk += o * ((h * ad) / (2 * k) + (h * h) / 4);
+          }
+          g[p] += gk;
+          break;
+        }
+        case OP_POP_XFORM: {
           const O = adj[I.out], AC = adj[I.a];
-          if (I.scopeOp === Op.SCALE) {
+          if (I.scopeOp === OP_SCALE) {
             const s = nat[p], V = vals[I.a];
             let gs = 0;
             for (let i = 0; i < N; i++) {
@@ -473,11 +574,11 @@ export class BatchEvaluator {
           }
           break;
         }
-        case Op.TRANSLATE: case Op.ROTATE: case Op.SCALE: {
+        case OP_TRANSLATE: case OP_ROTATE: case OP_SCALE: {
           // Child scope's point adjoint is complete: push it into params and the parent frame.
           const cf = I.childFrame;
           const CX = gx[cf], CY = gy[cf], CZ = gz[cf];
-          if (I.op === Op.TRANSLATE) {
+          if (I.op === OP_TRANSLATE) {
             let t0 = 0, t1 = 0, t2 = 0;
             for (let i = 0; i < N; i++) {
               t0 -= CX[i]; t1 -= CY[i]; t2 -= CZ[i];
@@ -486,7 +587,7 @@ export class BatchEvaluator {
               }
             }
             g[p] += t0; g[p + 1] += t1; g[p + 2] += t2;
-          } else if (I.op === Op.SCALE) {
+          } else if (I.op === OP_SCALE) {
             const s = nat[p], inv = 1 / s;
             const PX = fx[cf], PY = fy[cf], PZ = fz[cf];
             let gs = 0;

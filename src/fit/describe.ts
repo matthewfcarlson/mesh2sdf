@@ -19,6 +19,7 @@ export function formatProgram(n: SdfNode): string {
     case 'union': case 'intersect': case 'subtract':
       return `${n.type.toUpperCase()}(${formatProgram(n.a)}, ${formatProgram(n.b)})`;
     case 'smoothUnion': return `SMOOTH_UNION(${formatProgram(n.a)}, ${formatProgram(n.b)}, k=${f(n.k)})`;
+    case 'smoothSubtract': return `SMOOTH_SUBTRACT(${formatProgram(n.a)}, ${formatProgram(n.b)}, k=${f(n.k)})`;
     case 'translate': return `translate(${n.t.map(f).join(', ')}, ${formatProgram(n.child)})`;
     case 'rotate': return `rotate(q=${vec(n.q)}, ${formatProgram(n.child)})`;
     case 'scale': return `scale(${f(n.s)}, ${formatProgram(n.child)})`;
@@ -31,8 +32,8 @@ export function formatProgramTree(n: SdfNode, indent = 0): string {
   switch (n.type) {
     case 'union': case 'intersect': case 'subtract':
       return `${pad}${n.type.toUpperCase()}\n${formatProgramTree(n.a, indent + 1)}\n${formatProgramTree(n.b, indent + 1)}`;
-    case 'smoothUnion':
-      return `${pad}SMOOTH_UNION k=${f(n.k)}\n${formatProgramTree(n.a, indent + 1)}\n${formatProgramTree(n.b, indent + 1)}`;
+    case 'smoothUnion': case 'smoothSubtract':
+      return `${pad}${n.type === 'smoothUnion' ? 'SMOOTH_UNION' : 'SMOOTH_SUBTRACT'} k=${f(n.k)}\n${formatProgramTree(n.a, indent + 1)}\n${formatProgramTree(n.b, indent + 1)}`;
     case 'translate': return `${pad}translate ${vec(n.t)}\n${formatProgramTree(n.child, indent + 1)}`;
     case 'rotate': return `${pad}rotate q=${vec(n.q)}\n${formatProgramTree(n.child, indent + 1)}`;
     case 'scale': return `${pad}scale ${f(n.s)}\n${formatProgramTree(n.child, indent + 1)}`;
@@ -49,9 +50,9 @@ export function listPrimitives(n: SdfNode): string[] {
         walk(node.a, xf, op);
         walk(node.b, xf, node.type);
         return;
-      case 'smoothUnion':
+      case 'smoothUnion': case 'smoothSubtract':
         walk(node.a, xf, op);
-        walk(node.b, xf, 'smoothUnion');
+        walk(node.b, xf, node.type);
         return;
       case 'translate': walk(node.child, [...xf, `at ${vec(node.t)}`], op); return;
       case 'rotate': walk(node.child, [...xf, `rot ${vec(node.q)}`], op); return;

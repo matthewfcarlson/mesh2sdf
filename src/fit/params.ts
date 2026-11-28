@@ -64,7 +64,7 @@ export function nodeLayout(n: SdfNode): LayoutEntry[] {
       { field: 'offset', kind: 'free', size: 1, units: 'length' },
     ];
     case 'union': case 'intersect': case 'subtract': return [];
-    case 'smoothUnion': return [{ field: 'k', kind: 'log', size: 1, units: 'scalar' }];
+    case 'smoothUnion': case 'smoothSubtract': return [{ field: 'k', kind: 'log', size: 1, units: 'scalar' }];
     case 'translate': return [0, 1, 2].map((i) => ({ field: `t${i}`, kind: 'free' as const, size: 1, units: 'length' as const }));
     case 'rotate': return [{ field: 'q', kind: 'quat', size: 4, units: 'scalar' }];
     case 'scale': return [{ field: 's', kind: 'log', size: 1, units: 'scalar' }];
@@ -80,7 +80,7 @@ function nodeValues(n: SdfNode): number[] {
     case 'torus': return [n.major, n.minor];
     case 'plane': return [...n.n, n.offset];
     case 'union': case 'intersect': case 'subtract': return [];
-    case 'smoothUnion': return [n.k];
+    case 'smoothUnion': case 'smoothSubtract': return [n.k];
     case 'translate': return [...n.t];
     case 'rotate': return [...n.q];
     case 'scale': return [n.s];
@@ -89,7 +89,7 @@ function nodeValues(n: SdfNode): number[] {
 
 export function children(n: SdfNode): SdfNode[] {
   switch (n.type) {
-    case 'union': case 'intersect': case 'subtract': case 'smoothUnion': return [n.a, n.b];
+    case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': return [n.a, n.b];
     case 'translate': case 'rotate': case 'scale': return [n.child];
     default: return [];
   }
@@ -199,9 +199,9 @@ export function decode(param: Parameterization, raw: ArrayLike<number>): SdfNode
         const a = walk(n.a);
         return { type: n.type, a, b: walk(n.b) };
       }
-      case 'smoothUnion': {
+      case 'smoothUnion': case 'smoothSubtract': {
         const a = walk(n.a);
-        return { type: 'smoothUnion', a, b: walk(n.b), k: v[0] };
+        return { type: n.type, a, b: walk(n.b), k: v[0] };
       }
       case 'translate': return { type: 'translate', t: [v[0], v[1], v[2]], child: walk(n.child) };
       case 'rotate': return { type: 'rotate', q: [v[0], v[1], v[2], v[3]], child: walk(n.child) };

@@ -160,3 +160,76 @@ The simple meshes are unchanged. With 6 primitives: teapot 0.35, bunny
 and suzanne is worse (0.47 old -> 0.55 new). The search is greedy and
 path-dependent. Each component is fitted as one primitive, so a component
 that mixes parts (head plus ears) gets one compromise shape.
+
+
+### Status: search quality and speed for complex meshes
+
+Measured on teapot / suzanne / bunny at 32^3 with `maxPrimitives: 8`.
+Weighted RMS is on the fixed default sample set, near RMS / max on the full
+grid (|ref| <= 2 voxels), all in voxels. Values are the mean over 3 sampling
+seeds (single-seed spread is +-0.05 to 0.1, because the greedy path is
+sensitive to sampling noise). Times are wall time, Node, 3 fits running in parallel.
+
+| mesh | before (HEAD) | new default | new + `searchRestarts: 2` |
+|---|---|---|---|
+| teapot  | 0.217 / 0.260 / 1.64, 6.3 prims, 48 s | 0.239 / 0.278 / 1.79, 5.3 prims, 14 s | 0.206 / 0.237 / 1.67, 7.3 prims, 30 s |
+| suzanne | 0.439 / 0.500 / 2.05, 6.7 prims, 60 s | 0.389 / 0.412 / 1.86, 7.3 prims, 16 s | 0.381 / 0.430 / 1.69, 7.0 prims, 30 s |
+| bunny   | 0.600 / 0.593 / 2.47, 7.0 prims, 73 s | 0.505 / 0.513 / 2.41, 8.0 prims, 20 s | 0.489 / 0.498 / 2.38, 8.0 prims, 38 s |
+
+(weighted RMS / near RMS / near max). At 24^3 with the default 4 primitives
+and seed 1: teapot 0.392 -> 0.306, suzanne 0.494 -> 0.423, bunny
+0.571 -> 0.521 (weighted RMS), 5.6/9.6/20.9 s -> 5.0/6.2/8.6 s. On teapot
+the single-search default trades a little accuracy for 3.4x speed.
+
+What helped (now the default):
+- **Frozen-rest candidate fits** (`src/fit/chain.ts`). In a left-deep
+  union/subtract chain, freezing every link but one turns the tree into
+  `clamp(s * c, lo, hi)` of the free primitive, so a candidate costs one
+  primitive evaluation instead of the whole tree. Results are identical to
+  the old masked refine. Early rejection (`earlyReject`) drops fits that are
+  2x behind the keep-th best after 20 iterations.
+- **Refine from the parent too** (`refineStart: 'both'`). Before, a
+  candidate's full refine started from the conservative tree plus the
+  candidate, and was often worse than its parent (e.g. 0.27 -> 0.50 on
+  teapot), so good primitives were rejected. Also refining from the parent's
+  refined tree plus the candidate (re-fitted against it) gave the largest single
+  gain. It doubles the full refines.
+- **Budget-scaled acceptance** (`acceptance: 'budget'`). The required drop
+  is `minImprovement * (remaining budget) / maxPrimitives`. Later primitives
+  are accepted instead of stopping at 5.
+- **Sparser search samples** (`searchSampling`, default stride round(res/8),
+  2000 near samples). The search uses about 2.5x fewer samples at 32^3 with no
+  measurable quality loss, and pays for `refineStart: 'both'`. The final stages
+  use the full set.
+- **Replace pass** (`replacePasses: 1`). Coordinate descent over primitives:
+  each one is re-fitted against the frozen rest, starting from itself and from
+  fresh proposals on what the rest gets wrong. It is cheap with frozen fits.
+  It mostly helps suzanne (-0.07).
+- **Smooth refinement** (`smoothUnion`, `smoothSubtract`, new SMOOTH_SUBTRACT
+  opcode 0x14 in the CPU/GPU interpreters). UNION / SUBTRACT become smooth
+  ops with a fitted (log-parameter) k, tried from 0.5 and 1.5 voxels and kept if
+  better. Smooth union gives -0.01 to -0.03, smooth subtract another -0.02 to
+  -0.05 on suzanne and bunny.
+- `searchRestarts: 2` (opt-in) runs the search twice on differently seeded
+  search samples and keeps the better result. It is still under 60 s.
+
+Tried, not default:
+- **Decaying clamp polish** (`polishClamp: [4, 2, 1]`, DeepSDF-style
+  clamp of model and reference). Near-surface RMS drops a lot (suzanne
+  0.47 -> 0.33, max 2.08 -> 1.35), but weighted RMS rises (0.44 -> 0.53),
+  because the far field is given up. It is opt-in, with
+  `polishClampTolerance` to accept the trade.
+- **Occupancy (sign-mismatch) weight** in candidate fits (`occupancyWeight: 4`).
+  Fewer primitives were accepted, and results were mixed to worse.
+- **Multi-resolution search at 16^3** (box-downsampled field). Uncovered
+  regions after the first primitive are thinner than a coarse voxel, so no
+  candidates were proposed, and the search stopped at 1 primitive. Removed.
+- **Fill the budget after the search**, **wider beam (5)**, **screening both
+  refine starts for 40 iterations**, and **a third smooth k (3 voxels)** gave
+  no gain or only noise.
+
+Limitations: the search stays greedy and path-dependent (see the seed
+spread). Proposals dry up once the residual is under about 1 voxel deep, so
+teapot often stops at 5-7 primitives. Each component is still fitted as one
+primitive. Run time is dominated by the all-parameter Adam refines
+(forward/backward of the batch evaluator). Allocation and GC are under 1%.
