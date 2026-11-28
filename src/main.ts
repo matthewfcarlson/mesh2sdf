@@ -45,6 +45,7 @@ let currentDiagnostics: MeshDiagnostics | null = null;
 let currentDistanceField: DistanceField | null = null;
 let sliceViewer: SliceViewer | null = null;
 let fitWorker: Worker | null = null;
+let stopFitTick: (() => void) | null = null;
 let fittedBuffer: GPUBuffer | null = null;
 let evaluator: SdfEvaluator | null = null;
 let comparator: FieldComparator | null = null;
@@ -100,7 +101,7 @@ function setMesh(mesh: Mesh): Mesh {
 
 function updateUI(): void {
   const canCompute = gpuContext !== null && currentMesh !== null;
-  computeBtn.disabled = !canCompute || fitWorker !== null;
+  computeBtn.disabled = !canCompute; // recomputing mid-fit cancels the fit
   fitBtn.disabled = currentDistanceField === null || fitWorker !== null;
   fitCancelBtn.style.display = fitWorker ? 'block' : 'none';
 }
@@ -119,6 +120,10 @@ function cancelFit(): void {
   if (!fitWorker) return;
   fitWorker.terminate();
   fitWorker = null;
+  stopFitTick?.();
+  stopFitTick = null;
+  fitInfo.style.display = 'none';
+  fitInfo.textContent = '';
   setStatus('Fit cancelled');
   updateUI();
 }
@@ -172,8 +177,10 @@ function handleFit(): void {
       );
     }
   }, 500);
+  stopFitTick = () => window.clearInterval(tick);
   const done = () => {
     window.clearInterval(tick);
+    if (fitWorker === worker) stopFitTick = null;
     if (fitWorker === worker) {
       worker.terminate();
       fitWorker = null;
@@ -225,6 +232,7 @@ function handleFit(): void {
       setStatus('Fitting...');
     })
     .catch((e) => {
+      if (fitWorker !== worker) return; // cancelled (e.g. field recomputed) while reading back
       showError(`Readback failed: ${e instanceof Error ? e.message : e}`);
       done();
     });
@@ -297,17 +305,19 @@ async function handleCompute(): Promise<void> {
 
   clearError();
   const resolution = parseInt(resolutionSelect.value, 10);
+  cancelFit();
+  clearFit();
   setStatus(`Computing distance field (${resolution}³)...`);
   computeBtn.disabled = true;
+  fitBtn.disabled = true;
 
   try {
     const startTime = performance.now();
 
-    cancelFit();
-    clearFit();
     // Clean up previous distance field
     if (currentDistanceField) {
       currentDistanceField.texture.destroy();
+      currentDistanceField = null;
     }
 
     currentDistanceField = await computeDistanceField(gpuContext, currentMesh, {
