@@ -1,0 +1,202 @@
+/**
+ * SVG diagram of an SdfNode tree. Layout math lives in tree-layout.ts.
+ *
+ * Colours come from CSS variables (--tv-*) with light defaults and dark overrides
+ * (prefers-color-scheme, or `[data-theme="dark"]` on any ancestor); override them
+ * on the container to restyle.
+ */
+
+import type { SdfNode } from '../rpn/tree';
+import { layoutTree, type LayoutNode, type LayoutOptions, type TreeLayout } from './tree-layout';
+
+export interface TreeViewOptions {
+  onSelect?: (primitiveIndex: number) => void;
+  layout?: LayoutOptions;
+  /** Smallest scale before the container scrolls instead of shrinking further (default 0.6). */
+  minScale?: number;
+  /** How primitives not yet added are shown (default 'dim'). */
+  hiddenMode?: 'dim' | 'hide';
+}
+
+export interface TreeView {
+  setTree(root: SdfNode): void;
+  /** Highlight a primitive (and the operator joining it); null clears. */
+  setHighlight(primitiveIndex: number | null): void;
+  /** Only the first k primitives (and operators joining them) count as present; others are dimmed/hidden. */
+  setVisibleCount(k: number | null): void;
+  onSelect(cb: ((primitiveIndex: number) => void) | null): void;
+  readonly svg: SVGSVGElement;
+  destroy(): void;
+}
+
+const NS = 'http://www.w3.org/2000/svg';
+const STYLE_ID = 'tree-view-styles';
+
+const CSS = `
+.tree-view{--tv-bg:transparent;--tv-op-fill:#eef1f6;--tv-op-stroke:#8793a8;--tv-prim-fill:#ffffff;--tv-prim-stroke:#5b6b86;
+--tv-text:#1b2230;--tv-muted:#5d6a80;--tv-edge:#9aa6ba;--tv-accent:#d9480f;--tv-accent-soft:#ffe8cc;
+--tv-chip-fill:#e3eafc;--tv-chip-text:#2b3f7a;--tv-subtract:#c92a2a;--tv-union:#2b8a3e;--tv-intersect:#7048e8;
+overflow:auto;background:var(--tv-bg);font:12px/1.2 system-ui,-apple-system,Segoe UI,sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tree-view{--tv-op-fill:#242b38;--tv-op-stroke:#6c7a93;--tv-prim-fill:#1a1f29;--tv-prim-stroke:#8a9ab5;
+--tv-text:#e6eaf2;--tv-muted:#9aa7bd;--tv-edge:#56627a;--tv-accent:#ffa94d;--tv-accent-soft:#4a3414;--tv-chip-fill:#2a3558;--tv-chip-text:#c5d0f5;
+--tv-subtract:#ff8787;--tv-union:#69db7c;--tv-intersect:#b197fc}}
+:root[data-theme="dark"] .tree-view{--tv-op-fill:#242b38;--tv-op-stroke:#6c7a93;--tv-prim-fill:#1a1f29;--tv-prim-stroke:#8a9ab5;
+--tv-text:#e6eaf2;--tv-muted:#9aa7bd;--tv-edge:#56627a;--tv-accent:#ffa94d;--tv-accent-soft:#4a3414;--tv-chip-fill:#2a3558;--tv-chip-text:#c5d0f5;
+--tv-subtract:#ff8787;--tv-union:#69db7c;--tv-intersect:#b197fc}
+.tree-view svg{display:block;margin:0 auto}
+.tree-view .tv-edge{fill:none;stroke:var(--tv-edge);stroke-width:1.5}
+.tree-view .tv-box{fill:var(--tv-prim-fill);stroke:var(--tv-prim-stroke);stroke-width:1.5}
+.tree-view .tv-op .tv-box{fill:var(--tv-op-fill);stroke:var(--tv-op-stroke)}
+.tree-view .tv-op.tv-subtract .tv-box{stroke:var(--tv-subtract)}
+.tree-view .tv-op.tv-union .tv-box,.tree-view .tv-op.tv-smoothUnion .tv-box{stroke:var(--tv-union)}
+.tree-view .tv-op.tv-intersect .tv-box{stroke:var(--tv-intersect)}
+.tree-view .tv-title{fill:var(--tv-text);font-weight:600;font-size:12px}
+.tree-view .tv-detail{fill:var(--tv-muted);font-size:10.5px;font-variant-numeric:tabular-nums}
+.tree-view .tv-chip{fill:var(--tv-chip-fill)}
+.tree-view .tv-chip-text{fill:var(--tv-chip-text);font-size:10px}
+.tree-view .tv-icon{fill:none;stroke:var(--tv-muted);stroke-width:1.4}
+.tree-view .tv-node{transition:opacity .2s}
+.tree-view .tv-prim{cursor:pointer}
+.tree-view .tv-prim:focus{outline:none}
+.tree-view .tv-prim:hover .tv-box,.tree-view .tv-prim:focus-visible .tv-box{stroke:var(--tv-accent)}
+.tree-view .tv-hl .tv-box{stroke:var(--tv-accent);stroke-width:2.5;fill:var(--tv-accent-soft)}
+.tree-view .tv-dim{opacity:.22}
+.tree-view .tv-hide{opacity:0;pointer-events:none}
+`;
+
+function ensureStyles(doc: Document): void {
+  if (doc.getElementById(STYLE_ID)) return;
+  const s = doc.createElement('style');
+  s.id = STYLE_ID;
+  s.textContent = CSS;
+  doc.head.appendChild(s);
+}
+
+function el<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number> = {}, parent?: Element): SVGElementTagNameMap[K] {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+  parent?.appendChild(e);
+  return e;
+}
+
+function icon(kind: string, g: SVGGElement, cx: number, cy: number): void {
+  const t = el('g', { class: 'tv-icon', transform: `translate(${cx} ${cy})` }, g);
+  switch (kind) {
+    case 'sphere': el('circle', { r: 6 }, t); el('ellipse', { rx: 6, ry: 2.2 }, t); break;
+    case 'box': el('rect', { x: -5, y: -4, width: 8, height: 8 }, t); el('path', { d: 'M-5 -4 L-2 -7 L6 -7 L6 1 L3 4 M3 -4 L6 -7' }, t); break;
+    case 'cylinder': el('ellipse', { cy: -4, rx: 5, ry: 2 }, t); el('path', { d: 'M-5 -4 V4 A5 2 0 0 0 5 4 V-4' }, t); break;
+    case 'torus': el('ellipse', { rx: 7, ry: 4 }, t); el('ellipse', { rx: 2.5, ry: 1.2 }, t); break;
+    case 'plane': el('path', { d: 'M-7 3 L-3 -4 L7 -4 L3 3 Z' }, t); break;
+  }
+}
+
+const OP_SYMBOL: Record<string, string> = {
+  union: '∪', smoothUnion: '∪', intersect: '∩', subtract: '−', smoothSubtract: '−',
+};
+
+function edgePath(a: LayoutNode, b: LayoutNode): string {
+  const x1 = a.x, y1 = a.y + a.h / 2, x2 = b.x, y2 = b.y - b.h / 2;
+  const my = (y1 + y2) / 2;
+  return `M${x1} ${y1} C${x1} ${my} ${x2} ${my} ${x2} ${y2}`;
+}
+
+export function createTreeView(container: HTMLElement, root: SdfNode, options: TreeViewOptions = {}): TreeView {
+  ensureStyles(container.ownerDocument);
+  container.classList.add('tree-view');
+  const minScale = options.minScale ?? 0.6;
+  const hiddenMode = options.hiddenMode ?? 'dim';
+  let select = options.onSelect ?? null;
+  let layout: TreeLayout;
+  let svg: SVGSVGElement = el('svg', { role: 'group' });
+  let nodeEls = new Map<LayoutNode, SVGGElement>();
+  let edgeEls: { path: SVGPathElement; to: LayoutNode }[] = [];
+  let highlight: number | null = null;
+  let visible: number | null = null;
+
+  const render = (tree: SdfNode) => {
+    layout = layoutTree(tree, options.layout);
+    svg.remove();
+    svg = el('svg', {
+      viewBox: `0 0 ${layout.width} ${layout.height}`, role: 'group',
+      'aria-label': `SDF tree with ${layout.primitiveCount} primitive${layout.primitiveCount === 1 ? '' : 's'}`,
+      preserveAspectRatio: 'xMidYMin meet',
+    });
+    svg.style.width = `max(100%, ${Math.round(layout.width * minScale)}px)`;
+    svg.style.maxWidth = `${Math.round(layout.width * 1.5)}px`;
+    svg.style.aspectRatio = `${layout.width} / ${layout.height}`;
+    const edgeG = el('g', {}, svg);
+    edgeEls = layout.edges.map((e) => ({
+      path: el('path', { class: 'tv-edge', d: edgePath(e.from, e.to) }, edgeG),
+      to: e.to,
+    }));
+    nodeEls = new Map();
+    for (const n of layout.nodes) {
+      const g = el('g', { class: `tv-node ${n.isPrimitive ? 'tv-prim' : `tv-op tv-${n.kind}`}`, transform: `translate(${n.x} ${n.y})` }, svg);
+      const desc = [n.title, n.detail, ...n.chips.map((c) => c.text)].filter(Boolean).join(', ');
+      const t = el('title', {}, g);
+      t.textContent = n.isPrimitive ? `Primitive ${n.primitiveIndex! + 1}: ${desc}` : `Operator: ${desc}`;
+      if (n.isPrimitive) {
+        g.setAttribute('role', 'button');
+        g.setAttribute('tabindex', '0');
+        g.setAttribute('aria-label', `Primitive ${n.primitiveIndex! + 1}: ${desc}`);
+        const idx = n.primitiveIndex!;
+        g.addEventListener('click', () => select?.(idx));
+        g.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select?.(idx); }
+        });
+      }
+      const top = -n.h / 2;
+      el('rect', { class: 'tv-box', x: -n.w / 2, y: top, width: n.w, height: n.h, rx: n.isPrimitive ? 6 : n.h / 2 - 2 }, g);
+      const ty = top + (n.detail ? 18 : 27);
+      if (n.isPrimitive) {
+        icon(n.kind, g, -n.w / 2 + 16, top + 23);
+        const tt = el('text', { class: 'tv-title', x: -n.w / 2 + 30, y: ty }, g);
+        tt.textContent = `${n.primitiveIndex! + 1}. ${n.title}`;
+        if (n.detail) { const d = el('text', { class: 'tv-detail', x: -n.w / 2 + 30, y: top + 34 }, g); d.textContent = n.detail; }
+      } else {
+        const tt = el('text', { class: 'tv-title', x: 0, y: ty, 'text-anchor': 'middle' }, g);
+        tt.textContent = `${OP_SYMBOL[n.kind] ?? ''} ${n.title}`;
+        if (n.detail) { const d = el('text', { class: 'tv-detail', x: 0, y: top + 34, 'text-anchor': 'middle' }, g); d.textContent = n.detail; }
+      }
+      n.chips.forEach((c, i) => {
+        const cw = c.text.length * 6.0 + 12;
+        const cy = top + 46 + i * 20 - 2;
+        el('rect', { class: 'tv-chip', x: -cw / 2, y: cy, width: cw, height: 16, rx: 8 }, g);
+        const ct = el('text', { class: 'tv-chip-text', x: 0, y: cy + 11.5, 'text-anchor': 'middle' }, g);
+        ct.textContent = c.text;
+      });
+      nodeEls.set(n, g);
+    }
+    container.appendChild(svg);
+    applyState();
+  };
+
+  const isPresent = (n: LayoutNode) => visible === null || n.appearsAt <= visible;
+
+  const applyState = () => {
+    for (const [n, g] of nodeEls) {
+      const present = isPresent(n);
+      g.classList.toggle('tv-dim', !present && hiddenMode === 'dim');
+      g.classList.toggle('tv-hide', !present && hiddenMode === 'hide');
+      const hl = highlight !== null && (n.primitiveIndex === highlight || n.joinsPrimitive === highlight);
+      g.classList.toggle('tv-hl', hl);
+      if (n.isPrimitive) g.setAttribute('aria-current', hl ? 'true' : 'false');
+    }
+    for (const e of edgeEls) {
+      const present = isPresent(e.to);
+      e.path.style.opacity = present ? '' : hiddenMode === 'hide' ? '0' : '0.18';
+    }
+  };
+
+  container.style.overflow = 'auto';
+  render(root);
+
+  return {
+    setTree: render,
+    setHighlight(i) { highlight = i; applyState(); },
+    setVisibleCount(k) { visible = k; applyState(); },
+    onSelect(cb) { select = cb; },
+    get svg() { return svg; },
+    destroy() { svg.remove(); container.classList.remove('tree-view'); },
+  };
+}
