@@ -162,9 +162,14 @@ function handleFit(): void {
   const worker = new Worker(new URL('./fit/worker.ts', import.meta.url), { type: 'module' });
   fitWorker = worker;
   const started = performance.now();
+  let lastProgress = '';
+  const progressLog: string[] = [];
   const tick = window.setInterval(() => {
     if (fitWorker === worker) {
-      setStatus(`Fitting... ${((performance.now() - started) / 1000).toFixed(0)}s elapsed`);
+      setStatus(
+        `Fitting... ${((performance.now() - started) / 1000).toFixed(0)}s elapsed` +
+          (lastProgress ? ` - ${lastProgress}` : '')
+      );
     }
   }, 500);
   const done = () => {
@@ -179,7 +184,14 @@ function handleFit(): void {
     if (!isWorkerResponse(ev.data)) return;
     const m = ev.data;
     if (m.type === 'progress') {
+      lastProgress = m.message;
       setStatus(`Fit: ${m.message}`);
+      // list depth changes and accepted primitives while the search runs
+      if (m.event && (m.event.type !== 'candidate' || m.event.accepted)) {
+        progressLog.push(m.message);
+        fitInfo.textContent = `Search progress:\n${progressLog.slice(-16).map((l) => `  ${l}`).join('\n')}`;
+        fitInfo.style.display = 'block';
+      }
     } else if (m.type === 'error') {
       showError(`Fit failed: ${m.message}`);
       done();

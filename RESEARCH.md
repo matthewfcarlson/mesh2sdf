@@ -135,3 +135,28 @@ so the sharp-edge normals need the face normals instead.
   through refinement. The bottleneck is structure proposal (axis-aligned
   primitives only), which points to option C.
 
+
+### Status: C implemented (structure proposals, default on)
+
+`src/fit/proposals.ts` adds region generators that `fitMesh` runs next to the
+axis-aligned deepest-voxel seeds (`generators`, default all; `[]` restores
+the old search exactly). Per 6-connected component of the region the model
+gets wrong, the generators propose: a PCA box, cylinder, disk and ring
+(`components`); a box from 3 near-orthogonal normal clusters (`normalBox`);
+RANSAC cylinders of any axis (axis = n1 x n2, refined by the null vector of
+sum(n n^T) and a 2D circle fit) and spheres (`cylinderFit`, `sphereFit`); and
+half-space cuts for SUBTRACT (`planeCut`). Regions come from the conservative
+tree, which is what later primitives grow on, and also from the full refine,
+which exposes concavities to subtract. Duplicate proposals and near-duplicate
+beam states are dropped, and after the first level only the 8 best
+candidates by conservative loss get a full refine (`expandWidth`).
+`onProgress` reports the search to the worker and UI.
+
+Measured at 24^3 with the default 4 primitives (weighted RMS, near-surface
+max in voxels; old -> new): teapot 0.83/3.34 (1 box) -> 0.37/1.92
+(4 primitives); suzanne 0.58/2.63 -> 0.50/2.01; bunny 0.57/2.52 -> 0.58/2.57.
+The simple meshes are unchanged. With 6 primitives: teapot 0.35, bunny
+0.49 -> 0.48. Combined with `normalWeight: 1` the beam takes different paths,
+and suzanne is worse (0.47 old -> 0.55 new). The search is greedy and
+path-dependent. Each component is fitted as one primitive, so a component
+that mixes parts (head plus ears) gets one compromise shape.

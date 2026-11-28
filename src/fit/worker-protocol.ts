@@ -3,7 +3,8 @@
 import type { BoundingBox } from '../mesh/types';
 import type { SdfNode } from '../rpn/tree';
 import type { FieldLoss } from '../rpn/loss';
-import type { FitStep, PrimitiveKind } from './greedy';
+import type { FitProgressEvent, FitStep, PrimitiveKind } from './greedy';
+import type { ProposalGenerator } from './proposals';
 
 /** User-facing fit settings (all optional; defaults applied by resolveFitSettings). */
 export interface FitSettings {
@@ -14,6 +15,8 @@ export interface FitSettings {
   /** Fit grid resolution cap per axis (reference is downsampled to <= this) */
   maxFitResolution?: number;
   primitives?: PrimitiveKind[];
+  /** Structure-proposal generators (fitMesh `generators`); default all */
+  generators?: ProposalGenerator[];
 }
 
 export interface ResolvedFitSettings {
@@ -21,6 +24,7 @@ export interface ResolvedFitSettings {
   targetVoxels: number;
   maxFitResolution: number;
   primitives?: PrimitiveKind[];
+  generators?: ProposalGenerator[];
 }
 
 export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 4, targetVoxels: 0.1, maxFitResolution: 32 } as const;
@@ -33,6 +37,7 @@ export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
     targetVoxels: num(s.targetVoxels, DEFAULT_FIT_SETTINGS.targetVoxels, 0.001, 10),
     maxFitResolution: Math.round(num(s.maxFitResolution, DEFAULT_FIT_SETTINGS.maxFitResolution, 8, 64)),
     primitives: s.primitives,
+    generators: s.generators,
   };
 }
 
@@ -61,8 +66,15 @@ export interface FitResultMessage {
   elapsedMs: number;
 }
 
+export interface FitProgressMessage {
+  type: 'progress';
+  message: string;
+  /** Structured fitMesh progress, when the message comes from its onProgress callback */
+  event?: FitProgressEvent;
+}
+
 export type WorkerResponse =
-  | { type: 'progress'; message: string }
+  | FitProgressMessage
   | FitResultMessage
   | { type: 'error'; message: string };
 
@@ -76,6 +88,20 @@ export function isWorkerRequest(m: unknown): m is WorkerRequest {
     r.data.length === r.resolution ** 3 &&
     !!r.bounds
   );
+}
+
+/** One-line description of a fit progress event (distances in voxels of the fit grid). */
+export function describeProgressEvent(e: FitProgressEvent, voxelSize: number): string {
+  const vox = (loss: number) => (Math.sqrt(loss) / voxelSize).toFixed(3);
+  switch (e.type) {
+    case 'depth':
+      return `depth ${e.depth}: expanding ${e.states} partial solution${e.states === 1 ? '' : 's'}` +
+        (Number.isFinite(e.bestLoss) ? ` (best RMS ${vox(e.bestLoss)} vox)` : '');
+    case 'candidate':
+      return `depth ${e.depth}: ${e.accepted ? 'accepted' : 'rejected'} ${e.op} ${e.kind}, RMS ${vox(e.loss)} vox`;
+    case 'done':
+      return `done: ${e.primitives} primitive${e.primitives === 1 ? '' : 's'}, RMS ${vox(e.loss)} vox`;
+  }
 }
 
 export function isWorkerResponse(m: unknown): m is WorkerResponse {

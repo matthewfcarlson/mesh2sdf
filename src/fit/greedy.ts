@@ -32,14 +32,40 @@ import { parameterize } from './params';
 import { BatchEvaluator, compileProgram } from './program';
 import { refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
+import { ALL_GENERATORS, proposeFromRegions, type ProposalGenerator } from './proposals';
 import { gridPoints, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
 
-export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus';
+export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
+
+/** Progress events reported by fitMesh's `onProgress` callback. */
+export type FitProgressEvent =
+  | {
+      /** Starting to grow partial solutions with `depth - 1` primitives into `depth` */
+      type: 'depth';
+      depth: number;
+      /** Partial solutions being expanded */
+      states: number;
+      /** Best weighted loss so far (Infinity before the first primitive) */
+      bestLoss: number;
+    }
+  | {
+      /** A candidate was given a full refine; `accepted` if it beat the parent by minImprovement */
+      type: 'candidate';
+      depth: number;
+      op: 'union' | 'subtract';
+      kind: string;
+      candidateLoss: number;
+      loss: number;
+      accepted: boolean;
+      /** Candidates proposed at this expansion */
+      proposed: number;
+    }
+  | { type: 'done'; loss: number; primitives: number };
 
 export interface FitOptions {
   /** Max primitives in the final tree; default 4 */
   maxPrimitives?: number;
-  /** Primitive kinds to propose; default all */
+  /** Primitive kinds to propose; default all ('plane' is used only by the planeCut generator) */
   primitives?: PrimitiveKind[];
   /** Allow SUBTRACT candidates; default true */
   allowSubtract?: boolean;
@@ -55,7 +81,7 @@ export interface FitOptions {
   conservativeWeight?: number;
   /** Partial solutions kept per depth; 1 = pure greedy; default 3 */
   beamWidth?: number;
-  /** Candidates (best by conservative loss) given a full refine per partial solution; default all */
+  /** Candidates (best by conservative loss) given a full refine per partial solution; default all at the first level, then 8 with `generators`, else all */
   expandWidth?: number;
   /** Jittered restarts for the final polish; default 2 */
   restarts?: number;
@@ -80,6 +106,17 @@ export interface FitOptions {
   normalMaxSamples?: number;
   /** Also apply the normal term in the per-candidate conservative fits; default false */
   normalInCandidates?: boolean;
+  /**
+   * Extra structure-proposal generators (src/fit/proposals.ts, RESEARCH.md
+   * option C), run alongside the axis-aligned deepest-voxel seeds. They use
+   * field.normals (else central differences). Default ALL_GENERATORS; [] gives
+   * the original axis-aligned-only search.
+   */
+  generators?: ProposalGenerator[];
+  /** Largest uncovered components the generators look at per step; default 3 */
+  maxComponents?: number;
+  /** Called synchronously as the search progresses */
+  onProgress?: (event: FitProgressEvent) => void;
 }
 
 export interface FitStep {
@@ -120,6 +157,10 @@ interface Candidate {
   op: 'union' | 'subtract';
   kind: string;
   node: SdfNode;
+  /** Tree the candidate is joined to (null for the first primitive) */
+  base?: SdfNode | null;
+  /** From the region generators (proposals.ts) rather than the axis-aligned seeds */
+  generated?: boolean;
 }
 
 function axisStep(field: ReferenceField, i: number, axis: number, dir: number): number {
@@ -238,7 +279,10 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   const vs = voxelSizeOf(field);
   const extent = field.bounds.max.x - field.bounds.min.x;
   const maxPrims = options.maxPrimitives ?? 4;
-  const kinds = options.primitives ?? ['sphere', 'box', 'cylinder', 'torus'];
+  const kinds = options.primitives ?? ['sphere', 'box', 'cylinder', 'torus', 'plane'];
+  const generators = options.generators ?? ALL_GENERATORS;
+  const refNormals = generators.length ? referenceNormals(field) : null;
+  const emit = options.onProgress ?? (() => {});
   const minImp = options.minImprovement ?? 0.1;
   const target = options.targetLoss ?? (0.1 * vs) ** 2;
   const lr = options.lr ?? 0.02;
@@ -263,20 +307,82 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   interface State { res: RefineResult; grow: SdfNode; prims: number; history: FitStep[] }
   const beam = Math.max(1, options.beamWidth ?? 3);
   const asym = options.conservativeWeight ?? 8;
-  const expandWidth = Math.max(1, options.expandWidth ?? Infinity);
+  const expandWidth = Math.max(1, options.expandWidth ?? (generators.length ? 8 : Infinity));
   let states: State[] = [];
   const finished: State[] = [];
+  /** Best `n` states, skipping near-duplicates (loss within 0.5% of a kept state with the same primitive kinds). */
+  const distinctStates = (sorted: State[], n: number): State[] => {
+    const out: State[] = [];
+    const sig = (s: State) => s.history.map((h) => h.op + h.kind.split(':')[0].replace(/[xyz]$/, '')).sort().join();
+    for (const s of sorted) {
+      if (out.length >= n) break;
+      if (!out.some((o) => sig(o) === sig(s) && Math.abs(o.res.loss - s.res.loss) <= 0.005 * o.res.loss)) out.push(s);
+    }
+    return out;
+  };
 
-  /** Conservatively fit every candidate on top of a state, full-refine the best `beam` of them. */
+  // Small near-surface probe set for spotting duplicate proposals.
+  const probe = (() => {
+    const near: number[] = [];
+    for (let k = 0; k < samples.ref.length; k++) if (Math.abs(samples.ref[k]) <= band) near.push(k);
+    const step = Math.max(1, Math.floor(near.length / 256));
+    const pick = near.filter((_, i) => i % step === 0);
+    return { x: Float64Array.from(pick, (k) => samples.x[k]), y: Float64Array.from(pick, (k) => samples.y[k]), z: Float64Array.from(pick, (k) => samples.z[k]) };
+  })();
+  const probeValues = (n: SdfNode) => {
+    const { param, raw } = parameterize(n);
+    return new BatchEvaluator(compileProgram(param), probe).forward(raw);
+  };
+  /** Drop generator proposals that (on the probe points) duplicate an earlier candidate with the same op and base. */
+  const dedupe = (cands: Candidate[]): Candidate[] => {
+    const kept: { c: Candidate; v: ArrayLike<number> }[] = [];
+    const tolSq = (0.25 * vs) ** 2 * probe.x.length;
+    for (const c of cands) {
+      const v = probeValues(c.node);
+      const dup = c.generated && kept.some((k) => {
+        if (k.c.op !== c.op || k.c.base !== c.base) return false;
+        let e = 0;
+        for (let i = 0; i < v.length && e <= tolSq; i++) e += (v[i] - k.v[i]) ** 2;
+        return e <= tolSq;
+      });
+      if (!dup) kept.push({ c, v });
+    }
+    return kept.map((k) => k.c);
+  };
+
+  /**
+   * Conservatively fit every candidate on top of a state, full-refine the best
+   * `expandWidth` of them. The axis-aligned seeds grow the conservative tree;
+   * the region generators look at what the full refine (`res`) still gets
+   * wrong, so they also find concavities to subtract, and build on it.
+   */
   const expand = (state: State | null): State[] => {
     const prims = (state?.prims ?? 0) + 1;
-    const base = state?.grow ?? null;
-    const model = base ? evaluateTreeOnField(base, field, points) : null;
-    const cands = [
-      ...proposeCandidates(field, model, 'union', kinds),
-      ...(base && options.allowSubtract !== false ? proposeCandidates(field, model, 'subtract', kinds) : []),
+    const grow = state?.grow ?? null;
+    const full = state?.res.tree ?? null;
+    const model = grow ? evaluateTreeOnField(grow, field, points) : null;
+    const subtractOk = !!grow && options.allowSubtract !== false;
+    const regionOpts = { generators, kinds, maxComponents: options.maxComponents };
+    const withBase = (base: SdfNode | null, generated: boolean) => (c: { op: 'union' | 'subtract'; kind: string; node: SdfNode }): Candidate =>
+      ({ ...c, base, generated });
+    const cands: Candidate[] = [
+      ...proposeCandidates(field, model, 'union', kinds).map(withBase(grow, false)),
+      ...(subtractOk ? proposeCandidates(field, model, 'subtract', kinds) : []).map(withBase(grow, false)),
     ];
-    const quick = cands.map((cand) => {
+    if (refNormals) {
+      // what the conservative tree leaves uncovered (built on it) ...
+      cands.push(...proposeFromRegions(field, refNormals, model, 'union', regionOpts).map(withBase(grow, true)));
+      if (subtractOk) cands.push(...proposeFromRegions(field, refNormals, model, 'subtract', regionOpts).map(withBase(grow, true)));
+      // ... and what the full refine still gets wrong (built on that)
+      if (full) {
+        const fullModel = evaluateTreeOnField(full, field, points);
+        cands.push(...proposeFromRegions(field, refNormals, fullModel, 'union', regionOpts).map(withBase(full, true)));
+        if (subtractOk) cands.push(...proposeFromRegions(field, refNormals, fullModel, 'subtract', regionOpts).map(withBase(full, true)));
+      }
+    }
+    const unique = refNormals ? dedupe(cands) : cands;
+    const quick = unique.map((cand) => {
+      const base = cand.base;
       const tree = base ? (cand.op === 'union' ? union(base, cand.node) : subtract(base, cand.node)) : cand.node;
       const { param, raw } = parameterize(tree);
       const candSize = parameterize(cand.node).param.size;
@@ -291,12 +397,14 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
     });
     quick.sort((a, b) => a.res.loss - b.res.loss);
     const children: State[] = [];
-    for (const { cand, res } of quick.slice(0, expandWidth)) {
+    // The first level has a single parent, so every first primitive gets a full refine.
+    for (const { cand, res } of state ? quick.slice(0, expandWidth) : quick) {
       const full = refine({ param: res.param, raw: res.raw }, samples, {
         ...common, iterations: options.refineIterations ?? 150, patience: 30, tolerance: 1e-4,
       });
       const accepted = !state || full.loss < state.res.loss * (1 - minImp);
       const step: FitStep = { primitives: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: full.loss, accepted };
+      emit({ type: 'candidate', depth: prims, op: cand.op, kind: cand.kind, candidateLoss: res.loss, loss: full.loss, accepted, proposed: unique.length });
       if (accepted) children.push({ res: full, grow: res.tree, prims, history: [...(state?.history ?? []), step] });
     }
     return children;
@@ -305,6 +413,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   // Every single-primitive start is kept (the best first primitive by its own
   // loss is often not the best foundation, e.g. one cylinder spanning two
   // spheres); deeper levels keep the best `beam` partial solutions.
+  emit({ type: 'depth', depth: 1, states: 1, bestLoss: Infinity });
   states = expand(null);
   const reached = () => [...finished, ...states].some((s) => s.res.distanceLoss <= target);
   while (states.length) {
@@ -314,13 +423,15 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       break;
     }
     const next: State[] = [];
+    const growable = states.filter((s) => s.prims < maxPrims);
+    if (growable.length) emit({ type: 'depth', depth: growable[0].prims + 1, states: growable.length, bestLoss: Math.min(...states.map((s) => s.res.loss)) });
     for (const s of states) {
       const kids = s.prims < maxPrims ? expand(s) : [];
       if (kids.length) next.push(...kids);
       else finished.push(s);
     }
     next.sort((a, b) => a.res.loss - b.res.loss);
-    states = next.slice(0, beam);
+    states = refNormals ? distinctStates(next, beam) : next.slice(0, beam);
   }
   // Fewest primitives among solutions within target, else the lowest loss.
   finished.sort((a, b) => {
@@ -340,6 +451,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   });
   if (polished.loss < current.loss) current = polished;
 
+  emit({ type: 'done', loss: current.distanceLoss, primitives: countPrimitives(current.tree) });
   const grid = Float32Array.from(evaluateTreeOnField(current.tree, field, points));
   const { param: fp, raw: fr } = parameterize(current.tree);
   const fprog = compileProgram(fp);

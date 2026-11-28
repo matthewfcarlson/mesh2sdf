@@ -2,7 +2,7 @@
 
 import { fitMesh } from './greedy';
 import { downsampleFactor, downsampleField } from './downsample';
-import { isWorkerRequest, resolveFitSettings, type WorkerResponse } from './worker-protocol';
+import { describeProgressEvent, isWorkerRequest, resolveFitSettings, type WorkerResponse } from './worker-protocol';
 
 const post = (m: WorkerResponse, transfer: Transferable[] = []) =>
   (self as unknown as { postMessage(m: unknown, t: Transferable[]): void }).postMessage(m, transfer);
@@ -29,6 +29,8 @@ self.onmessage = (ev: MessageEvent) => {
         maxPrimitives: s.maxPrimitives,
         targetLoss: (s.targetVoxels * vs) ** 2,
         primitives: s.primitives,
+        generators: s.generators,
+        onProgress: (event) => post({ type: 'progress', message: describeProgressEvent(event, vs), event }),
       }
     );
     const program = result.encoded.data.slice(0, result.encoded.count * 8);
