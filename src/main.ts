@@ -16,6 +16,9 @@ import { SliceViewer, SliceAxis, ViewMode } from './viz';
 import { computeDistanceField, readDistanceFieldData, DistanceField, SignMode } from './sdf';
 import { SdfEvaluator, FieldComparator } from './rpn';
 import { formatProgram, listPrimitives } from './fit/describe';
+import { FitView, queryFitViewElements } from './ui/fit-view';
+import { createAnimationPanel, type AnimationPanel } from './ui/animation-panel';
+import { setupTabs, type Tabs } from './ui/tabs';
 import { isWorkerResponse, type FitRequest, type FitResultMessage } from './fit/worker-protocol';
 
 // UI Elements
@@ -49,6 +52,10 @@ let stopFitTick: (() => void) | null = null;
 let fittedBuffer: GPUBuffer | null = null;
 let evaluator: SdfEvaluator | null = null;
 let comparator: FieldComparator | null = null;
+let fitView: FitView | null = null;
+let animationPanel: AnimationPanel | null = null;
+let tabs: Tabs | null = null;
+let currentMeshName = 'mesh';
 
 function setStatus(message: string): void {
   statusDiv.textContent = message;
@@ -106,7 +113,16 @@ function updateUI(): void {
   fitCancelBtn.style.display = fitWorker ? 'block' : 'none';
 }
 
+function disposeFitView(): void {
+  animationPanel?.setTarget(null); // cancels playback / recording before GPU resources go away
+  fitView?.destroy();
+  fitView = null;
+  tabs?.setEnabled('3d', false);
+  document.getElementById('fit-panels')!.hidden = true;
+}
+
 function clearFit(): void {
+  disposeFitView();
   fittedBuffer?.destroy();
   fittedBuffer = null;
   sliceViewer?.setFitted(null);
@@ -142,6 +158,16 @@ async function finishFit(res: FitResultMessage): Promise<void> {
   for (const o of Array.from(viewModeSelect.options)) o.disabled = false;
   viewModeSelect.value = 'fitted';
   renderSlice();
+  disposeFitView();
+  document.getElementById('fit-panels')!.hidden = false;
+  tabs?.setEnabled('3d', true);
+  tabs?.select('3d'); // the view needs to be visible to size itself
+  try {
+    fitView = new FitView(device, df, df.bounds, res.tree, res.program, queryFitViewElements());
+    animationPanel?.setTarget(fitView);
+  } catch (e) {
+    showError(`3D view failed: ${e instanceof Error ? e.message : e}`);
+  }
   const vs = df.voxelSize;
   const rms = Math.sqrt(loss.mse);
   const near = Math.sqrt(loss.nearSurfaceMse);
@@ -256,6 +282,7 @@ async function handleFileLoad(event: Event): Promise<void> {
         : await loadOBJFromFile(file)
     );
     sampleSelect.value = '';
+    currentMeshName = file.name.replace(/\.[^.]+$/, '');
     setStatus(
       `Loaded mesh: ${mesh.triangleCount} triangles, ` +
         `${mesh.vertices.length / 3} vertices`
@@ -279,6 +306,7 @@ async function handleSampleLoad(): Promise<void> {
       name.toLowerCase().endsWith('.stl') ? await loadSTLFromURL(url) : await loadOBJFromURL(url)
     );
     fileInput.value = '';
+    currentMeshName = name.replace(/\.[^.]+$/, '');
     setStatus(
       `Loaded mesh: ${mesh.triangleCount} triangles, ` +
         `${mesh.vertices.length / 3} vertices`
@@ -379,6 +407,11 @@ async function init(): Promise<void> {
   viewModeSelect.addEventListener('change', renderSlice);
   fitBtn.addEventListener('click', handleFit);
   fitCancelBtn.addEventListener('click', cancelFit);
+  tabs = setupTabs([
+    { id: 'slice', tab: document.getElementById('tab-slice')!, pane: document.getElementById('slice-pane')! },
+    { id: '3d', tab: document.getElementById('tab-3d')!, pane: document.getElementById('view3d-pane')! },
+  ], (id) => { if (id === '3d') fitView?.resizeAndRender(); else renderSlice(); });
+  animationPanel = createAnimationPanel(() => `${currentMeshName}-fit`);
 
   // Initialize WebGPU
   setStatus('Initializing WebGPU...');

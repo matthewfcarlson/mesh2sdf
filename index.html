@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -43,9 +43,156 @@
         border-radius: 8px;
         overflow: hidden;
       }
-      canvas {
+      #canvas {
         max-width: 100%;
         max-height: 100%;
+      }
+      #stage {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+      .tabs {
+        display: flex;
+        gap: 0.25rem;
+      }
+      .tabs button {
+        width: auto;
+        padding: 0.5rem 1rem;
+        background: #2a2a2a;
+        color: #aaa;
+        border-radius: 6px 6px 0 0;
+      }
+      .tabs button[aria-selected="true"] {
+        background: #4a9eff;
+        color: #fff;
+      }
+      .tabs button:disabled {
+        background: #222;
+        color: #666;
+      }
+      #slice-pane #canvas-container {
+        min-height: 360px;
+      }
+      #view3d-pane[hidden],
+      #slice-pane[hidden] {
+        display: none;
+      }
+      #view3d-container {
+        background: #111;
+        border-radius: 8px;
+        overflow: hidden;
+        aspect-ratio: 16 / 9;
+        max-height: 70vh;
+        width: 100%;
+      }
+      #view3d-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        cursor: grab;
+      }
+      #view3d-canvas:active {
+        cursor: grabbing;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem 1rem;
+        padding: 0.5rem 0.25rem;
+        font-size: 0.8rem;
+        color: #ccc;
+      }
+      .toolbar label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        cursor: pointer;
+      }
+      .card {
+        background: #2a2a2a;
+        border-radius: 8px;
+        padding: 1rem;
+        min-width: 0;
+      }
+      .card h2 {
+        font-size: 0.875rem;
+        font-weight: 600;
+        margin-bottom: 0.75rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #888;
+      }
+      #fit-panels {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 0.75rem;
+      }
+      #fit-panels[hidden] {
+        display: none;
+      }
+      .stepper {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 0.5rem;
+      }
+      .stepper button,
+      .btn-row button {
+        width: auto;
+        padding: 0.4rem 0.75rem;
+      }
+      .stepper input[type="range"] {
+        flex: 1;
+        min-width: 0;
+      }
+      #step-label,
+      #anim-summary,
+      #anim-status {
+        font-size: 0.75rem;
+        color: #aaa;
+      }
+      #selection-info {
+        margin: 0.5rem 0;
+        padding: 0.4rem 0.6rem;
+        background: #222;
+        border-left: 4px solid #555;
+        border-radius: 4px;
+        font-size: 0.75rem;
+        color: #ddd;
+      }
+      #tree-container {
+        background: #1d222c;
+        border-radius: 6px;
+        padding: 0.5rem;
+        max-height: 640px;
+        min-height: 120px;
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin: 0.75rem 0;
+      }
+      .grid2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.5rem 0.75rem;
+      }
+      .grid2 label {
+        display: block;
+        font-size: 0.75rem;
+        margin-bottom: 0.2rem;
+        color: #bbb;
+      }
+      select {
+        width: 100%;
+      }
+      #anim-progress {
+        width: 100%;
+        display: none;
       }
       #controls {
         width: 300px;
@@ -148,6 +295,20 @@
         border-radius: 8px;
         display: none;
       }
+      @media (max-width: 1100px) {
+        #fit-panels {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      @media (max-width: 900px) {
+        main {
+          flex-direction: column;
+        }
+        #controls {
+          width: 100%;
+          overflow-y: visible;
+        }
+      }
     </style>
   </head>
   <body>
@@ -155,9 +316,70 @@
       <h1>SDF Mesh Approximation</h1>
     </header>
     <main>
-      <div id="canvas-container">
-        <canvas id="canvas" width="512" height="512"></canvas>
-      </div>
+      <section id="stage">
+        <div class="tabs" role="tablist">
+          <button id="tab-slice" role="tab" aria-selected="true" aria-controls="slice-pane">Slice view</button>
+          <button id="tab-3d" role="tab" aria-selected="false" aria-controls="view3d-pane" disabled title="Available after a fit completes">3D view</button>
+        </div>
+        <div id="slice-pane" role="tabpanel">
+          <div id="canvas-container">
+            <canvas id="canvas" width="512" height="512"></canvas>
+          </div>
+        </div>
+        <div id="view3d-pane" role="tabpanel" hidden>
+          <div class="toolbar" aria-label="3D view style">
+            <label><input type="checkbox" id="v3-ghost" checked /> Reference ghost</label>
+            <label><input type="checkbox" id="v3-shadows" checked /> Shadows</label>
+            <label><input type="checkbox" id="v3-ao" checked /> AO</label>
+            <label><input type="checkbox" id="v3-ground" checked /> Ground</label>
+            <label><input type="checkbox" id="v3-edges" /> Edges</label>
+            <label><input type="checkbox" id="v3-color" checked /> Colour by primitive</label>
+            <label><input type="checkbox" id="v3-light" /> Light theme</label>
+          </div>
+          <div id="view3d-container">
+            <canvas id="view3d-canvas" width="960" height="540" aria-label="3D view of the fitted shape; drag to orbit, scroll to zoom, click to select a primitive"></canvas>
+          </div>
+        </div>
+        <div id="fit-panels" hidden>
+          <div class="card">
+            <h2>Primitive tree</h2>
+            <div class="stepper">
+              <button id="step-prev" aria-label="Previous step">&minus;</button>
+              <input type="range" id="step-slider" min="1" max="1" value="1" step="1" aria-label="Number of primitives shown" />
+              <button id="step-next" aria-label="Next step">+</button>
+            </div>
+            <div id="step-label"></div>
+            <div id="selection-info"></div>
+            <div id="tree-container"></div>
+          </div>
+          <div class="card" id="anim-card">
+            <h2>Build-up animation</h2>
+            <div class="btn-row">
+              <button id="anim-play" disabled>Play</button>
+              <button id="anim-restart" disabled>Restart</button>
+            </div>
+            <div class="grid2">
+              <div><label for="anim-seconds">Seconds per primitive</label><input type="number" id="anim-seconds" min="0.05" max="30" step="0.1" value="1" /></div>
+              <div><label for="anim-hold">Hold after each (s)</label><input type="number" id="anim-hold" min="0" max="30" step="0.1" value="0.3" /></div>
+              <div><label for="anim-final-hold">Final hold (s)</label><input type="number" id="anim-final-hold" min="0" max="60" step="0.1" value="1.5" /></div>
+              <div><label for="anim-spin">Spin (deg/s)</label><input type="number" id="anim-spin" min="-720" max="720" step="5" value="30" /></div>
+              <div><label for="anim-elevation">Elevation (deg)</label><input type="number" id="anim-elevation" min="-85" max="85" step="1" value="20" /></div>
+              <div><label for="anim-fps">Frame rate</label><select id="anim-fps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></div>
+              <div><label for="anim-res">Output resolution</label><select id="anim-res"><option value="640x360">640 x 360</option><option value="1280x720" selected>1280 x 720</option><option value="1920x1080">1920 x 1080</option></select></div>
+              <div style="align-self: end"><label><input type="checkbox" id="anim-highlight" checked /> Highlight newest</label></div>
+            </div>
+            <div id="anim-summary" style="margin-top: 0.5rem"></div>
+            <div class="btn-row">
+              <button id="anim-record" disabled>Record video</button>
+              <button id="anim-png" disabled>Download PNG frames (zip)</button>
+              <button id="anim-cancel" class="secondary" style="display: none">Cancel</button>
+              <button id="anim-download" disabled>Download video</button>
+            </div>
+            <progress id="anim-progress" value="0" max="1"></progress>
+            <div id="anim-status" role="status"></div>
+          </div>
+        </div>
+      </section>
       <div id="controls">
         <h2>Input</h2>
         <div class="control-group">

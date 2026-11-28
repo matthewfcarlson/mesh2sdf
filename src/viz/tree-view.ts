@@ -16,6 +16,8 @@ export interface TreeViewOptions {
   minScale?: number;
   /** How primitives not yet added are shown (default 'dim'). */
   hiddenMode?: 'dim' | 'hide';
+  /** CSS colour for a primitive's swatch (e.g. primitiveColorCss to match the 3D view); omit for no swatch. */
+  primitiveColor?: (primitiveIndex: number) => string;
 }
 
 export interface TreeView {
@@ -149,6 +151,10 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
       el('rect', { class: 'tv-box', x: -n.w / 2, y: top, width: n.w, height: n.h, rx: n.isPrimitive ? 6 : n.h / 2 - 2 }, g);
       const ty = top + (n.detail ? 18 : 27);
       if (n.isPrimitive) {
+        if (options.primitiveColor) {
+          const sw = el('rect', { class: 'tv-swatch', x: -n.w / 2 + 3, y: top + 5, width: 4, height: n.h - 10, rx: 2 }, g);
+          sw.setAttribute('fill', options.primitiveColor(n.primitiveIndex!));
+        }
         icon(n.kind, g, -n.w / 2 + 16, top + 23);
         const tt = el('text', { class: 'tv-title', x: -n.w / 2 + 30, y: ty }, g);
         tt.textContent = `${n.primitiveIndex! + 1}. ${n.title}`;
