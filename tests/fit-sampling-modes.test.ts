@@ -4,7 +4,7 @@ import * as path from 'path';
 import { parseOBJ } from '../src/mesh/obj-loader';
 import { computeDistanceFieldCPU } from '../src/sdf/cpu-distance-field';
 import {
-  evaluateFitDense, fitMesh, fitMeshFromMesh, hybridSampleSet, makePointSpace, normalizeSampling,
+  evaluateFarField, evaluateFitDense, fitMesh, fitMeshFromMesh, hybridSampleSet, makePointSpace, normalizeSampling,
   pointAxisCandidates, pointPeaks, pointRegions, surfaceSampleSet, voxelSizeOf, evaluateNode,
 } from '../src/fit';
 import * as T from '../src/rpn/tree';
@@ -132,5 +132,26 @@ describe('evaluateFitDense', () => {
     expect(b.modelToMesh.mean).toBeCloseTo(d, 2);
     expect(b.hausdorff).toBeGreaterThan(0.95 * d);
     expect(b.hausdorff).toBeLessThan(1.1 * d);
+  });
+
+  it('far field: exact sphere ~0 error; grown sphere underestimates outside, overestimates inside', () => {
+    const a = evaluateFarField(mesh, T.sphere(R), { cells: 16 });
+    expect(a.bins.map((q) => q.loVox)).toEqual([0, 1, 3, 8]);
+    expect(a.bins.reduce((s, q) => s + q.count, 0)).toBe(16 ** 3);
+    expect(a.all.count).toBe(16 ** 3);
+    expect(a.all.meanAbs).toBeLessThan(a.tol); // faceting only (tol = 0.1 vox)
+    expect(a.all.overRate).toBeLessThan(0.05);
+    const d = 0.1 * R;
+    const b = evaluateFarField(mesh, T.sphere(R + d), { cells: 16 });
+    expect(b.all.meanSigned).toBeCloseTo(-d, 2);
+    const far = b.bins[3];
+    expect(far.count).toBeGreaterThan(0);
+    // outside points read closer than they are, inside points farther
+    expect(far.underRate).toBeGreaterThan(0.3);
+    expect(far.overRate).toBeGreaterThan(0.1);
+    expect(far.underRate + far.overRate).toBeGreaterThan(0.99);
+    expect(b.all.maxOver).toBeGreaterThan(0.9 * d); // inside points
+    // evaluateFitDense includes it by default
+    expect(evaluateFitDense(mesh, T.sphere(R), { surfacePoints: 2000, gridResolution: 24, normalPoints: 200, farFieldCells: 8 }).farField?.all.count).toBe(512);
   });
 });

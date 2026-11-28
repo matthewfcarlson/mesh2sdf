@@ -27,6 +27,15 @@ export interface FitSettings {
    * without it the fit falls back to 'grid'). Default DEFAULT_FIT_SETTINGS.sampling.
    */
   sampling?: FitSampling;
+  /**
+   * Weight of the samples away from the surface: grid `farWeight` (the
+   * stratified |d| > band voxels) or hybrid `volumeWeight` (the volume
+   * samples); ignored by 'surface'. Lower spends the primitives on the
+   * surface (lower Chamfer / Hausdorff) at the cost of the far-field
+   * distance accuracy (the full-grid RMS). Undefined: the library default of
+   * the mode (see RESEARCH.md, far-field weight).
+   */
+  farFieldWeight?: number;
 }
 
 export type FitSampling = 'grid' | 'surface' | 'hybrid';
@@ -46,6 +55,8 @@ export interface ResolvedFitSettings {
   symmetry: FitSymmetry;
   backend: FitBackend;
   sampling: FitSampling;
+  /** Undefined: the mode's library default */
+  farFieldWeight?: number;
 }
 
 export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto', sampling: 'hybrid' } as const;
@@ -64,6 +75,8 @@ export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
     symmetry: SYMMETRY_VALUES.includes(s.symmetry as FitSymmetry) ? (s.symmetry as FitSymmetry) : DEFAULT_FIT_SETTINGS.symmetry,
     backend: s.backend === 'gpu' ? 'gpu' : 'cpu',
     sampling: SAMPLING_VALUES.includes(s.sampling as FitSampling) ? (s.sampling as FitSampling) : DEFAULT_FIT_SETTINGS.sampling,
+    farFieldWeight: s.farFieldWeight !== undefined && Number.isFinite(s.farFieldWeight) && s.farFieldWeight > 0
+      ? Math.min(1, Math.max(1e-3, s.farFieldWeight)) : undefined,
   };
 }
 
@@ -96,6 +109,8 @@ export interface FitResultMessage {
   backend?: FitBackend;
   /** Sample source the fit used */
   sampling?: FitSampling;
+  /** Far-field weight the fit used (grid farWeight / hybrid volumeWeight; 0 for 'surface') */
+  farFieldWeight?: number;
 }
 
 export interface FitProgressMessage {

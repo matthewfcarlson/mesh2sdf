@@ -6,6 +6,7 @@
 
 import { fitMesh } from '../fit/greedy';
 import { downsampleFactor, downsampleField } from '../fit/downsample';
+import { effectiveFarFieldWeight } from '../fit/samples';
 import { describeProgressEvent, resolveFitSettings, type FitRequest, type FitSampling, type WorkerResponse } from '../fit/worker-protocol';
 import { computeBounds, type Mesh } from '../mesh/types';
 import { fitMeshGpu } from './fit-mesh';
@@ -32,7 +33,7 @@ export async function runFitRequest(
   const gpu = s.backend === 'gpu';
   post({
     type: 'progress',
-    message: `fitting ${ds.resolution}^3 grid (max ${s.maxPrimitives} primitives, ${gpu ? 'GPU' : 'CPU'}, ${s.sampling} samples)...`,
+    message: `fitting ${ds.resolution}^3 grid (max ${s.maxPrimitives} primitives, ${gpu ? 'GPU' : 'CPU'}, ${s.sampling} samples${s.farFieldWeight !== undefined ? `, far-field weight ${s.farFieldWeight}` : ''})...`,
   });
   const vs = (bounds.max.x - bounds.min.x) / ds.resolution;
   const field = { data: ds.data, resolution: ds.resolution, bounds };
@@ -43,8 +44,10 @@ export async function runFitRequest(
     vertices: req.mesh.vertices, indices: req.mesh.indices, triangleCount: req.mesh.indices.length / 3,
     bounds: computeBounds(req.mesh.vertices),
   } : undefined;
+  // one far-field knob: grid farWeight / hybrid volumeWeight (undefined: the library default)
+  const w = s.farFieldWeight;
   const options = {
-    sampling: { mode: sampling },
+    sampling: { mode: sampling, ...(w === undefined ? {} : sampling === 'grid' ? { farWeight: w } : sampling === 'hybrid' ? { volumeWeight: w } : {}) },
     mesh,
     maxPrimitives: s.maxPrimitives,
     targetLoss: (s.targetVoxels * vs) ** 2,
@@ -75,6 +78,7 @@ export async function runFitRequest(
       elapsedMs: performance.now() - t0,
       backend: gpu ? 'gpu' : 'cpu',
       sampling,
+      farFieldWeight: effectiveFarFieldWeight(options.sampling),
     },
     [program.buffer]
   );

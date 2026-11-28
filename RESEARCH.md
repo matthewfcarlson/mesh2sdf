@@ -423,7 +423,8 @@ normal exact from the BVH. Default is still `'grid'`, bit-identical
   tolerances), mirror detection (`detectSymmetry`, exact on suzanne), and
   the reported `fieldLoss` / `normalError`.
 - `volumeWeight` (hybrid, default 0.1) scales the volume samples' weights.
-  `farWeight` (grid, default 1) does the same to the grid's stratified far
+  `farWeight` (grid, default 1 at the time; now 0.1 for fits, see "Status:
+  far-field weight" below) does the same to the grid's stratified far
   samples, as a control.
 
 **Fair metric** (`src/fit/dense-eval.ts`, `scripts/fit-sampling-bench.ts`).
@@ -545,3 +546,229 @@ progress note) when a request has no mesh. Checked in real Chrome
 (Playwright, headless: false, --enable-unsafe-webgpu, GPU fit in the
 worker): suzanne 64^3, 12 primitives, hybrid fit in 2.7 s. The 3D view and
 the build-up animation work.
+
+
+### Status: far-field weight (grid `farWeight` default 0.1; hybrid `volumeWeight` stays 0.1)
+
+Question: should grid fits default to `farWeight: 0.1`, and is hybrid's
+`volumeWeight: 0.1` the right default? A lower far weight makes the fit
+spend its primitives near the surface, so the far-field distances get
+worse. The risk to check was that the model would then claim more free
+space than there is, so that sphere tracing skips surfaces.
+
+**Setup.** `scripts/fit-sampling-bench.ts` (new flags `--far`, `--vw`,
+`--trees`) on the GPU backend under Node / Dawn (no Chrome). 32^3, budgets
+12 and 24, seeds 1-4, suzanne / teapot / bunny:
+- grid at farWeight 1 / 0.3 / 0.1 / 0.03 / 0.01;
+- hybrid at volumeWeight 1 / 0.3 / 0.1 / 0.03.
+That is 216 fits. Then:
+- CPU backend, 2 seeds (grid 1 / 0.3 / 0.1 / 0.03, hybrid 0.3 / 0.1 / 0.03;
+  84 fits);
+- the sanity meshes once;
+- `searchRestarts: 2` and `anneal: { iterations: 15 }` (budget 24, 4 seeds,
+  grid 1 vs 0.1).
+The metrics are those of `evaluateFitDense` (Chamfer / Hausdorff in 32^3
+voxels, normal angle in degrees) plus the full-grid wRMS32, and a new
+far-field metric.
+
+**New far-field metric** (`evaluateFarField` in `src/fit/dense-eval.ts`,
+added to `DenseEvalResult.farField`; `farFieldCells: 0` turns it off). It
+takes one jittered point per cell of a 32^3 lattice over the padded volume
+and compares the model distance m with the exact signed mesh distance t
+(BVH, pseudonormal sign). Points are binned by |t| in [0,1), [1,3), [3,8)
+and [8,inf) vox. Per bin it reports:
+- the mean signed error m - t, and the mean / rms of |m - t|;
+- the overestimation rate |m| > |t| + 0.1 vox (and the rate at + 1 vox);
+- the underestimation rate;
+- the max of |m| - |t|;
+- the sign mismatch rate.
+
+**Grid, GPU** (Chamfer ± sd / Hausdorff ± sd / normal deg / wRMS32; mean of
+4 seeds):
+
+| mesh, budget | w 1 (old) | w 0.3 | w 0.1 (new default) | w 0.03 | w 0.01 |
+|---|---|---|---|---|---|
+| suzanne 12 | 0.235±0.019 / 1.50±0.20 / 29.0 / 0.258 | 0.209±0.012 / 1.33±0.05 / 27.7 / 0.260 | 0.210±0.012 / 1.41±0.15 / 28.7 / 0.293 | 0.195±0.013 / 1.33±0.14 / 27.3 / 0.355 | 0.193±0.008 / 1.36±0.20 / 27.7 / 0.464 |
+| suzanne 24 | 0.190±0.009 / 1.21±0.19 / 26.6 / 0.211 | 0.163±0.007 / 1.00±0.09 / 25.4 / 0.202 | 0.160±0.007 / 1.01±0.12 / 24.8 / 0.226 | 0.153±0.009 / 0.97±0.11 / 24.8 / 0.265 | 0.150±0.010 / 1.06±0.07 / 25.0 / 0.335 |
+| teapot 12 | 0.160±0.008 / 1.15±0.09 / 16.7 / 0.200 | 0.147±0.032 / 1.10±0.07 / 16.5 / 0.219 | 0.160±0.012 / 1.04±0.17 / 16.7 / 0.250 | 0.125±0.026 / 0.94±0.08 / 15.0 / 0.284 | 0.124±0.026 / 1.06±0.32 / 14.7 / 0.311 |
+| teapot 24 | 0.147±0.016 / 1.01±0.14 / 15.8 / 0.176 | 0.138±0.037 / 1.04±0.09 / 16.1 / 0.198 | 0.118±0.011 / 0.93±0.12 / 14.8 / 0.203 | 0.091±0.012 / 0.90±0.15 / 13.7 / 0.213 | 0.089±0.013 / 1.05±0.32 / 13.4 / 0.231 |
+| bunny 12 | 0.300±0.008 / 1.82±0.18 / 22.6 / 0.384 | 0.272±0.001 / 1.66±0.04 / 22.0 / 0.403 | 0.247±0.018 / 1.72±0.11 / 21.6 / 0.426 | 0.245±0.018 / 2.11±0.56 / 20.7 / 0.529 | 0.236±0.010 / 2.09±0.83 / 20.9 / 0.625 |
+| bunny 24 | 0.205±0.010 / 1.64±0.02 / 19.0 / 0.265 | 0.178±0.004 / 1.63±0.01 / 17.4 / 0.271 | 0.181±0.011 / 1.63±0.01 / 18.0 / 0.310 | 0.168±0.006 / 1.63±0.02 / 17.4 / 0.377 | 0.162±0.004 / 1.64±0.01 / 17.3 / 0.446 |
+
+Paired against farWeight 1 (24 pairs each; mean delta, with wins = lower in
+brackets):
+
+| grid w | dChamfer | dHausdorff | dNormal deg | dwRMS32 | d far-field abs, \|t\| >= 8 vox |
+|---|---|---|---|---|---|
+| 0.3 | -0.022 (19/24) | -0.096 (17/24) | -0.77 (19/24) | +0.010 (9/24) | +0.03 |
+| **0.1** | -0.027 (21/24) | -0.099 (16/24) | -0.85 (18/24) | +0.036 (2/24) | +0.08 |
+| 0.03 | -0.043 (24/24) | -0.076 (20/24) | -1.80 (24/24) | +0.088 (1/24) | +0.17 |
+| 0.01 | -0.047 (24/24) | -0.014 (14/24) | -1.77 (24/24) | +0.153 (1/24) | +0.28 |
+
+Far field, grid, GPU (mean over the 3 meshes x 2 budgets x 4 seeds; vox):
+
+| grid w | mean \|m - t\|, \|t\| in [0,1) / [1,3) / [3,8) / 8+ | mean m - t, [3,8) / 8+ | over > 0.1 vox, % | over > 1 vox, % (worst bin) | max (\|m\| - \|t\|) mean (worst) | sign mismatch % |
+|---|---|---|---|---|---|---|
+| 1 | 0.21 / 0.21 / 0.19 / 0.17 | -0.03 / -0.05 | 29 | 0.22 | 1.10 (1.64) | 1.12 |
+| 0.3 | 0.19 / 0.20 / 0.21 / 0.20 | -0.05 / -0.08 | 26 | 0.10 | 1.04 (1.45) | 1.00 |
+| 0.1 | 0.18 / 0.21 / 0.24 / 0.25 | -0.08 / -0.14 | 24 | 0.06 | 0.97 (1.41) | 0.99 |
+| 0.03 | 0.17 / 0.21 / 0.29 / 0.34 | -0.15 / -0.27 | 19 | 0.04 | 0.90 (1.24) | 0.94 |
+| 0.01 | 0.16 / 0.22 / 0.34 / 0.46 | -0.21 / -0.40 | 17 | 0.03 | 0.92 (1.65) | 0.92 |
+
+The far-field error grows with lower weight, but in the safe direction. The
+model *under*-estimates the far distance: m - t goes negative, and bunny 12
+at w 0.01 reaches -0.85 vox beyond 8 vox. Overestimation (the case that
+matters for sphere tracing) goes *down*:
+- the rate goes from 29% to 17% (0.1 vox tolerance);
+- the max overestimate shrinks;
+- the sign mismatch drops.
+The extra far-field error is a looser bound, not a dangerous one.
+
+**CPU confirmation** (2 seeds, 12 pairs vs w 1):
+
+| grid w | dChamfer | dHausdorff | dNormal deg | dwRMS32 |
+|---|---|---|---|---|
+| 0.3 | -0.028 (10/12) | -0.087 (9/12) | -1.79 (10/12) | +0.002 (6/12) |
+| 0.1 | -0.031 (12/12) | -0.236 (10/12) | -1.49 (11/12) | +0.037 (0/12) |
+| 0.03 | -0.050 (12/12) | -0.116 (9/12) | -1.79 (11/12) | +0.079 (1/12) |
+
+**Interactions** (GPU, budget 24, 4 seeds, 12 pairs of grid 0.1 vs 1).
+Chamfer / Hausdorff, w 1 -> w 0.1:
+- with `searchRestarts: 2`, the gain holds: dChamfer -0.020 (11/12), dHaus
+  -0.087 (8/12), dNormal -0.73 (9/12), dwRMS32 +0.042.
+  - suzanne 0.184 / 1.39 -> 0.156 / 1.14
+  - teapot 0.123 / 0.93 -> 0.114 / 0.92
+  - bunny 0.202 / 1.63 -> 0.180 / 1.63
+- with `anneal: { iterations: 15 }`, the gain holds: dChamfer -0.029
+  (12/12), dHaus -0.062 (6/12, a tie), dNormal -1.68 (12/12), dwRMS32 +0.025.
+  - suzanne 0.183 / 1.21 -> 0.152 / 1.00
+  - teapot 0.132 / 0.94 -> 0.107 / 0.97
+  - bunny 0.202 / 1.64 -> 0.172 / 1.63
+  The anneal energy is loss + lambda * primitives, and the loss is smaller
+  under w 0.1. So the same lambda penalises primitives relatively more, but
+  the fits still used 23.8 primitives on average (vs 22.4 at w 1).
+Wall time is the same: within ±1 s, depending on GPU contention.
+
+**Sanity meshes** (GPU, budgets 12 / 24, grid 1 / 0.1 / 0.03, hybrid 0.3 /
+0.1). Every fit is 1 primitive. Chamfer / Hausdorff are within 0.003 /
+0.016 vox of grid w 1:
+- sphere 0.019 / 0.05
+- cube 0 / 0
+- torus 0.024-0.026 / 0.085-0.10
+- cylinder 0.012 / 0.05
+Torus is the largest move: Hausdorff 0.085 -> 0.093 at w 0.1.
+
+**Hybrid volumeWeight** (GPU, 24 pairs against the default 0.1):
+
+| hybrid vw | dChamfer | dHausdorff | dNormal deg | dwRMS32 |
+|---|---|---|---|---|
+| 1 | +0.026 (1/24) | +0.043 (7/24) | +1.49 (3/24) | -0.018 (17/24) |
+| 0.3 | +0.007 (11/24) | -0.008 (13/24) | +0.68 (5/24) | -0.022 (19/24) |
+| 0.03 | -0.002 (13/24) | +0.089 (6/24) | +0.33 (9/24) | +0.013 (9/24) |
+
+On the CPU (12 pairs vs 0.1):
+- vw 0.3: dChamfer -0.005 (8/12), dHaus +0.048 (4/12);
+- vw 0.03: dChamfer -0.012 (10/12), dHaus +0.107 (4/12).
+Hybrid's far field barely changes below 0.3 (its 16^3 volume samples are
+sparse anyway). 0.03 raises the overestimation rate (> 1 vox: 0.42% in the
+worst bin, vs 0.25% at 0.1) and the worst max overestimate (2.15 vox).
+**Decision: hybrid keeps 0.1.** Its Chamfer / normals tie or beat 0.3, at a
+small wRMS32 cost; 0.03 hurts Hausdorff.
+
+**Raymarch safety** (`scripts/raymarch-safety.ts`, the CPU mirror of
+raymarch.wgsl's `march()`):
+- cone epsilon `max(px * t / 2, 1e-4 radius)`;
+- 8 viewpoints, 96^2 pixels, clipped to the padded volume;
+- compared against exact ray / mesh-triangle hits (BVH), and against a
+  robust trace of the same model at 48^2 (steps capped at 0.5 vox, with
+  sign-change bisection);
+- a Lipschitz probe: the finite-difference |grad m| at 4000 volume points.
+
+Run on suzanne and teapot (budget 24, seeds 1-2) and bunny 12 (seed 2, the
+fit with the worst Hausdorff at w 0.01), at grid w 1 / 0.1 / 0.01:
+- Lipschitz: max |grad m| = 1.000 in every fit, 0 points above 1.01. The
+  fitted trees (CSG of exact primitives, uniform scale) are conservative
+  bounds of their own surface at any weight, so sphere tracing cannot
+  overshoot the *model* surface. Mesh-relative overestimation (above) is
+  fit error, not tracer error.
+- Tracer-induced error, at maxSteps 160 and step 0.9 (the shader defaults):
+  - robust hit but sphere-trace miss: 0-0.2% of the model's pixels (grazing
+    silhouette rays);
+  - hit more than 1 vox behind the robust hit: 0-0.13%;
+  - no dependence on the weight (w 1: 0-0.12%, w 0.01: 0-0.21%, both
+    within the pixel noise).
+- Step budget: about 4-5.5 steps per ray inside the box. No ray exhausts
+  64 steps. At maxSteps 16, 1.3-3.5% of rays run out (step 1.0 < 0.9 <
+  0.8), again independent of the weight.
+- Against the mesh (maxSteps 160, step 0.9; holes = mesh hit, model miss;
+  spurious = model hit, mesh miss; both as fractions of mesh pixels):
+
+| fit | holes w 1 / 0.1 / 0.01 | spurious w 1 / 0.1 / 0.01 | mean depth err vox |
+|---|---|---|---|
+| suzanne 24 s1 | 2.4% / 1.1% / 0.9% | 3.7% / 5.1% / 5.8% | 0.47 / 0.44 / 0.45 |
+| suzanne 24 s2 | 0.8% / 0.5% / 0.8% | 5.9% / 5.7% / 5.9% | 0.48 / 0.46 / 0.46 |
+| teapot 24 s1 | 0.7% / 0.9% / 0.5% | 6.1% / 6.4% / 7.5% | 0.44 / 0.44 / 0.45 |
+| teapot 24 s2 | 1.9% / 0.5% / 0.7% | 5.8% / 6.5% / 6.9% | 0.51 / 0.43 / 0.43 |
+| bunny 12 s2 | 4.7% / 2.3% / 2.0% | 5.9% / 6.5% / 7.1% | 0.70 / 0.68 / 0.63 |
+
+  Lower weight trades holes for a slightly fatter silhouette: about +1% of
+  spurious pixels at 0.01, +0.5% at 0.1. This is the fit's geometry, and it
+  matches the signed far-field error.
+- Step-size safety factor: 0.8 instead of 0.9 removes no artefact (there is
+  no overshoot to remove) and costs about 10% more steps. **No change to
+  the raymarcher.**
+
+**Decision.**
+- `fitMesh` / `fitMeshGpu` grid fits now default to `farWeight: 0.1`
+  (`GRID_FAR_WEIGHT` in `src/fit/samples.ts`, applied in `fitMeshCore`).
+  `selectSamples` itself still defaults to 1, because it is the unbiased
+  wRMS32 metric used by the scripts and tests. This changes existing grid
+  results: the trees, and the reported `loss` (now weighted by 0.1 in the
+  far field, so numerically smaller). Pass `sampling: { farWeight: 1 }` to
+  reproduce the old fits exactly.
+- `scripts/fit-baseline.ts -- --far 1` prints the old fingerprint, unchanged
+  (checked against HEAD). The new default fingerprint:
+
+```
+cube 24: loss 4.59700322331745e-18 prims 1 hist box:normals
+torus 24: loss 0.0000011688065922872506 prims 1 hist torusx
+suzanne 24 {maxPrimitives:4}: loss 0.003060443103017212 prims 4 hist cylindery,box,sphere:fit,cylinder:pca
+suzanne 32 {maxPrimitives:12}: loss 0.0006614671765991701 prims 12 hist cylinder:fit,box,torusz,torusx,box:peak,sphere:peak,box:peak,box:peak,cylinder:peak,box:peak:pair,box:peak:pair,cylinder:peak-disk
+teapot 24 {maxPrimitives:6,searchRestarts:2,polishClamp:[2,1]}: loss 0.003725826591177356 prims 6 hist cylinder:fit,cylinder:fit,cylinder:pca-disk,cylinder:peak-disk:pair,cylinder:peak-disk:pair,box:peak
+```
+
+- Why 0.1 and not 0.03 / 0.01: below 0.1 the Chamfer still improves (0.03
+  vs 0.1: -0.017, 21/24), but Hausdorff stops improving: lower in 16/24
+  pairs, yet +0.024 on the mean because of a heavy tail. In that tail the weakly constrained far field starts growing stray
+  surfaces. Bunny 12 at w 0.03 / 0.01 has model->mesh maxima of 2.8 and
+  3.3 vox on seed 2 (vs 1.6-2.0 at w 1 / 0.1), and the Hausdorff sd rises
+  to 0.56-0.83. The far-field error also doubles again (0.34 / 0.46 vox
+  beyond 8 vox), and the full-grid RMS in the UI degrades visibly
+  (suzanne 64^3, 12 prims, UI: 0.49 vox at w 1, 0.56 at 0.1, 1.52 at 0.01).
+  0.1 also matches hybrid's default, so one knob means the same in both
+  modes.
+- Ambiguous parts:
+  - 0.3 is nearly as good on Chamfer (-0.022) at almost no wRMS32 cost
+    (+0.010), but it is the weaker setting on the CPU and on normals.
+  - At budget 12, teapot gains nothing at w 0.1 (0.160 vs 0.160).
+  - Hausdorff wins are 16/24, not a sweep. Bunny at budget 24 is pinned at
+    1.63-1.64 at every weight (one thin feature).
+- If far-field distances matter (CSG with other SDFs, a full-grid RMS
+  target), use `farWeight: 1`, or the UI's "1" option.
+
+**UI.** A "Far-field weight" select next to "Fit samples" sets
+`FitSettings.farFieldWeight`:
+- "Default (0.1)", plus 1, 0.3, 0.1, 0.03, 0.01;
+- the tooltip explains the trade-off;
+- it is disabled for surface-only samples.
+`runFitRequest` maps it to grid `farWeight` or hybrid `volumeWeight`, for
+both the worker and the main-thread GPU fallback (the same function). The
+result message reports the weight it used, shown in the status line.
+Checked in real Chrome (Playwright, headless: false,
+--enable-unsafe-webgpu, GPU fit in the worker; suzanne 64^3, 12 primitives):
+- grid at default / 1 / 0.01: status "far-field weight 0.1 / 1 / 0.01", UI
+  RMS 0.56 / 0.49 / 1.52 vox, programs of 65 / 63 / 67 instructions;
+- hybrid at default / 1: 0.67 / 0.48 vox;
+- the 3D view renders each fit, and no console errors.
+The main-thread fallback was not exercised (Chrome has WebGPU in workers).
+It shares `runFitRequest`, which the Node unit test covers.

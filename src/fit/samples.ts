@@ -101,6 +101,20 @@ export type SampleMode = 'grid' | 'surface' | 'hybrid';
 /** Default SampleOptions.volumeWeight of 'hybrid' sampling (see RESEARCH.md, sampling modes). */
 export const HYBRID_VOLUME_WEIGHT = 0.1;
 
+/**
+ * Default SampleOptions.farWeight of a 'grid' fit (fitMesh / fitMeshGpu; see
+ * RESEARCH.md, far-field weight). selectSamples itself defaults to 1, the
+ * unbiased full-grid weighting used as an evaluation metric. Pass
+ * `sampling: { farWeight: 1 }` for the fits of before this default (0.1).
+ */
+export const GRID_FAR_WEIGHT = 0.1;
+
+/** The far-field weight a fit in `mode` uses: grid farWeight / hybrid volumeWeight (surface: none, 0). */
+export function effectiveFarFieldWeight(o: SampleOptions | undefined): number {
+  const mode = o?.mode ?? 'grid';
+  return mode === 'grid' ? o?.farWeight ?? GRID_FAR_WEIGHT : mode === 'hybrid' ? o?.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 0;
+}
+
 export interface SampleOptions {
   /** Sample source; default 'grid' */
   mode?: SampleMode;
@@ -119,7 +133,11 @@ export interface SampleOptions {
    * from the shells, and the fit spends its capacity near the surface.
    */
   volumeWeight?: number;
-  /** grid: multiplier on the far (stratified, |ref| > band) samples' weights; default 1 */
+  /**
+   * grid: multiplier on the far (stratified, |ref| > band) samples' weights.
+   * selectSamples defaults to 1 (the unbiased full-grid weighting); fitMesh
+   * defaults to GRID_FAR_WEIGHT (0.1).
+   */
   farWeight?: number;
   /** Near-surface half-width (distance units); default 2 voxels */
   band?: number;

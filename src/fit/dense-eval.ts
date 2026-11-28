@@ -14,6 +14,9 @@
  *   hausdorff       max of both maxima (also the 99th percentiles)
  *   normals         angle between the model gradient (central differences)
  *                   and the face normal at a subset of the mesh points
+ *   farField        model vs exact signed mesh distance at jittered volume
+ *                   points, binned by the true |distance| (evaluateFarField):
+ *                   signed / absolute error, over- and underestimation rates
  *
  * Distances are world units; callers divide by the mesh diagonal or a voxel.
  */
@@ -40,6 +43,11 @@ export interface DenseEvalOptions {
   /** Volume to search the model surface in (default: the padded 32^3 fit volume) */
   bounds?: BoundingBox;
   seed?: number;
+  /**
+   * Far-field error (evaluateFarField): jittered stratified volume points,
+   * cells per axis (default 32; 0 skips it)
+   */
+  farFieldCells?: number;
 }
 
 export interface DistanceStats { mean: number; rms: number; p99: number; max: number; count: number }
@@ -56,6 +64,121 @@ export interface DenseEvalResult {
   diag: number;
   /** Voxel of the default padded 32^3 volume */
   vox32: number;
+  /** Model vs true mesh distance through the volume (absent with farFieldCells: 0) */
+  farField?: FarFieldResult;
+}
+
+/** Default far-field bins: |true distance| edges in vox32 (last bin open). */
+export const FAR_FIELD_BINS_VOX = [0, 1, 3, 8] as const;
+
+/**
+ * Errors of the model distance m against the true signed mesh distance t in
+ * one |t| bin. Distances are world units. "Over" means |m| > |t| + tol: the
+ * model claims more free space than there is around the mesh surface, so a
+ * sphere tracer stepping by |m| can step past the mesh surface (though not
+ * past the model's own zero set while the model is 1-Lipschitz).
+ */
+export interface FarFieldBin {
+  /** |t| range in vox32 ([lo, hi), hi Infinity for the last bin) */
+  loVox: number;
+  hiVox: number;
+  count: number;
+  /** mean of m - t */
+  meanSigned: number;
+  /** mean / rms of |m - t| */
+  meanAbs: number;
+  rms: number;
+  /** fraction with |m| > |t| + tol */
+  overRate: number;
+  /** fraction with |m| > |t| + bigTol (default 1 vox) */
+  overRateBig: number;
+  /** fraction with |m| < |t| - tol */
+  underRate: number;
+  /** max of |m| - |t| (0 if never above) */
+  maxOver: number;
+  /** fraction with sign(m) != sign(t) */
+  signMismatchRate: number;
+}
+
+export interface FarFieldResult {
+  bins: FarFieldBin[];
+  /** Tolerance used for over / under (world units) */
+  tol: number;
+  /** All points together */
+  all: FarFieldBin;
+}
+
+export interface FarFieldOptions {
+  /** Volume (default: the padded 32^3 fit volume of the mesh) */
+  bounds?: BoundingBox;
+  /** Jittered stratified points: one per cell of cells^3 (default 32) */
+  cells?: number;
+  /** Bin edges of |t| in vox32 (default FAR_FIELD_BINS_VOX) */
+  binsVox?: readonly number[];
+  /** over / under tolerance in vox32 (default 0.1) */
+  tolVox?: number;
+  /** overRateBig tolerance in vox32 (default 1) */
+  bigTolVox?: number;
+  seed?: number;
+}
+
+/**
+ * Far-field error of a fitted tree: model vs exact signed mesh distance (BVH,
+ * pseudonormal sign) at one jittered point per cell of a cells^3 lattice over
+ * the volume, binned by the true |distance| (see FarFieldBin).
+ */
+export function evaluateFarField(mesh: Mesh, tree: SdfNode, options: FarFieldOptions = {}): FarFieldResult {
+  const vol = computeVolumeBounds(mesh.bounds, { resolution: 32, padding: 0.1 });
+  const b = options.bounds ?? vol.bounds;
+  const vox = vol.voxelSize;
+  const C = Math.max(1, Math.floor(options.cells ?? 32));
+  const edges = (options.binsVox ?? FAR_FIELD_BINS_VOX).map((e) => e * vox);
+  const tol = (options.tolVox ?? 0.1) * vox, bigTol = (options.bigTolVox ?? 1) * vox;
+  const rng = makeRng(options.seed ?? 7);
+  const n = C * C * C;
+  const pts = { x: new Float64Array(n), y: new Float64Array(n), z: new Float64Array(n) };
+  const sx = (b.max.x - b.min.x) / C, sy = (b.max.y - b.min.y) / C, sz = (b.max.z - b.min.z) / C;
+  let o = 0;
+  for (let k = 0; k < C; k++)
+    for (let j = 0; j < C; j++)
+      for (let i = 0; i < C; i++, o++) {
+        pts.x[o] = b.min.x + (i + rng()) * sx;
+        pts.y[o] = b.min.y + (j + rng()) * sy;
+        pts.z[o] = b.min.z + (k + rng()) * sz;
+      }
+  const m = evaluateTreeAt(tree, pts);
+  const bvh = mesh.triangleCount >= 16 ? buildBvh(mesh) : undefined;
+  const pn = computePseudonormals(mesh);
+  const t = new Float64Array(n);
+  for (let i = 0; i < n; i++) t[i] = meshSignedDistance(mesh, [pts.x[i], pts.y[i], pts.z[i]], pn, { bvh }).distance;
+  const binOf = (a: number) => {
+    let k = 0;
+    while (k + 1 < edges.length && a >= edges[k + 1]) k++;
+    return k;
+  };
+  const acc = (lo: number, hi: number) => ({ lo, hi, count: 0, s: 0, a: 0, a2: 0, over: 0, overBig: 0, under: 0, maxOver: 0, sign: 0 });
+  const bins = edges.map((e, k) => acc(e, k + 1 < edges.length ? edges[k + 1] : Infinity));
+  const all = acc(0, Infinity);
+  for (let i = 0; i < n; i++) {
+    const at = Math.abs(t[i]), am = Math.abs(m[i]), e = m[i] - t[i];
+    for (const q of [bins[binOf(at)], all]) {
+      q.count++; q.s += e; q.a += Math.abs(e); q.a2 += e * e;
+      if (am > at + tol) q.over++;
+      if (am > at + bigTol) q.overBig++;
+      if (am < at - tol) q.under++;
+      q.maxOver = Math.max(q.maxOver, am - at);
+      if ((m[i] < 0) !== (t[i] < 0)) q.sign++;
+    }
+  }
+  const fin = (q: ReturnType<typeof acc>): FarFieldBin => {
+    const c = q.count || 1;
+    return {
+      loVox: q.lo / vox, hiVox: q.hi / vox, count: q.count,
+      meanSigned: q.s / c, meanAbs: q.a / c, rms: Math.sqrt(q.a2 / c),
+      overRate: q.over / c, overRateBig: q.overBig / c, underRate: q.under / c, maxOver: q.maxOver, signMismatchRate: q.sign / c,
+    };
+  };
+  return { bins: bins.map(fin), tol, all: fin(all) };
 }
 
 /** Evaluate a tree at many points in chunks (bounded evaluator memory). */
@@ -219,7 +342,9 @@ export function evaluateFitDense(mesh: Mesh, tree: SdfNode, options: DenseEvalOp
     angles[i] = (Math.acos(c) * 180) / Math.PI;
   }
   const as = stats(angles);
+  const ffCells = options.farFieldCells ?? 32;
   return {
+    ...(ffCells > 0 ? { farField: evaluateFarField(mesh, tree, { bounds, cells: ffCells, seed: (options.seed ?? 1) + 6 }) } : {}),
     meshToModel, modelToMesh,
     chamfer: (meshToModel.mean + modelToMesh.mean) / 2,
     hausdorff: Math.max(meshToModel.max, modelToMesh.max),

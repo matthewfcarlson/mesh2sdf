@@ -1,7 +1,11 @@
 /**
  * CPU fitMesh regression fingerprint (used to check refactors are exact):
  *
- *   npx vite-node scripts/fit-baseline.ts
+ *   npx vite-node scripts/fit-baseline.ts [-- --far 1]
+ *
+ * Grid fits default to farWeight GRID_FAR_WEIGHT (0.1) since the far-field
+ * study (RESEARCH.md); `--far 1` reproduces the fingerprint of the fits made
+ * before that default (the fingerprint lines in RESEARCH.md list both).
  */
 
 import * as fs from 'node:fs';
@@ -17,7 +21,10 @@ const cases: [string, number, FitOptions][] = [
   ['suzanne', 32, { maxPrimitives: 12 }],
   ['teapot', 24, { maxPrimitives: 6, searchRestarts: 2, polishClamp: [2, 1] }],
 ];
-for (const [name, res, opts] of cases) {
+const fi = process.argv.indexOf('--far');
+const far = fi >= 0 ? Number(process.argv[fi + 1]) : undefined;
+for (const [name, res, opts0] of cases) {
+  const opts: FitOptions = far === undefined ? opts0 : { ...opts0, sampling: { farWeight: far } };
   const mesh = parseOBJ(fs.readFileSync(path.resolve(__dirname, `../public/meshes/${name}.obj`), 'utf-8'));
   const field = computeDistanceFieldCPU(mesh, { resolution: res });
   const t0 = performance.now();

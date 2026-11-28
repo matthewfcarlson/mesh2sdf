@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import * as T from '../../src/rpn/tree';
 import { parameterize } from '../../src/fit/params';
 import { appendBounds, appendedObjective, evaluateNode, frozenObjective } from '../../src/fit/chain';
-import { evaluateFitDense, fitMesh, makeObjective, selectSamples, voxelSizeOf, type FitProgressEvent } from '../../src/fit';
+import { evaluateFitDense, fitMesh, GRID_FAR_WEIGHT, makeObjective, selectSamples, voxelSizeOf, type FitProgressEvent } from '../../src/fit';
 import { computeDistanceFieldCPU } from '../../src/sdf/cpu-distance-field';
 import { GpuRefiner, fitMeshGpu } from '../../src/fit-gpu';
 import { getNodeGPU, loadSampleMesh, nodeGpuSkipReason, withValidation } from './node-gpu';
@@ -73,7 +73,7 @@ describe.skipIf(!gpu)('GPU frozen-outer jobs and fitMeshGpu', () => {
     const vs = voxelSizeOf(field);
     const events: FitProgressEvent[] = [];
     const r = await fitMeshGpu(refiner, field, { maxPrimitives: 12, onProgress: (e) => events.push(e) });
-    // CPU (seed 1): weighted RMS 0.288 voxel
+    // CPU (seed 1): weighted RMS 0.288 voxel at farWeight 1 (lower at the default GRID_FAR_WEIGHT)
     expect(Math.sqrt(r.loss) / vs).toBeLessThan(0.33);
     expect(r.primitiveCount).toBe(12);
     expect(r.history.some((h) => h.kind.endsWith(':pair'))).toBe(true);
@@ -81,7 +81,7 @@ describe.skipIf(!gpu)('GPU frozen-outer jobs and fitMeshGpu', () => {
     expect(new Set(events.map((e) => e.type))).toEqual(new Set(['depth', 'candidate', 'stage', 'extend', 'done']));
     // the reported loss is re-scored in f64
     const { param, raw } = parameterize(r.tree);
-    expect(r.loss).toBeCloseTo(makeObjective(param, selectSamples(field)).distanceLoss(raw), 10);
+    expect(r.loss).toBeCloseTo(makeObjective(param, selectSamples(field, { farWeight: GRID_FAR_WEIGHT })).distanceLoss(raw), 10);
     // cancel between batches
     const ac = new AbortController();
     const p = fitMeshGpu(refiner, field, { maxPrimitives: 12, signal: ac.signal, onBatch: () => ac.abort() });

@@ -55,7 +55,7 @@ import { makeObjective, refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
 import { ALL_GENERATORS, proposeFromPeaks, proposeFromRegions, type ProposalGenerator } from './proposals';
 import { detectSymmetry, fitFrozenMirrored, mirroredSamples, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
-import { gridPoints, HYBRID_VOLUME_WEIGHT, normalizeSampling, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleMode, type SampleOptions, type SampleSet } from './samples';
+import { GRID_FAR_WEIGHT, gridPoints, HYBRID_VOLUME_WEIGHT, normalizeSampling, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleMode, type SampleOptions, type SampleSet } from './samples';
 import type { Mesh } from '../mesh/types';
 import { buildBvh, type Bvh } from '../sdf/bvh';
 import { computeDistanceFieldCPU } from '../sdf/cpu-distance-field';
@@ -141,7 +141,10 @@ export interface FitOptions {
    * SampleMode). With a mesh mode the structure proposals also run on the
    * samples (point-proposals.ts); the field is still used for the volume
    * bounds, the voxel length scale, mirror-symmetry detection and the
-   * reported fieldLoss / normalError.
+   * reported fieldLoss / normalError. Far-field weights: grid `farWeight`
+   * defaults to GRID_FAR_WEIGHT (0.1; `{ farWeight: 1 }` reproduces the
+   * fits made before that default), hybrid `volumeWeight` to
+   * HYBRID_VOLUME_WEIGHT (0.1). The reported `loss` uses these weights.
    */
   sampling?: SampleOptions | SampleMode;
   /** The mesh the field was computed from (required by sampling mode 'surface' / 'hybrid') */
@@ -576,7 +579,8 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
     if (vw !== 1) for (let i = 0; i < set.weight.length; i++) if (set.kind[i] === 1) set.weight[i] *= vw;
     return set;
   };
-  const makeSet = (o: SampleOptions): SampleSet => (meshMode ? meshSet(o) : selectSamples(field, o));
+  const makeSet = (o: SampleOptions): SampleSet =>
+    (meshMode ? meshSet(o) : selectSamples(field, { ...o, farWeight: o.farWeight ?? GRID_FAR_WEIGHT }));
   const samples: SampleSet = makeSet({ ...options.sampling, band });
   // Search samples: optionally sparser (searchSampling), the rest uses `samples`.
   const searchSampling: SampleOptions | undefined = options.searchSampling

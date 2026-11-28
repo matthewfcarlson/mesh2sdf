@@ -59,6 +59,12 @@ describe('worker protocol', () => {
     expect(resolveFitSettings().backend).toBe('cpu');
     expect(resolveFitSettings({ backend: 'gpu' }).backend).toBe('gpu');
     expect(resolveFitSettings({ backend: 'x' as never }).backend).toBe('cpu');
+    expect(resolveFitSettings().farFieldWeight).toBeUndefined();
+    expect(resolveFitSettings({ farFieldWeight: 0.1 }).farFieldWeight).toBe(0.1);
+    expect(resolveFitSettings({ farFieldWeight: 5 }).farFieldWeight).toBe(1);
+    expect(resolveFitSettings({ farFieldWeight: 1e-9 }).farFieldWeight).toBe(1e-3);
+    expect(resolveFitSettings({ farFieldWeight: 0 }).farFieldWeight).toBeUndefined();
+    expect(resolveFitSettings({ farFieldWeight: NaN }).farFieldWeight).toBeUndefined();
   });
   it('describes extension and stage progress', () => {
     const vs = 0.1;
@@ -102,5 +108,32 @@ describe('runFitRequest with mesh samples (CPU)', () => {
     const b = await run(false);
     expect(b.at(-1)).toMatchObject({ type: 'result', sampling: 'grid' });
     expect(b.some((x) => x.type === 'progress' && /falls back/.test(x.message ?? ''))).toBe(true);
+  });
+
+  it('maps the far-field weight to grid farWeight / hybrid volumeWeight', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const { parseOBJ } = await import('../src/mesh/obj-loader');
+    const { computeDistanceFieldCPU } = await import('../src/sdf/cpu-distance-field');
+    const { runFitRequest } = await import('../src/fit-gpu/run-fit-request');
+    const { GRID_FAR_WEIGHT, HYBRID_VOLUME_WEIGHT } = await import('../src/fit/samples');
+    const m = parseOBJ(fs.readFileSync(path.join(__dirname, '..', 'public', 'meshes', 'torus.obj'), 'utf-8'));
+    const f = computeDistanceFieldCPU(m, { resolution: 16 });
+    const run = async (sampling: 'grid' | 'hybrid', farFieldWeight?: number) => {
+      let res: { farFieldWeight?: number; loss?: number } = {};
+      await runFitRequest({
+        type: 'fit', data: f.data, resolution: 16, bounds: f.bounds, settings: { sampling, farFieldWeight, maxPrimitives: 1 },
+        mesh: sampling === 'hybrid' ? { vertices: m.vertices.slice(), indices: m.indices.slice() } : undefined,
+      }, (msg) => { if (msg.type === 'result') res = msg; });
+      return res;
+    };
+    expect((await run('grid')).farFieldWeight).toBe(GRID_FAR_WEIGHT);
+    expect((await run('hybrid')).farFieldWeight).toBe(HYBRID_VOLUME_WEIGHT);
+    expect((await run('hybrid', 0.3)).farFieldWeight).toBe(0.3);
+    const g1 = await run('grid', 1), g01 = await run('grid', 0.1);
+    expect(g1.farFieldWeight).toBe(1);
+    expect(g01.farFieldWeight).toBe(0.1);
+    // the weighted loss changes (the far samples count less)
+    expect(g01.loss).not.toBe(g1.loss);
   });
 });

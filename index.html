@@ -446,6 +446,17 @@
           </select>
         </div>
         <div class="control-group">
+          <label for="fit-far-weight" title="Weight of the fit samples away from the surface (grid: voxels beyond the 2-voxel band; mesh samples: the volume samples). Lower values spend the primitives on the surface itself (closer surface, lower Chamfer / Hausdorff) but the distances far from the surface get less accurate (higher full-grid RMS). The fitted model stays a conservative distance bound either way, so the 3D view renders it without tracing artifacts. Ignored for surface-only samples.">Far-field weight</label>
+          <select id="fit-far-weight" title="Weight of the fit samples away from the surface. Lower: closer surface, less accurate far-field distances (higher full-grid RMS). Ignored for surface-only samples.">
+            <option value="auto" selected>Default (0.1)</option>
+            <option value="1">1 (unbiased; fits before the 0.1 default)</option>
+            <option value="0.3">0.3</option>
+            <option value="0.1">0.1</option>
+            <option value="0.03">0.03</option>
+            <option value="0.01">0.01</option>
+          </select>
+        </div>
+        <div class="control-group">
           <label><input type="checkbox" id="fit-gpu" disabled /> Use GPU for fitting</label>
         </div>
         <button id="fit-btn" disabled>Fit</button>

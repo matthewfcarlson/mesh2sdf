@@ -43,6 +43,7 @@ let fitTarget: HTMLInputElement;
 let fitResSelect: HTMLSelectElement;
 let fitGpuCheckbox: HTMLInputElement;
 let fitSamplingSelect: HTMLSelectElement;
+let fitFarWeightSelect: HTMLSelectElement;
 let viewModeSelect: HTMLSelectElement;
 
 // State
@@ -191,7 +192,8 @@ async function finishFit(res: FitResultMessage): Promise<void> {
   fitInfo.style.display = 'block';
   setStatus(
     `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid` +
-      `${res.backend ? ` (${res.backend.toUpperCase()}${res.sampling ? `, ${res.sampling} samples` : ''})` : ''}; ` +
+      `${res.backend ? ` (${res.backend.toUpperCase()}${res.sampling ? `, ${res.sampling} samples` : ''}` +
+        `${res.farFieldWeight ? `, far-field weight ${res.farFieldWeight}` : ''})` : ''}; ` +
       `RMS ${(rms / vs).toFixed(2)} voxels`
   );
 }
@@ -236,6 +238,7 @@ function handleFit(): void {
     symmetry: (document.getElementById('fit-symmetry') as HTMLSelectElement).value as FitSettings['symmetry'],
     backend: fitGpuCheckbox.checked && !fitGpuCheckbox.disabled ? 'gpu' : 'cpu',
     sampling: fitSamplingSelect.value as FitSettings['sampling'],
+    farFieldWeight: fitFarWeightSelect.value === 'auto' ? undefined : parseFloat(fitFarWeightSelect.value),
   };
   const readRequest = async (): Promise<FitRequest> => ({
     type: 'fit', data: await readDistanceFieldData(gpuContext!, df), resolution: df.resolution, bounds: df.bounds, settings,
@@ -448,6 +451,11 @@ async function init(): Promise<void> {
   fitResSelect = document.getElementById('fit-res') as HTMLSelectElement;
   fitGpuCheckbox = document.getElementById('fit-gpu') as HTMLInputElement;
   fitSamplingSelect = document.getElementById('fit-sampling') as HTMLSelectElement;
+  fitFarWeightSelect = document.getElementById('fit-far-weight') as HTMLSelectElement;
+  // the far-field weight has no effect on surface-only samples
+  const syncFarWeight = () => { fitFarWeightSelect.disabled = fitSamplingSelect.value === 'surface'; };
+  fitSamplingSelect.addEventListener('change', syncFarWeight);
+  syncFarWeight();
   viewModeSelect = document.getElementById('view-mode') as HTMLSelectElement;
 
   // Set up event listeners
