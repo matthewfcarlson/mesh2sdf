@@ -2,9 +2,13 @@
  * WebGPU context initialization and management.
  */
 
-export interface GPUContext {
+/** The part of a context that compute-only code needs (no canvas): usable headless / under Node. */
+export interface GPUComputeContext {
   device: GPUDevice;
   queue: GPUQueue;
+}
+
+export interface GPUContext extends GPUComputeContext {
   canvas: HTMLCanvasElement;
   context: GPUCanvasContext;
   format: GPUTextureFormat;
@@ -80,6 +84,14 @@ export async function initWebGPU(canvas: HTMLCanvasElement): Promise<GPUContext>
     context,
     format,
   };
+}
+
+/**
+ * Wrap an existing device (e.g. a Node WebGPU device in tests) as a
+ * compute-only context for computeDistanceField and friends.
+ */
+export function createContextFromDevice(device: GPUDevice): GPUComputeContext {
+  return { device, queue: device.queue };
 }
 
 /**

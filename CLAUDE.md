@@ -11,7 +11,8 @@ Browser-based (WebGPU) tool that converts a triangle mesh into a signed distance
 - `npm run dev` — Vite dev server (needs a WebGPU-capable browser)
 - `npm run build` — `tsc && vite build`
 - `npm run typecheck` — `tsc --noEmit`
-- `npm test` — `vitest run` (Node environment, tests in `tests/**/*.test.ts`)
+- `npm test` — `vitest run` (Node environment, tests in `tests/**/*.test.ts`, excluding `tests/gpu/`)
+- `npm run test:gpu` — real-GPU parity tests (`tests/gpu/*.gpu.test.ts`, `vitest.gpu.config.ts`) run in Node through the `webgpu` package (Dawn bindings; no browser). Skips with a warning when no adapter exists or `SKIP_GPU_TESTS=1`; not run in CI
 - Single test file: `npx vitest run tests/obj-loader.test.ts`; by name: `npx vitest run -t "pattern"`
 - `node scripts/take-screenshots.mjs` — Playwright screenshots of the app (used by the PR screenshots workflow after a build)
 - `node scripts/generate-test-meshes.mjs` — regenerates the sample meshes in `public/meshes/`
@@ -30,3 +31,5 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, then build on Node 20.
 ## Testing notes
 
 Tests run in plain Node with no GPU, so they cover the pure logic (loaders, bounds/volume math, error types, support detection, and the sample models in `public/meshes/`). GPU dispatch itself isn't unit-tested; verify it in a browser.
+
+GPU tests (`npm run test:gpu`): `tests/gpu/node-gpu.ts` exports `getNodeGPU()` (shared `{adapter, device, ctx}` or `null`) and `withValidation()`; use `createContextFromDevice(device)` (`src/webgpu/context.ts`) to pass a headless context to `computeDistanceField`. The Dawn `GPU` instance must stay referenced (it is, in `node-gpu.ts`) or GC causes a native segfault. They cover GPU vs CPU distance fields (both sign modes, normals), BVH vs brute force, `sdf-eval.wgsl` vs `evaluateRPN`, `sdf-compare.wgsl` vs `computeLoss`, and `raymarch.wgsl` sdf parity. Normals are compared by fraction because medial-axis voxels have ambiguous normals.

@@ -2,7 +2,7 @@
  * Distance field generation from meshes using WebGPU compute shaders.
  */
 
-import { GPUContext, createBuffer, createShaderModule } from '../webgpu/context';
+import { GPUComputeContext, createBuffer, createShaderModule } from '../webgpu/context';
 import { Mesh, BoundingBox, boundsCenter, boundsSize } from '../mesh/types';
 import distanceFieldShader from '../shaders/mesh-distance.wgsl?raw';
 import { computePseudonormals } from './pseudonormals';
@@ -143,7 +143,7 @@ export function computeVolumeBounds(
  * Compute a signed distance field from a triangle mesh.
  */
 export async function computeDistanceField(
-  ctx: GPUContext,
+  ctx: GPUComputeContext,
   mesh: Mesh,
   config: Partial<DistanceFieldConfig> = {},
   gpuOptions: GpuFieldOptions = {}
@@ -291,7 +291,7 @@ export async function computeDistanceField(
 }
 
 /** Read every texel of the field's texture (channels per texel: 1 for r32float, 4 for rgba32float). */
-async function readTexels(ctx: GPUContext, df: DistanceField): Promise<{ texels: Float32Array; channels: number }> {
+async function readTexels(ctx: GPUComputeContext, df: DistanceField): Promise<{ texels: Float32Array; channels: number }> {
   const { device, queue } = ctx;
   const res = df.resolution;
   const channels = df.withNormals ? 4 : 1;
@@ -330,7 +330,7 @@ async function readTexels(ctx: GPUContext, df: DistanceField): Promise<{ texels:
  * layout (z*res + y)*res + x, for either texture layout.
  */
 export async function readDistanceFieldData(
-  ctx: GPUContext,
+  ctx: GPUComputeContext,
   df: DistanceField
 ): Promise<Float32Array> {
   const { texels, channels } = await readTexels(ctx, df);
@@ -345,7 +345,7 @@ export async function readDistanceFieldData(
  * voxel, same order as readDistanceFieldData (matches CpuDistanceField.normals).
  */
 export async function readDistanceFieldNormals(
-  ctx: GPUContext,
+  ctx: GPUComputeContext,
   df: DistanceField
 ): Promise<Float32Array> {
   if (!df.withNormals) throw new Error('readDistanceFieldNormals: field was computed without normals');
