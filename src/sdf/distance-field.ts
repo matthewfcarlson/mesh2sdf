@@ -7,6 +7,15 @@ import { Mesh, BoundingBox, boundsCenter, boundsSize } from '../mesh/types';
 import distanceFieldShader from '../shaders/mesh-distance.wgsl?raw';
 import { computePseudonormals } from './pseudonormals';
 import { resolveSignMode, SIGN_MODE_ID, type SignMode, type SignModeOption } from './winding-number';
+import { buildBvh, WINDING_BETA } from './bvh';
+import {
+  packBvhForGpu,
+  resolveDistanceAccel,
+  GPU_BVH_STACK_SIZE,
+  type DistanceAccel,
+  type DistanceAccelOption,
+  type PackedGpuBvh,
+} from './gpu-bvh';
 
 export interface DistanceFieldConfig {
   /** Resolution of the 3D texture (e.g., 64 for 64³) */
@@ -43,6 +52,23 @@ export interface DistanceField {
   voxelSize: number;
   /** Sign mode actually used (after resolving 'auto') */
   signMode: SignMode;
+  /** Closest-triangle acceleration actually used (after resolving 'auto') */
+  accel?: DistanceAccel;
+}
+
+/** GPU-only options for computeDistanceField (mirrors CpuFieldOptions). */
+export interface GpuFieldOptions {
+  /**
+   * 'auto' (default): triangle BVH when the mesh has at least
+   * BVH_TRIANGLE_THRESHOLD triangles (and its depth fits the shader's
+   * traversal stack), else brute force. 'bvh' / 'brute' force either; both
+   * give the same closest triangle (ties to the lowest index).
+   */
+  accel?: DistanceAccelOption;
+  /** With the BVH in winding sign mode: exact O(T) winding number instead of the hierarchical dipole approximation (default false). */
+  exactWinding?: boolean;
+  /** Dipole far-field ratio for the hierarchical winding number (default WINDING_BETA). */
+  windingBeta?: number;
 }
 
 /**
@@ -119,7 +145,8 @@ export function computeVolumeBounds(
 export async function computeDistanceField(
   ctx: GPUContext,
   mesh: Mesh,
-  config: Partial<DistanceFieldConfig> = {}
+  config: Partial<DistanceFieldConfig> = {},
+  gpuOptions: GpuFieldOptions = {}
 ): Promise<DistanceField> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   const { device, queue } = ctx;
@@ -165,11 +192,30 @@ export async function computeDistanceField(
     'Mesh Pseudonormals'
   );
 
+  // Triangle BVH (bindings 5-7). The brute-force path binds small dummy
+  // buffers since the pipeline layout includes them either way.
+  let accel = mesh.triangleCount > 0 ? resolveDistanceAccel(mesh.triangleCount, gpuOptions.accel) : 'brute';
+  let packed: PackedGpuBvh | null = null;
+  if (accel === 'bvh') {
+    packed = packBvhForGpu(buildBvh(mesh));
+    // Too deep for the fixed stack: every voxel would overflow and fall back
+    // to brute force inside the shader, so skip the traversal ('auto' only).
+    if ((gpuOptions.accel ?? 'auto') === 'auto' && packed.stackSize > GPU_BVH_STACK_SIZE) {
+      packed = null;
+      accel = 'brute';
+    }
+  }
+  const dummy = new Uint32Array(8);
+  const bvhNodeBuffer = createBuffer(device, packed ? packed.nodes : dummy, GPUBufferUsage.STORAGE, 'BVH Nodes');
+  const bvhWindingBuffer = createBuffer(device, packed ? packed.windingNodes : dummy, GPUBufferUsage.STORAGE, 'BVH Winding Nodes');
+  const bvhOrderBuffer = createBuffer(device, packed ? packed.order : dummy, GPUBufferUsage.STORAGE, 'BVH Triangle Order');
+
   // Create uniform buffer with volume info
   const uniformData = new Float32Array([
     volumeBounds.min.x, volumeBounds.min.y, volumeBounds.min.z, 0, // min (vec3 + padding)
     volumeBounds.max.x, volumeBounds.max.y, volumeBounds.max.z, 0, // max (vec3 + padding)
     cfg.resolution, mesh.triangleCount, SIGN_MODE_ID[signMode], SURFACE_EPS_VOXELS * voxelSize, // resolution, triangleCount, signMode, surfaceEps
+    packed ? 1 : 0, gpuOptions.windingBeta ?? WINDING_BETA, gpuOptions.exactWinding ? 1 : 0, 0, // useBvh, windingBeta, exactWinding, pad
   ]);
 
   const uniformBuffer = createBuffer(
@@ -201,6 +247,9 @@ export async function computeDistanceField(
       { binding: 2, resource: { buffer: indexBuffer } },
       { binding: 3, resource: texture.createView() },
       { binding: 4, resource: { buffer: normalBuffer } },
+      { binding: 5, resource: { buffer: bvhNodeBuffer } },
+      { binding: 6, resource: { buffer: bvhWindingBuffer } },
+      { binding: 7, resource: { buffer: bvhOrderBuffer } },
     ],
   });
 
@@ -226,6 +275,9 @@ export async function computeDistanceField(
   indexBuffer.destroy();
   normalBuffer.destroy();
   uniformBuffer.destroy();
+  bvhNodeBuffer.destroy();
+  bvhWindingBuffer.destroy();
+  bvhOrderBuffer.destroy();
 
   return {
     texture,
@@ -234,6 +286,7 @@ export async function computeDistanceField(
     bounds: volumeBounds,
     voxelSize,
     signMode,
+    accel,
   };
 }
 

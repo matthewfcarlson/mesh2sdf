@@ -10,8 +10,8 @@
  *    `center` (area-weighted centroid, 3), `radius` (max vertex distance
  *    from `center`)
  *
- * Because the arrays are flat and index-based they could be uploaded to a
- * GPU storage buffer as-is (see the note at the bottom of this file).
+ * The arrays are flat and index-based, so they upload to GPU storage buffers
+ * directly (see the note at the bottom of this file).
  *
  * Closest-triangle search is exact: branch and bound with squared
  * point-AABB distance, near child first. Ties on squared distance resolve to
@@ -337,13 +337,9 @@ export function bvhWindingNumber(
 }
 
 /*
- * GPU note (not implemented): `bounds` (f32 x6, pad to vec4 pairs), `right`,
- * `start`, `count` and `order` can be uploaded as storage buffers and
- * traversed in WGSL with a fixed-size local stack (e.g. array<u32, 32>; depth
- * is bounded by log2(T) for SAH/median splits plus a few). The loop body is
- * identical to bvhClosestTriangle: pop, skip if boxDistSq > best, else test
- * leaf triangles with the existing closestPointOnTriangle routine and keep
- * the lowest-index tie-break. The existing pseudonormal buffer is indexed by
- * the original triangle id (`order[i]`), so it needs no reordering. For
- * winding mode upload areaNormal/center/radius the same way.
+ * GPU: src/sdf/gpu-bvh.ts packs these arrays into storage buffers and
+ * src/shaders/mesh-distance.wgsl traverses them with a fixed-size stack using
+ * the same rules as bvhClosestTriangle (near child first, lowest-index ties)
+ * and bvhWindingNumber (dipole far field). The pseudonormal buffer stays
+ * indexed by original triangle id (`order[i]`).
  */
