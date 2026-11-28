@@ -1,7 +1,8 @@
 /**
  * Animation recording utilities, independent of any renderer:
  *   FrameSequencer  pure per-frame schedule (build step, blend, camera angles)
- *   recordCanvas    MediaRecorder + canvas.captureStream -> WebM/MP4 Blob
+ *   recordCanvas    MediaRecorder + canvas.captureStream -> WebM/MP4 Blob (real-time
+ *                   fallback; exact WebCodecs export lives in video-encode.ts)
  *   captureFramesPNG  one PNG Blob per frame (+ createZip for a store-only .zip)
  *   downloadBlob
  */

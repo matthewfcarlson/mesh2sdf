@@ -1,11 +1,12 @@
 /**
  * Build-up animation panel: preview playback on the page's 3D view and
- * recording (WebM / PNG zip) on a separate offscreen canvas, so the on-page
+ * recording (WebCodecs MP4/WebM with MediaRecorder fallback, or PNG zip) on a separate offscreen canvas, so the on-page
  * view keeps its size. Markup lives in index.html (#anim-*).
  */
 
 import { RaymarchView } from '../viz';
 import { captureFramesPNG, downloadBlob, frameName, pickVideoMimeType, recordCanvas, zipFrames } from '../viz/recorder';
+import { encodeCanvasVideo, isVideoEncoderAvailable, pickVideoCodec } from '../viz/video-encode';
 import {
   DEFAULT_ANIMATION_SETTINGS, formatDuration, outputFilename, parseResolution, planAnimation, resolveAnimationSettings,
   suggestedTiming, type AnimationSettings,
@@ -44,7 +45,10 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     status: byId('anim-status'),
   };
   const inputs = [el.seconds, el.hold, el.finalHold, el.spin, el.elevation, el.fps, el.res, el.highlight];
-  const videoSupported = pickVideoMimeType() !== null && typeof HTMLCanvasElement.prototype.captureStream === 'function';
+  // WebCodecs (exact frames) when available; MediaRecorder (real-time capture, may drop frames) otherwise.
+  const webCodecs = isVideoEncoderAvailable();
+  const videoSupported = webCodecs
+    || (pickVideoMimeType() !== null && typeof HTMLCanvasElement.prototype.captureStream === 'function');
 
   let target: FitView | null = null;
   let playing = false;
@@ -79,7 +83,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     el.restart.disabled = !has || rec;
     el.play.textContent = playing ? 'Pause' : 'Play';
     el.record.disabled = !has || rec || !videoSupported;
-    el.record.title = videoSupported ? '' : 'MediaRecorder / canvas capture is not supported in this browser';
+    el.record.title = videoSupported ? '' : 'Neither WebCodecs VideoEncoder nor MediaRecorder is supported in this browser';
     el.png.disabled = !has || rec;
     el.cancel.style.display = rec ? 'block' : 'none';
     el.progress.style.display = rec ? 'block' : 'none';
@@ -181,11 +185,24 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
         el.progress.value = done;
         el.status.textContent = `${kind === 'video' ? 'Recording' : 'Rendering'} frame ${done} / ${total}`;
       };
-      if (kind === 'video') {
+      const codec = kind === 'video' && webCodecs ? await pickVideoCodec(s.width, s.height, s.fps) : null;
+      if (codec) {
+        el.status.textContent = `Encoding ${plan.frameCount} frames at ${s.width}x${s.height} with ${codec.label} [${codec.codec}]...`;
+        const onEncodeProgress = (done: number, total: number) => {
+          el.progress.value = done;
+          el.status.textContent = `Encoding frame ${done} / ${total} (${codec.label})`;
+        };
+        const v = await encodeCanvasVideo(off, { frames: plan.frameCount, fps: s.fps, codec, signal: ctl.signal, onProgress: onEncodeProgress }, renderFrame);
+        if (ctl.signal.aborted) throw new DOMException('aborted', 'AbortError');
+        lastVideo = v.blob;
+        el.status.textContent = `Encoded ${v.frames} frames, ${formatDuration(v.duration)} ${codec.label} [${codec.codec}], `
+          + `${(v.blob.size / 1024).toFixed(0)} KiB in ${v.encodeSeconds.toFixed(1)}s. Ready to download.`;
+      } else if (kind === 'video') {
         const blob = await recordCanvas(off, { frames: plan.frameCount, fps: s.fps, signal: ctl.signal, onProgress }, renderFrame);
         if (ctl.signal.aborted) throw new DOMException('aborted', 'AbortError');
         lastVideo = blob;
-        el.status.textContent = `Recorded ${formatDuration(plan.duration)} (${(blob.size / 1024).toFixed(0)} KiB ${blob.type || 'video'}). Ready to download.`;
+        el.status.textContent = `Recorded ${formatDuration(plan.duration)} (${(blob.size / 1024).toFixed(0)} KiB ${blob.type || 'video'}, `
+          + 'MediaRecorder real-time capture). Ready to download.';
       } else {
         const frames = await captureFramesPNG(off, { frames: plan.frameCount, signal: ctl.signal, onProgress }, renderFrame);
         el.status.textContent = 'Zipping frames...';
