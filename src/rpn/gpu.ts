@@ -41,14 +41,26 @@ export function dispatchSize(resolution: number): number {
   return Math.ceil(resolution / SDF_WORKGROUP_SIZE);
 }
 
-/** Uniform block of sdf-compare.wgsl (16 bytes). */
-export function packCompareParams(resolution: number, band: number): ArrayBuffer {
+/**
+ * Uniform block of sdf-compare.wgsl (16 bytes). `refChannel` is the texel
+ * channel holding the reference distance: 0 for r32float, 3 for the
+ * rgba32float normals layout (computeDistanceField withNormals).
+ */
+export function packCompareParams(resolution: number, band: number, refChannel: 0 | 3 = 0): ArrayBuffer {
   const buf = new ArrayBuffer(16);
   const u = new Uint32Array(buf);
   u[0] = resolution;
   u[1] = dispatchSize(resolution) ** 3;
   new Float32Array(buf)[2] = band;
+  u[3] = refChannel;
   return buf;
+}
+
+/** Channel of `format` that holds the distance in a reference texture. */
+export function referenceChannel(format: GPUTextureFormat): 0 | 3 {
+  if (format === 'r32float') return 0;
+  if (format === 'rgba32float') return 3;
+  throw new Error(`unsupported reference texture format ${format}`);
 }
 
 /** Decode the folded Partial into a FieldLoss (same conventions as computeLoss). */
@@ -177,7 +189,8 @@ export class FieldComparator {
   }
 
   /**
-   * reference: r32float 3D texture (TEXTURE_BINDING), resolution^3.
+   * reference: r32float 3D texture, or rgba32float with the distance in w
+   * (computeDistanceField withNormals), TEXTURE_BINDING, resolution^3.
    * candidate: f32 storage buffer (STORAGE), same layout as evaluateToBuffer output.
    * band: near-surface half-width in distance units.
    */
@@ -189,7 +202,9 @@ export class FieldComparator {
   ): Promise<FieldLoss> {
     const { device } = this;
     const groups = dispatchSize(resolution) ** 3;
-    const params = makeBuffer(device, packCompareParams(resolution, band), GPUBufferUsage.UNIFORM);
+    const params = makeBuffer(
+      device, packCompareParams(resolution, band, referenceChannel(reference.format)), GPUBufferUsage.UNIFORM
+    );
     const partials = device.createBuffer({
       label: 'sdf-compare-partials',
       size: groups * PARTIAL_BYTES,

@@ -102,3 +102,36 @@ Open questions: gradient at voxel centres far from the surface is smooth and
 uninformative, so weight the normal term toward the near-surface band; and where
 the nearest feature is an edge or vertex the pseudonormal blends neighbouring faces,
 so the sharp-edge normals need the face normals instead.
+
+### Status: A and B implemented (opt-in)
+
+- **A.** `computeDistanceFieldCPU` / `computeDistanceField` take `withNormals`.
+  The normal is the distance gradient `sign * (p - c) / |p - c|`, which is radial
+  near edges and corners outside and the nearest face's normal inside. It falls
+  back to the feature pseudonormal within `SURFACE_EPS_VOXELS` of the surface,
+  which sidesteps the blended-pseudonormal concern above. On the GPU the texture
+  becomes rgba32float (xyz normal, w distance); the default r32float path is
+  unchanged. `FieldComparator` accepts either layout. CPU and GPU agree to
+  about 1e-6 voxel in distance. The few normals that differ (<1.3%) are all
+  exact medial ties, where both answers are valid.
+- **B.** `fitMesh({ normalWeight, eikonalWeight, normalInCandidates, ... })`
+  adds `normalWeight * vs^2 * mean(1 - n_ref . n_cand)` over near-surface
+  samples. `n_cand` comes from finite differences of the batch evaluator, and
+  `BatchEvaluator.vjp` gives the exact parameter gradient. Near the
+  candidate's creases, each sample uses the best of the central and per-axis
+  one-sided stencils. Without that, the reference normal on a symmetric grid's
+  medial planes is one arbitrary face normal, and the exact box fit of
+  cube.obj drifted by 0.04 voxel. `FitResult.normalError` reports the angle
+  between the fitted and reference normals near the surface.
+- **Measured at 24^3** (near-surface RMS / near max in voxels, mean angle in
+  degrees; base -> normalWeight 1 with normalInCandidates):
+  suzanne 0.64/2.63/39.2 -> 0.53/2.00/30.6; bunny 0.61/2.52/34.0 -> 0.59/3.04/31.3;
+  cube from spheres+cylinders 0.64/3.07/15.6 -> 0.64/3.08/15.0. Single-primitive
+  meshes (sphere, cube, cylinder, torus) and teapot (1 box) are unchanged,
+  because faceting sets the residual. Weight 4 makes fits worse: the term's
+  floor (faceting, plus edges the primitives can't represent) eats the 10%
+  acceptance margin, so fewer primitives are accepted. The term costs 3.5-7x
+  fit time. Its effect is mostly through which greedy path is taken, not
+  through refinement. The bottleneck is structure proposal (axis-aligned
+  primitives only), which points to option C.
+

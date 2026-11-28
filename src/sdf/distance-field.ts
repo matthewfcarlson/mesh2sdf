@@ -19,11 +19,22 @@ export interface DistanceFieldConfig {
    * computeMeshDiagnostics reports the mesh is not watertight.
    */
   signMode?: SignModeOption;
+  /**
+   * Also output the per-voxel unit normal (gradient of the signed distance).
+   * GPU: the texture becomes rgba32float with xyz = normal, w = signed
+   * distance (default false: r32float, distance in r). CPU: adds `normals`.
+   */
+  withNormals?: boolean;
 }
 
 export interface DistanceField {
-  /** 3D texture containing signed distances */
+  /**
+   * 3D texture of signed distances: r32float (distance in r), or with
+   * `withNormals` rgba32float (xyz = unit normal, w = distance).
+   */
   texture: GPUTexture;
+  /** True when `texture` is the rgba32float normal + distance layout */
+  withNormals: boolean;
   /** Resolution of the texture */
   resolution: number;
   /** World-space bounds of the distance field volume */
@@ -33,6 +44,28 @@ export interface DistanceField {
   /** Sign mode actually used (after resolving 'auto') */
   signMode: SignMode;
 }
+
+/**
+ * WGSL source of mesh-distance.wgsl for the requested output layout. The
+ * shader is written for r32float; the normals variant switches the storage
+ * texture format and the WITH_NORMALS constant.
+ */
+export function distanceShaderSource(withNormals: boolean): string {
+  if (!withNormals) return distanceFieldShader;
+  const out = distanceFieldShader
+    .replace('texture_storage_3d<r32float, write>', 'texture_storage_3d<rgba32float, write>')
+    .replace('const WITH_NORMALS: bool = false;', 'const WITH_NORMALS: bool = true;');
+  if (out === distanceFieldShader) throw new Error('mesh-distance.wgsl: normals variant markers not found');
+  return out;
+}
+
+/**
+ * Distance, as a fraction of the voxel size, at or below which a voxel centre
+ * counts as on the surface: its normal then falls back to the closest
+ * feature's pseudonormal (the distance gradient is undefined there). Passed to
+ * the shader as a uniform; also used by computeDistanceFieldCPU.
+ */
+export const SURFACE_EPS_VOXELS = 1e-4;
 
 /** Per-axis compute workgroup size of mesh-distance.wgsl. */
 export const DISTANCE_WORKGROUP_SIZE = 4;
@@ -93,12 +126,13 @@ export async function computeDistanceField(
 
   const { bounds: volumeBounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
   const signMode = resolveSignMode(mesh, cfg.signMode);
+  const withNormals = cfg.withNormals ?? false;
 
   // Create output 3D texture
   const texture = device.createTexture({
     label: 'Distance Field',
     size: [cfg.resolution, cfg.resolution, cfg.resolution],
-    format: 'r32float',
+    format: withNormals ? 'rgba32float' : 'r32float',
     dimension: '3d',
     usage:
       GPUTextureUsage.STORAGE_BINDING |
@@ -121,7 +155,8 @@ export async function computeDistanceField(
     'Mesh Indices'
   );
 
-  // Angle-weighted pseudonormals (face/edge/vertex per triangle) for sign
+  // Angle-weighted pseudonormals (face/edge/vertex per triangle): sign, and
+  // the on-surface normal fallback
   const pseudonormals = computePseudonormals(mesh);
   const normalBuffer = createBuffer(
     device,
@@ -134,7 +169,7 @@ export async function computeDistanceField(
   const uniformData = new Float32Array([
     volumeBounds.min.x, volumeBounds.min.y, volumeBounds.min.z, 0, // min (vec3 + padding)
     volumeBounds.max.x, volumeBounds.max.y, volumeBounds.max.z, 0, // max (vec3 + padding)
-    cfg.resolution, mesh.triangleCount, SIGN_MODE_ID[signMode], 0, // resolution, triangleCount, signMode, padding
+    cfg.resolution, mesh.triangleCount, SIGN_MODE_ID[signMode], SURFACE_EPS_VOXELS * voxelSize, // resolution, triangleCount, signMode, surfaceEps
   ]);
 
   const uniformBuffer = createBuffer(
@@ -145,7 +180,7 @@ export async function computeDistanceField(
   );
 
   // Create compute pipeline
-  const shaderModule = createShaderModule(device, distanceFieldShader, 'Distance Field Shader');
+  const shaderModule = createShaderModule(device, distanceShaderSource(withNormals), 'Distance Field Shader');
 
   const pipeline = device.createComputePipeline({
     label: 'Distance Field Pipeline',
@@ -194,6 +229,7 @@ export async function computeDistanceField(
 
   return {
     texture,
+    withNormals,
     resolution: cfg.resolution,
     bounds: volumeBounds,
     voxelSize,
@@ -201,27 +237,21 @@ export async function computeDistanceField(
   };
 }
 
-/**
- * Read back distance field data from GPU to CPU (for debugging/testing).
- */
-export async function readDistanceFieldData(
-  ctx: GPUContext,
-  df: DistanceField
-): Promise<Float32Array> {
+/** Read every texel of the field's texture (channels per texel: 1 for r32float, 4 for rgba32float). */
+async function readTexels(ctx: GPUContext, df: DistanceField): Promise<{ texels: Float32Array; channels: number }> {
   const { device, queue } = ctx;
   const res = df.resolution;
+  const channels = df.withNormals ? 4 : 1;
   // copyTextureToBuffer requires bytesPerRow to be a multiple of 256.
-  const rowBytes = res * 4; // f32 = 4 bytes
+  const rowBytes = res * 4 * channels;
   const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
   const paddedRowFloats = paddedRowBytes / 4;
+  const rowFloats = res * channels;
 
-  // Create staging buffer
   const stagingBuffer = device.createBuffer({
     size: paddedRowBytes * res * res,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
-
-  // Copy texture to buffer
   const commandEncoder = device.createCommandEncoder();
   commandEncoder.copyTextureToBuffer(
     { texture: df.texture },
@@ -233,12 +263,45 @@ export async function readDistanceFieldData(
   // Map, read and strip row padding (x fastest, then y, then z)
   await stagingBuffer.mapAsync(GPUMapMode.READ);
   const padded = new Float32Array(stagingBuffer.getMappedRange());
-  const data = new Float32Array(res * res * res);
+  const texels = new Float32Array(res * res * res * channels);
   for (let row = 0; row < res * res; row++) {
-    data.set(padded.subarray(row * paddedRowFloats, row * paddedRowFloats + res), row * res);
+    texels.set(padded.subarray(row * paddedRowFloats, row * paddedRowFloats + rowFloats), row * rowFloats);
   }
   stagingBuffer.unmap();
   stagingBuffer.destroy();
+  return { texels, channels };
+}
 
+/**
+ * Read back the signed distances from GPU to CPU (for debugging/testing),
+ * layout (z*res + y)*res + x, for either texture layout.
+ */
+export async function readDistanceFieldData(
+  ctx: GPUContext,
+  df: DistanceField
+): Promise<Float32Array> {
+  const { texels, channels } = await readTexels(ctx, df);
+  if (channels === 1) return texels;
+  const data = new Float32Array(texels.length / 4);
+  for (let i = 0; i < data.length; i++) data[i] = texels[i * 4 + 3];
   return data;
+}
+
+/**
+ * Read back the per-voxel normals of a `withNormals` field: 3 floats per
+ * voxel, same order as readDistanceFieldData (matches CpuDistanceField.normals).
+ */
+export async function readDistanceFieldNormals(
+  ctx: GPUContext,
+  df: DistanceField
+): Promise<Float32Array> {
+  if (!df.withNormals) throw new Error('readDistanceFieldNormals: field was computed without normals');
+  const { texels } = await readTexels(ctx, df);
+  const out = new Float32Array((texels.length / 4) * 3);
+  for (let i = 0; i < texels.length / 4; i++) {
+    out[i * 3] = texels[i * 4];
+    out[i * 3 + 1] = texels[i * 4 + 1];
+    out[i * 3 + 2] = texels[i * 4 + 2];
+  }
+  return out;
 }

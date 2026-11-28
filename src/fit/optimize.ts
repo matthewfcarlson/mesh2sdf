@@ -4,6 +4,7 @@ import type { SdfNode } from '../rpn/tree';
 import { decode, normalizeRaw, parameterize, type Parameterization } from './params';
 import { BatchEvaluator, compileProgram, finiteDifferenceGrad, type LossAsymmetry } from './program';
 import { makeRng, type SampleSet } from './samples';
+import { NormalObjective, type NormalTermOptions } from './normal-loss';
 
 export interface AdamOptions {
   iterations?: number;
@@ -88,6 +89,8 @@ export interface RefineOptions extends Omit<AdamOptions, 'stepScale' | 'project'
   gradient?: 'analytic' | 'fd';
   /** One-sided emphasis of the residual (see BatchEvaluator.lossAndGrad) */
   asymmetry?: LossAsymmetry;
+  /** Optional normal / eikonal term (samples must carry reference normals) */
+  normalTerm?: NormalTermOptions;
   seed?: number;
 }
 
@@ -95,7 +98,10 @@ export interface RefineResult {
   tree: SdfNode;
   param: Parameterization;
   raw: Float64Array;
+  /** Objective at `raw` (distance loss plus the normal term, if any) */
   loss: number;
+  /** Distance part of `loss` (equal to it without a normal term) */
+  distanceLoss: number;
   /** Loss at every Adam iteration of every run, concatenated */
   history: number[];
 }
@@ -107,23 +113,32 @@ export function stepScaleFor(param: Parameterization, lengthScale: number): Floa
   return s;
 }
 
-/** Weighted-MSE objective of a parameterization on a sample set. */
+/**
+ * Weighted-MSE objective of a parameterization on a sample set, plus the
+ * optional normal / eikonal term. `distanceLoss` is the MSE part alone.
+ */
 export function makeObjective(
   param: Parameterization,
   samples: SampleSet,
   gradient: 'analytic' | 'fd' = 'analytic',
-  asymmetry?: LossAsymmetry
+  asymmetry?: LossAsymmetry,
+  normalTerm?: NormalTermOptions
 ) {
-  const ev = new BatchEvaluator(compileProgram(param), samples);
-  const loss = (x: Float64Array) => ev.lossAndGrad(x, samples.ref, samples.weight, undefined, asymmetry);
+  const prog = compileProgram(param);
+  const ev = new BatchEvaluator(prog, samples);
+  const useNormals = !!normalTerm && (normalTerm.weight > 0 || (normalTerm.eikonalWeight ?? 0) > 0);
+  const normal = useNormals ? new NormalObjective(prog, samples, normalTerm!) : null;
+  const distanceLoss = (x: Float64Array) => ev.lossAndGrad(x, samples.ref, samples.weight, undefined, asymmetry);
+  const loss = (x: Float64Array) => distanceLoss(x) + (normal ? normal.lossAndGrad(x) : 0);
   const f = (x: Float64Array, g: Float64Array) => {
     if (gradient === 'fd') {
       finiteDifferenceGrad(loss, x, 1e-5, g);
       return loss(x);
     }
-    return ev.lossAndGrad(x, samples.ref, samples.weight, g, asymmetry);
+    const L = ev.lossAndGrad(x, samples.ref, samples.weight, g, asymmetry);
+    return normal ? L + normal.lossAndGrad(x, g) : L;
   };
-  return { evaluator: ev, loss, f };
+  return { evaluator: ev, normal, loss, distanceLoss, f };
 }
 
 /** Refine all continuous parameters of `tree` (or a parameterization + raw start) against samples. */
@@ -135,7 +150,7 @@ export function refine(
   const { param, raw } = 'type' in start ? parameterize(start) : { param: start.param, raw: Float64Array.from(start.raw) };
   const lengthScale = options.lengthScale ?? 1;
   const stepScale = stepScaleFor(param, lengthScale);
-  const { f } = makeObjective(param, samples, options.gradient, options.asymmetry);
+  const { f, normal, distanceLoss } = makeObjective(param, samples, options.gradient, options.asymmetry, options.normalTerm);
   const project = (x: Float64Array) => void normalizeRaw(param, x);
   const rng = makeRng(options.seed ?? 7);
   const gauss = () => Math.sqrt(-2 * Math.log(rng() + 1e-300)) * Math.cos(2 * Math.PI * rng());
@@ -153,5 +168,8 @@ export function refine(
     history.push(...run.history);
     if (run.loss < best.loss) best = run;
   }
-  return { tree: decode(param, best.x), param, raw: best.x, loss: best.loss, history };
+  return {
+    tree: decode(param, best.x), param, raw: best.x, loss: best.loss,
+    distanceLoss: normal ? distanceLoss(best.x) : best.loss, history,
+  };
 }

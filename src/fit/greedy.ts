@@ -31,7 +31,8 @@ import {
 import { parameterize } from './params';
 import { BatchEvaluator, compileProgram } from './program';
 import { refine, type RefineResult } from './optimize';
-import { gridPoints, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
+import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
+import { gridPoints, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
 
 export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus';
 
@@ -61,6 +62,24 @@ export interface FitOptions {
   /** Base Adam learning rate; default 0.02 */
   lr?: number;
   sampling?: SampleOptions;
+  /**
+   * Weight of the near-surface normal term mean(1 - dot(n_ref, n_cand))
+   * (RESEARCH.md option B), relative to the distance MSE in voxel^2 units:
+   * 1 means a 90 degree normal error costs as much as a 1-voxel distance
+   * error. Uses field.normals (computeDistanceFieldCPU withNormals), else
+   * central differences of field.data. Default 0 (off).
+   */
+  normalWeight?: number;
+  /** Weight of the eikonal term mean((|grad| - 1)^2), same units; default 0 */
+  eikonalWeight?: number;
+  /** Half-width of the band where the normal term applies; default the sampling band */
+  normalBand?: number;
+  /** Central-difference step for the candidate gradient (voxels); default 0.1 */
+  normalStep?: number;
+  /** Random subset size of near-surface samples for the normal term; default 1500 */
+  normalMaxSamples?: number;
+  /** Also apply the normal term in the per-candidate conservative fits; default false */
+  normalInCandidates?: boolean;
 }
 
 export interface FitStep {
@@ -77,8 +96,12 @@ export interface FitStep {
 export interface FitResult {
   tree: SdfNode;
   encoded: EncodedRPN;
-  /** Weighted (near-surface emphasized) sample loss, distance^2 */
+  /** Weighted (near-surface emphasized) sample distance loss, distance^2 */
   loss: number;
+  /** Optimized objective: `loss` plus the weighted normal / eikonal terms */
+  objective: number;
+  /** Near-surface (|ref| <= 1 voxel) normal agreement of the result */
+  normalError: NormalErrorStats;
   /** Full-grid comparison with band = sampling band (default 2 voxels) */
   fieldLoss: FieldLoss;
   primitiveCount: number;
@@ -222,7 +245,18 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   const band = options.sampling?.band ?? 2 * vs;
   const samples: SampleSet = selectSamples(field, { ...options.sampling, band });
   const points = gridPoints(field);
-  const common = { lengthScale: extent, lr };
+  const nw = options.normalWeight ?? 0, ew = options.eikonalWeight ?? 0;
+  let normalTerm: NormalTermOptions | undefined;
+  if (nw > 0 || ew > 0) {
+    if (!samples.nx) attachNormals(samples, referenceNormals(field));
+    normalTerm = {
+      weight: nw * vs * vs, eikonalWeight: ew * vs * vs,
+      band: options.normalBand ?? band, h: (options.normalStep ?? 0.1) * vs,
+      maxSamples: options.normalMaxSamples ?? 1500,
+    };
+  }
+  const common = { lengthScale: extent, lr, normalTerm };
+  const candCommon = options.normalInCandidates ? common : { lengthScale: extent, lr };
 
   // `res` is the all-parameter (symmetric loss) refine used for ranking and
   // output; `grow` is the conservative tree that later primitives build on.
@@ -251,7 +285,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
       // UNION: penalize claiming material outside the mesh; SUBTRACT: penalize cutting into it.
       const asymmetry = cand.op === 'union' ? { negative: asym } : { positive: asym };
       const res = refine({ param, raw }, samples, {
-        ...common, iterations: options.candidateIterations ?? 60, mask, asymmetry, patience: 15, tolerance: 1e-3,
+        ...candCommon, iterations: options.candidateIterations ?? 60, mask, asymmetry, patience: 15, tolerance: 1e-3,
       });
       return { cand, res };
     });
@@ -272,7 +306,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   // loss is often not the best foundation, e.g. one cylinder spanning two
   // spheres); deeper levels keep the best `beam` partial solutions.
   states = expand(null);
-  const reached = () => [...finished, ...states].some((s) => s.res.loss <= target);
+  const reached = () => [...finished, ...states].some((s) => s.res.distanceLoss <= target);
   while (states.length) {
     if (reached()) {
       // A solution with this many primitives is good enough: don't grow larger ones.
@@ -290,7 +324,7 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   }
   // Fewest primitives among solutions within target, else the lowest loss.
   finished.sort((a, b) => {
-    const ga = a.res.loss <= target, gb = b.res.loss <= target;
+    const ga = a.res.distanceLoss <= target, gb = b.res.distanceLoss <= target;
     if (ga !== gb) return ga ? -1 : 1;
     return ga ? a.prims - b.prims || a.res.loss - b.res.loss : a.res.loss - b.res.loss;
   });
@@ -307,10 +341,14 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   if (polished.loss < current.loss) current = polished;
 
   const grid = Float32Array.from(evaluateTreeOnField(current.tree, field, points));
+  const { param: fp, raw: fr } = parameterize(current.tree);
+  const fprog = compileProgram(fp);
   return {
     tree: current.tree,
     encoded: encodeRPN(current.tree),
-    loss: current.loss,
+    loss: current.distanceLoss,
+    objective: current.loss,
+    normalError: normalErrorOnField(field, (p) => new BatchEvaluator(fprog, p).forward(fr)),
     fieldLoss: computeLoss(field.data, grid, band),
     primitiveCount: countPrimitives(current.tree),
     history,

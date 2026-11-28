@@ -13,7 +13,7 @@
  */
 
 import type { Mesh, BoundingBox, Vec3 } from '../mesh/types';
-import { computeVolumeBounds, type DistanceFieldConfig } from './distance-field';
+import { computeVolumeBounds, SURFACE_EPS_VOXELS, type DistanceFieldConfig } from './distance-field';
 import {
   computePseudonormals,
   getPseudonormal,
@@ -168,11 +168,47 @@ export interface SignedDistanceResult {
   feature: TriangleFeature;
   /** Closest point on the mesh */
   closestPoint: Vec3Tuple;
+  /**
+   * Unit gradient of the signed distance at the query point:
+   * sign * (p - closestPoint) / |p - closestPoint|. Smooth and exact for
+   * face, edge and vertex features alike (it points away from the nearest
+   * feature, outward). When the point lies on the surface (distance <=
+   * `surfaceEps`) the gradient is undefined and the closest feature's
+   * pseudonormal is returned instead.
+   */
+  normal: Vec3Tuple;
 }
 
 export interface SignedDistanceOptions {
   /** Sign determination (default 'pseudonormal') */
   signMode?: SignMode;
+  /**
+   * Distance at or below which `normal` falls back to the feature
+   * pseudonormal (default 0: only exact surface hits).
+   */
+  surfaceEps?: number;
+}
+
+/**
+ * Unit gradient of the signed distance, sign * (p - c) / |p - c|, or the
+ * closest feature's pseudonormal when |p - c| <= surfaceEps. Shared by the
+ * CPU reference; the shader implements the same rule.
+ */
+export function distanceGradient(
+  p: Vec3Tuple,
+  closest: Vec3Tuple,
+  sign: number,
+  dist: number,
+  surfaceEps: number,
+  fallback: () => Vec3Tuple
+): Vec3Tuple {
+  if (dist > surfaceEps && dist > 0) {
+    const s = sign / dist;
+    return [(p[0] - closest[0]) * s, (p[1] - closest[1]) * s, (p[2] - closest[2]) * s];
+  }
+  const n = fallback();
+  const l = Math.hypot(n[0], n[1], n[2]);
+  return l > 0 ? [n[0] / l, n[1] / l, n[2] / l] : [0, 0, 0];
 }
 
 /**
@@ -204,21 +240,28 @@ export function meshSignedDistance(
   }
 
   if (best === null) {
-    return { distance: Infinity, triangle: -1, feature: TriangleFeature.Face, closestPoint: [0, 0, 0] };
+    return { distance: Infinity, triangle: -1, feature: TriangleFeature.Face, closestPoint: [0, 0, 0], normal: [0, 0, 0] };
   }
 
+  const r = best;
+  let pn: MeshPseudonormals | undefined = normals;
+  const pseudonormal = (): Vec3Tuple => {
+    pn ??= computePseudonormals(mesh);
+    return getPseudonormal(pn, bestTri, r.feature);
+  };
   let s: number;
   if (signMode === 'winding') {
     s = windingNumber(mesh, q) > 0.5 ? -1 : 1;
   } else {
-    const n = getPseudonormal(normals ?? computePseudonormals(mesh), bestTri, best.feature);
-    s = dot(sub(q, best.point), n) < 0 ? -1 : 1;
+    s = dot(sub(q, r.point), pseudonormal()) < 0 ? -1 : 1;
   }
+  const dist = Math.sqrt(r.distSq);
   return {
-    distance: s * Math.sqrt(best.distSq),
+    distance: s * dist,
     triangle: bestTri,
-    feature: best.feature,
-    closestPoint: best.point,
+    feature: r.feature,
+    closestPoint: r.point,
+    normal: distanceGradient(q, r.point, s, dist, options.surfaceEps ?? 0, pseudonormal),
   };
 }
 
@@ -230,6 +273,12 @@ export interface CpuDistanceField {
   voxelSize: number;
   /** Sign mode actually used (after resolving 'auto') */
   signMode: SignMode;
+  /**
+   * With `withNormals`: unit gradient of the signed distance per voxel, 3
+   * floats (xyz) per voxel in the same order as `data`. See
+   * SignedDistanceResult.normal.
+   */
+  normals?: Float32Array;
 }
 
 /**
@@ -244,8 +293,11 @@ export function computeDistanceFieldCPU(
   const { bounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
   const res = cfg.resolution;
   const signMode = resolveSignMode(mesh, cfg.signMode);
-  const normals = signMode === 'pseudonormal' ? computePseudonormals(mesh) : undefined;
+  const withNormals = cfg.withNormals ?? false;
+  const normals = signMode === 'pseudonormal' || withNormals ? computePseudonormals(mesh) : undefined;
   const data = new Float32Array(res * res * res);
+  const outNormals = withNormals ? new Float32Array(res * res * res * 3) : undefined;
+  const surfaceEps = SURFACE_EPS_VOXELS * voxelSize;
 
   for (let z = 0; z < res; z++) {
     for (let y = 0; y < res; y++) {
@@ -255,10 +307,13 @@ export function computeDistanceFieldCPU(
           bounds.min.y + (y + 0.5) * voxelSize,
           bounds.min.z + (z + 0.5) * voxelSize,
         ];
-        data[(z * res + y) * res + x] = meshSignedDistance(mesh, p, normals, { signMode }).distance;
+        const i = (z * res + y) * res + x;
+        const r = meshSignedDistance(mesh, p, normals, { signMode, surfaceEps });
+        data[i] = r.distance;
+        if (outNormals) outNormals.set(r.normal, i * 3);
       }
     }
   }
 
-  return { data, resolution: res, bounds, voxelSize, signMode };
+  return { data, resolution: res, bounds, voxelSize, signMode, ...(outNormals ? { normals: outNormals } : {}) };
 }

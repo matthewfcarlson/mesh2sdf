@@ -8,6 +8,13 @@
 // on the CPU (src/sdf/pseudonormals.ts), or the generalized winding number
 // (Jacobson et al. 2013; src/sdf/winding-number.ts), which is robust to holes.
 // Keep in sync with src/sdf/cpu-distance-field.ts.
+//
+// Output layout: r32float with the signed distance in r (default), or, in the
+// variant built by distanceShaderSource(true) (src/sdf/distance-field.ts),
+// rgba32float with xyz = unit gradient of the signed distance
+// (sign * (p - closest) / |p - closest|; the closest feature's pseudonormal
+// when the voxel centre is within surface_eps of the surface) and
+// w = signed distance.
 
 struct Uniforms {
     volume_min: vec3f,
@@ -17,8 +24,13 @@ struct Uniforms {
     resolution: f32,
     triangle_count: f32,
     sign_mode: f32,
-    _pad3: f32,
+    // Distance at or below which the normal falls back to the pseudonormal
+    surface_eps: f32,
 }
+
+// Replaced with `true` (together with the storage format) by
+// distanceShaderSource(true). Keep this exact spelling.
+const WITH_NORMALS: bool = false;
 
 // Feature ids; must match TriangleFeature in src/sdf/pseudonormals.ts.
 const FEATURE_FACE: u32 = 0u;
@@ -228,17 +240,27 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
 
+    // Angle-weighted pseudonormal of the closest feature
+    let pn = tri_normals[closest_tri * NORMALS_PER_TRIANGLE + closest_feature].xyz;
     var inside = false;
     if sign_mode == SIGN_MODE_WINDING {
         // Generalized winding number: inside when w > 0.5
         inside = solid_angle_sum * INV_4PI > 0.5;
     } else {
-        // Angle-weighted pseudonormal of the closest feature
-        let n = tri_normals[closest_tri * NORMALS_PER_TRIANGLE + closest_feature].xyz;
-        inside = dot(p - closest_point, n) < 0.0;
+        inside = dot(p - closest_point, pn) < 0.0;
     }
     let s = select(1.0, -1.0, inside);
+    let dist = sqrt(min_dist_sq);
 
-    // Write signed distance
-    textureStore(output, gid, vec4f(s * sqrt(min_dist_sq), 0.0, 0.0, 0.0));
+    if WITH_NORMALS {
+        var n = vec3f(0.0);
+        if dist > uniforms.surface_eps && dist > 0.0 {
+            n = (p - closest_point) * (s / dist);
+        } else if dot(pn, pn) > 0.0 {
+            n = normalize(pn);
+        }
+        textureStore(output, gid, vec4f(n, s * dist));
+    } else {
+        textureStore(output, gid, vec4f(s * dist, 0.0, 0.0, 0.0));
+    }
 }

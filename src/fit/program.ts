@@ -272,15 +272,26 @@ export class BatchEvaluator {
     }
     const inv = wsum > 0 ? 1 / wsum : 0;
     if (!grad) return L * inv;
+    const seed = this.ew;
+    for (let i = 0; i < N; i++) seed[i] = 2 * ew[i] * (d[i] - ref[i]) * inv;
+    this.vjp(raw, seed, grad);
+    return L * inv;
+  }
+
+  /**
+   * Vector-Jacobian product: writes sum_i seed_i * d(d_i)/d(raw) into `grad`.
+   * Must directly follow forward(raw) with the same `raw` (it reuses that
+   * pass's values).
+   */
+  vjp(raw: ArrayLike<number>, seed: ArrayLike<number>, grad: Float64Array): Float64Array {
     for (const a of this.adj) a.fill(0);
     for (let f = 1; f < this.prog.frameCount; f++) {
       this.gx[f].fill(0); this.gy[f].fill(0); this.gz[f].fill(0);
     }
-    const seed = this.adj[this.prog.root];
-    for (let i = 0; i < N; i++) seed[i] = 2 * ew[i] * (d[i] - ref[i]) * inv;
+    const root = this.adj[this.prog.root];
+    for (let i = 0; i < this.n; i++) root[i] = seed[i];
     this.backward();
-    naturalGradToRaw(this.prog.param, raw, this.nat, this.gNat, grad);
-    return L * inv;
+    return naturalGradToRaw(this.prog.param, raw, this.nat, this.gNat, grad);
   }
 
   /** Reverse pass; requires forward() and seeded adjoint of the root slot. */

@@ -3,3 +3,4 @@ export * from './program';
 export * from './samples';
 export * from './optimize';
 export * from './greedy';
+export * from './normal-loss';

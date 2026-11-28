@@ -9,6 +9,11 @@ export interface ReferenceField {
   data: Float32Array;
   resolution: number;
   bounds: BoundingBox;
+  /**
+   * Optional unit normals (gradient of the signed distance), 3 floats per
+   * voxel in `data` order, e.g. computeDistanceFieldCPU(..., { withNormals: true }).
+   */
+  normals?: Float32Array;
 }
 
 export function voxelSizeOf(field: ReferenceField): number {
@@ -24,6 +29,30 @@ export function voxelCenter(field: ReferenceField, i: number): [number, number, 
     field.bounds.min.y + (y + 0.5) * vs,
     field.bounds.min.z + (z + 0.5) * vs,
   ];
+}
+
+/**
+ * The field's normals, or (if it has none) unit central-difference gradients
+ * of its distances. The fallback blurs sharp edges over a voxel; prefer
+ * computing the reference with `withNormals`.
+ */
+export function referenceNormals(field: ReferenceField): Float32Array {
+  if (field.normals) return field.normals;
+  const r = field.resolution, d = field.data;
+  const out = new Float32Array(d.length * 3);
+  const at = (x: number, y: number, z: number) =>
+    d[(Math.min(r - 1, Math.max(0, z)) * r + Math.min(r - 1, Math.max(0, y))) * r + Math.min(r - 1, Math.max(0, x))];
+  for (let z = 0; z < r; z++)
+    for (let y = 0; y < r; y++)
+      for (let x = 0; x < r; x++) {
+        const gx = at(x + 1, y, z) - at(x - 1, y, z);
+        const gy = at(x, y + 1, z) - at(x, y - 1, z);
+        const gz = at(x, y, z + 1) - at(x, y, z - 1);
+        const l = Math.hypot(gx, gy, gz) || 1;
+        const o = ((z * r + y) * r + x) * 3;
+        out[o] = gx / l; out[o + 1] = gy / l; out[o + 2] = gz / l;
+      }
+  return out;
 }
 
 /** All voxel centres of the field, as a PointSet. */
@@ -54,6 +83,10 @@ export interface SampleSet extends PointSet {
   weight: Float64Array;
   /** Voxel index of each sample */
   index: Uint32Array;
+  /** Reference unit normal per sample (present when the field has `normals`) */
+  nx?: Float64Array;
+  ny?: Float64Array;
+  nz?: Float64Array;
 }
 
 export interface SampleOptions {
@@ -121,6 +154,13 @@ export function selectSamples(field: ReferenceField, options: SampleOptions = {}
     s.x[k] = c[0]; s.y[k] = c[1]; s.z[k] = c[2];
     s.ref[k] = d[idx[k]];
     s.weight[k] = pw[k] / (1 + Math.abs(d[idx[k]]) / band);
+  }
+  if (field.normals) {
+    const fn = field.normals;
+    s.nx = new Float64Array(n); s.ny = new Float64Array(n); s.nz = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      s.nx[k] = fn[idx[k] * 3]; s.ny[k] = fn[idx[k] * 3 + 1]; s.nz[k] = fn[idx[k] * 3 + 2];
+    }
   }
   return s;
 }

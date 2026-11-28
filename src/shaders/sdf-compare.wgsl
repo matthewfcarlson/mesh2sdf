@@ -1,5 +1,7 @@
 // Compare a candidate field (storage buffer, layout (z*res+y)*res+x) against a
-// reference field (r32float 3D texture, textureLoad). Mirrors computeLoss in
+// reference field (3D texture, textureLoad): r32float with the distance in r,
+// or the rgba32float normals layout (xyz normal, w distance) when
+// params.ref_channel == 3. Mirrors computeLoss in
 // src/rpn/loss.ts. Two entry points:
 //   partial_sums: one workgroup (4x4x4) -> one Partial
 //   reduce:       a single workgroup folds all partials into partials_out[0]
@@ -8,7 +10,8 @@ struct Params {
     resolution: u32,
     group_count: u32,
     band: f32,
-    _pad: u32,
+    // Texel channel holding the reference distance: 0 (r32float) or 3 (rgba32float .w)
+    ref_channel: u32,
 }
 
 struct Partial {
@@ -58,7 +61,8 @@ fn partial_sums(
     var nmx = 0.0;
     var ncnt = 0u;
     if (gid.x < res && gid.y < res && gid.z < res) {
-        let ref_v = textureLoad(reference, vec3i(gid), 0).x;
+        let texel = textureLoad(reference, vec3i(gid), 0);
+        let ref_v = select(texel.x, texel.w, params.ref_channel == 3u);
         let cand = candidate[(gid.z * res + gid.y) * res + gid.x];
         let e = abs(cand - ref_v);
         sum = e * e;
