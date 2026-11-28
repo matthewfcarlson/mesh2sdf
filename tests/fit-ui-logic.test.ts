@@ -53,6 +53,8 @@ describe('worker protocol', () => {
     });
     expect(resolveFitSettings({ maxPrimitives: 24 }).maxPrimitives).toBe(24);
     expect(resolveFitSettings({ symmetry: 'none' }).symmetry).toBe('none');
+    expect(resolveFitSettings({ sampling: 'hybrid' }).sampling).toBe('hybrid');
+    expect(resolveFitSettings({ sampling: 'bogus' as never }).sampling).toBe(DEFAULT_FIT_SETTINGS.sampling);
     expect(resolveFitSettings({ symmetry: 'w' as never }).symmetry).toBe('auto');
     expect(resolveFitSettings().backend).toBe('cpu');
     expect(resolveFitSettings({ backend: 'gpu' }).backend).toBe('gpu');
@@ -70,7 +72,35 @@ describe('worker protocol', () => {
     expect(isWorkerRequest({ type: 'fit', data: new Float32Array(8), resolution: 2, bounds, settings: {} })).toBe(true);
     expect(isWorkerRequest({ type: 'fit', data: new Float32Array(7), resolution: 2, bounds, settings: {} })).toBe(false);
     expect(isWorkerRequest(null)).toBe(false);
+    const mesh = { vertices: new Float32Array(9), indices: Uint32Array.of(0, 1, 2) };
+    expect(isWorkerRequest({ type: 'fit', data: new Float32Array(8), resolution: 2, bounds, settings: {}, mesh })).toBe(true);
+    expect(isWorkerRequest({ type: 'fit', data: new Float32Array(8), resolution: 2, bounds, settings: {}, mesh: { vertices: [], indices: [] } })).toBe(false);
     expect(isWorkerResponse({ type: 'progress', message: 'x' })).toBe(true);
     expect(isWorkerResponse({ type: 'nope' })).toBe(false);
+  });
+});
+
+describe('runFitRequest with mesh samples (CPU)', () => {
+  it('fits on hybrid samples when the request carries the mesh, falls back to grid without it', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const { parseOBJ } = await import('../src/mesh/obj-loader');
+    const { computeDistanceFieldCPU } = await import('../src/sdf/cpu-distance-field');
+    const { runFitRequest } = await import('../src/fit-gpu/run-fit-request');
+    const m = parseOBJ(fs.readFileSync(path.join(__dirname, '..', 'public', 'meshes', 'cube.obj'), 'utf-8'));
+    const f = computeDistanceFieldCPU(m, { resolution: 16 });
+    const run = async (withMesh: boolean) => {
+      const msgs: { type: string; sampling?: string; message?: string }[] = [];
+      await runFitRequest({
+        type: 'fit', data: f.data, resolution: 16, bounds: f.bounds, settings: { sampling: 'hybrid', maxPrimitives: 1 },
+        mesh: withMesh ? { vertices: m.vertices.slice(), indices: m.indices.slice() } : undefined,
+      }, (msg) => msgs.push(msg as never));
+      return msgs;
+    };
+    const a = await run(true);
+    expect(a.at(-1)).toMatchObject({ type: 'result', sampling: 'hybrid' });
+    const b = await run(false);
+    expect(b.at(-1)).toMatchObject({ type: 'result', sampling: 'grid' });
+    expect(b.some((x) => x.type === 'progress' && /falls back/.test(x.message ?? ''))).toBe(true);
   });
 });

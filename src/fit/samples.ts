@@ -89,7 +89,38 @@ export interface SampleSet extends PointSet {
   nz?: Float64Array;
 }
 
+/**
+ * Where the fit's samples come from: 'grid' (default) voxel centres of the
+ * reference field (selectSamples); 'surface' area-weighted shells around the
+ * mesh surface offset along the face normals; 'hybrid' the shells plus a
+ * sparse jittered volume set (surface-samples.ts). Surface / hybrid need the
+ * mesh (FitOptions.mesh) and use exact BVH distances and normals.
+ */
+export type SampleMode = 'grid' | 'surface' | 'hybrid';
+
+/** Default SampleOptions.volumeWeight of 'hybrid' sampling (see RESEARCH.md, sampling modes). */
+export const HYBRID_VOLUME_WEIGHT = 0.1;
+
 export interface SampleOptions {
+  /** Sample source; default 'grid' */
+  mode?: SampleMode;
+  /** surface / hybrid: shell samples (default 8192) */
+  surfaceCount?: number;
+  /** hybrid: volume samples, rounded up to a cube (default 4096) */
+  volumeCount?: number;
+  /** surface / hybrid: shell offsets in lengthScale units (default DEFAULT_SHELL_OFFSETS) */
+  offsets?: number[];
+  /** surface / hybrid: shell offset unit (default volume diagonal / 32) */
+  lengthScale?: number;
+  /**
+   * hybrid: multiplier on the volume samples' weights. 1 is the unbiased
+   * volume integral (the grid's weighting); default HYBRID_VOLUME_WEIGHT
+   * (0.1): the volume samples mostly guard against spurious surfaces away
+   * from the shells, and the fit spends its capacity near the surface.
+   */
+  volumeWeight?: number;
+  /** grid: multiplier on the far (stratified, |ref| > band) samples' weights; default 1 */
+  farWeight?: number;
   /** Near-surface half-width (distance units); default 2 voxels */
   band?: number;
   /** Stratification block edge in voxels for far samples; default 2 */
@@ -97,6 +128,11 @@ export interface SampleOptions {
   /** Cap on near-surface samples (randomly subsampled beyond); default 4000 */
   maxNear?: number;
   seed?: number;
+}
+
+/** `sampling` as an options object (a bare mode string becomes { mode }). */
+export function normalizeSampling(s: SampleOptions | SampleMode | undefined): SampleOptions | undefined {
+  return typeof s === 'string' ? { mode: s } : s;
 }
 
 /**
@@ -110,6 +146,7 @@ export function selectSamples(field: ReferenceField, options: SampleOptions = {}
   const band = options.band ?? 2 * voxelSizeOf(field);
   const stride = Math.max(1, Math.floor(options.stride ?? 2));
   const maxNear = options.maxNear ?? 4000;
+  const farWeight = options.farWeight ?? 1;
   const rng = makeRng(options.seed ?? 1);
   const d = field.data;
 
@@ -154,6 +191,7 @@ export function selectSamples(field: ReferenceField, options: SampleOptions = {}
     s.x[k] = c[0]; s.y[k] = c[1]; s.z[k] = c[2];
     s.ref[k] = d[idx[k]];
     s.weight[k] = pw[k] / (1 + Math.abs(d[idx[k]]) / band);
+    if (farWeight !== 1 && k >= near.length) s.weight[k] *= farWeight;
   }
   if (field.normals) {
     const fn = field.normals;

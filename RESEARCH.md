@@ -389,3 +389,159 @@ Limitations: the GPU batch cost grows with the tree size (each neighbour
 is a full-tree refine), so only about 0.5-0.6 s per iteration of 24
 neighbours at 24 primitives. Wall-clock budgets break determinism (use
 `iterations`). Pairs are mirrored only through `add` / `split`.
+
+
+### Status: mesh-derived samples (`sampling: 'grid' | 'surface' | 'hybrid'`)
+
+`fitMesh(field, { mesh, sampling: 'hybrid' })` (or `{ sampling: { mode, seed,
+surfaceCount, volumeCount, volumeWeight, ... } }`; `fitMeshFromMesh(mesh, opts)`
+builds a 32^3 field itself; `fitMeshGpu` takes the same options) fits on
+the samples of `surface-samples.ts` instead of the voxel grid: area-weighted
+shells at +-0.25/1/3 L along the face normals (`surface`), plus one jittered
+volume sample per cell of a 16^3 lattice (`hybrid`), every distance and
+normal exact from the BVH. Default is still `'grid'`, bit-identical
+(`scripts/fit-baseline.ts` unchanged). What uses which data:
+
+- Full set, search subset `ss` (1/4 of the shells, 1/8 of the volume,
+  reseeded per restart), polish and the reported `loss`: the mesh samples.
+  The normal term uses their exact normals.
+- Structure proposals: `src/fit/point-proposals.ts` runs the same
+  generators on the full sample set (`proposeForComponent` is now shared
+  with the grid path). Region membership and scores use the same
+  predicates as the grid. Volumes and moments are weighted by each
+  sample's measure, `weight * (1 + |ref|/band)`. Components come from a
+  radius graph (union-find, link < 1.5 spacing, where spacing is the 90th
+  percentile nearest-neighbour distance of the volume samples).
+  `residualClusters` was tried first, but its 26-connected hash cells
+  split the jittered interior unless the cells are coarse. Local maxima
+  use a radius of max(sqrt 3 vox, spacing). The axis "march" walks a tube
+  of samples. A voxel-hash residual field was not needed: the proposals
+  only seed continuous refines, and every shape fit (RANSAC
+  cylinder/sphere, normal box, plane cut) gets better input from the exact
+  point+normal samples than from projected voxels.
+- Still on the grid field: volume bounds, the voxel length scale (band,
+  tolerances), mirror detection (`detectSymmetry`, exact on suzanne), and
+  the reported `fieldLoss` / `normalError`.
+- `volumeWeight` (hybrid, default 0.1) scales the volume samples' weights.
+  `farWeight` (grid, default 1) does the same to the grid's stratified far
+  samples, as a control.
+
+**Fair metric** (`src/fit/dense-eval.ts`, `scripts/fit-sampling-bench.ts`).
+The same for every mode:
+- |model| at 200k area-uniform mesh-surface points;
+- |d_mesh| (BVH) at the model's zero set (sign changes on a 129^3 lattice,
+  Newton-projected, weighted 1/(|nx|+|ny|+|nz|) to be area-uniform);
+- Chamfer = mean of both, Hausdorff = max of both;
+- mean angle between the model gradient and the face normal at 20k mesh
+  points;
+- the old weighted RMS on the default 32^3 grid samples (wRMS32).
+Distances are in 32^3 voxels (1 vox = 1/32 of the padded cube, about 2.5% of
+the mesh diagonal for suzanne). Mean ± sd over seeds 1-3 at 32^3. The 3 CPU
+processes ran in parallel with the GPU process.
+
+| mesh | budget | grid: Chamfer / Haus / normal deg / wRMS32 | hybrid | surface |
+|---|---|---|---|---|
+| suzanne | 12 GPU | 0.235±0.023 / 1.45 / 28.9 / 0.256 (3.0 s) | 0.220±0.011 / 1.45 / 27.7 / 0.301 (2.9 s) | 0.217±0.018 / 1.57 / 28.8 / 0.380 (2.2 s) |
+| suzanne | 12 CPU | 0.244±0.010 / 1.54 / 30.0 / 0.268 (23 s) | 0.228±0.023 / 1.36 / 27.7 / 0.300 (19 s) | 0.217±0.019 / 1.51 / 27.9 / 0.373 (12 s) |
+| suzanne | 24 GPU | 0.193±0.009 / 1.27 / 26.9 / 0.217 (7.0 s) | 0.175±0.002 / 1.22 / 26.1 / 0.237 (6.8 s) | 0.183±0.017 / 1.47 / 26.6 / 0.342 (4.6 s) |
+| suzanne | 24 CPU | 0.186±0.004 / 1.17 / 26.7 / 0.197 (51 s) | 0.177±0.004 / 1.31 / 26.4 / 0.232 (32 s) | 0.180±0.015 / 1.35 / 25.4 / 0.367 (18 s) |
+| teapot | 12 GPU | 0.162±0.009 / 1.19 / 16.9 / 0.206 (2.5 s) | 0.153±0.037 / 1.25 / 15.8 / 0.244 (2.7 s) | 0.147±0.036 / 1.31 / 15.7 / 0.328 (1.9 s) |
+| teapot | 12 CPU | 0.168±0.013 / 1.19 / 16.0 / 0.218 (19 s) | 0.154±0.023 / 1.22 / 16.3 / 0.235 (15 s) | 0.178±0.073 / 3.53±4.0 / 16.4 / 0.477 (9 s) |
+| teapot | 24 GPU | 0.150±0.018 / 1.06 / 16.0 / 0.184 (3.3 s, 16 prims) | 0.102±0.010 / 1.16 / 14.1 / 0.173 (4.0 s, 23) | 0.156±0.103 / 4.34±5.6 / 14.5 / 0.439 (3.4 s) |
+| teapot | 24 CPU | 0.158±0.021 / 1.15 / 16.0 / 0.195 (31 s, 17) | 0.117±0.025 / 1.18 / 15.1 / 0.193 (25 s, 21) | 0.127±0.046 / 3.36±3.8 / 14.4 / 0.485 (16 s) |
+| bunny | 12 GPU | 0.299±0.010 / 1.89 / 22.3 / 0.383 (4.0 s) | 0.259±0.015 / 1.67 / 20.6 / 0.414 (4.8 s) | 0.258±0.001 / 2.32 / 21.8 / 0.607 (4.1 s) |
+| bunny | 12 CPU | 0.305±0.006 / 2.01 / 23.0 / 0.388 (28 s) | 0.265±0.013 / 1.81 / 21.5 / 0.417 (25 s) | 0.275±0.014 / 2.38 / 22.5 / 0.568 (14 s) |
+| bunny | 24 GPU | 0.206±0.012 / 1.64 / 18.6 / 0.265 (10 s) | 0.188±0.013 / 1.63 / 18.2 / 0.304 (9.9 s) | 0.183±0.010 / 2.24 / 18.8 / 0.478 (8.1 s) |
+| bunny | 24 CPU | 0.197±0.001 / 1.65 / 18.3 / 0.256 (58 s) | 0.186±0.013 / 1.63 / 18.1 / 0.316 (37 s) | 0.185±0.006 / 2.15 / 18.8 / 0.451 (23 s) |
+
+Sanity meshes (all modes, both budgets, GPU) recover the single primitive.
+Two-sided Chamfer and Hausdorff are within 0.003 / 0.02 vox of the grid
+fit: sphere 0.019 / 0.05, cube 0 / 0, torus 0.023-0.026 / 0.09-0.10,
+cylinder 0.012 / 0.05.
+
+Paired over 36 fits (3 meshes x 2 budgets x 2 backends x 3 seeds), against
+grid:
+- hybrid: Chamfer -0.023 vox (better in 29/36), Hausdorff -0.03 (21/36),
+  normal angle -1.0 deg (27/36), wRMS32 worse (far field).
+- surface: Chamfer -0.016 (30/36), but Hausdorff +0.86. Without volume
+  samples nothing constrains the model beyond about 7 voxels from the
+  surface. On teapot, 1 seed in 3 grows a spurious sheet (Hausdorff 7-11
+  vox, wRMS32 up to 1.0), and bunny Hausdorff is 2.2-2.4 vs 1.6-1.9. It is
+  the fastest (about half the samples).
+
+**Where the gain comes from (honest attribution).** Most of the gain is
+the weighting, not the sampling. Hybrid with the unbiased volume weight
+(`volumeWeight: 1`) matches grid:
+
+| GPU, 24 prims | suzanne | teapot | bunny |
+|---|---|---|---|
+| grid | 0.193 / 1.27 | 0.150 / 1.06 | 0.206 / 1.64 |
+| hybrid, volumeWeight 1 | 0.199 / 1.43 | 0.122 / 1.18 | 0.211 / 1.65 |
+| hybrid, volumeWeight 0.1 (default) | 0.175 / 1.22 | 0.102 / 1.16 | 0.188 / 1.63 |
+| grid, farWeight 0.1 | 0.157 / 0.96 | 0.115 / 0.93 | 0.178 / 1.64 |
+
+(Chamfer / Hausdorff vox.) At budget 12 the picture is the same:
+- hybrid vw1: suzanne 0.250, teapot 0.166, bunny 0.288;
+- grid farWeight 0.1: 0.208, 0.157, 0.249.
+Down-weighting the far field on the plain grid is at least as good as
+hybrid sampling: over 18 paired fits it gives Chamfer -0.030 and
+Hausdorff -0.14. The trade is the same, with wRMS32 rising by 0.01-0.05.
+Teapot is the one place where the samples themselves help: with weight 1,
+hybrid already reaches 0.122 vs grid 0.150. The point proposals keep
+finding primitives there, and the fit uses about 22 of 24, where grid
+stops at about 16.
+
+**Resolution cap.** Grid at 48^3 / 64^3 against hybrid on a 32^3 field
+(GPU, 24 prims, Chamfer / Hausdorff vox, time):
+- suzanne: grid 0.181 / 1.16, 13 s (48^3) and 0.177 / 1.13, 21 s (64^3);
+  hybrid@32 0.175 / 1.22, 6.8 s.
+- teapot: grid 0.135 / 1.00, 10 s and 0.134 / 0.81, 15 s; hybrid@32
+  0.102 / 1.16, 4.0 s.
+- bunny: grid 0.187 / 1.63, 16 s and 0.181 / 1.63, 27 s; hybrid@32
+  0.188 / 1.63, 9.9 s.
+Hybrid on a 32^3 field reaches the 64^3 grid's Chamfer at a third to half
+the time. But 64^3 itself is only 0.01-0.02 better than 32^3, and grid
+farWeight 0.1 at 32^3 does as well. So at 12-24 primitives there was
+little resolution cap to break: the limit is still structure, as the 48^3
+result above already suggested. A finer field under hybrid (48 / 64:
+0.181 / 0.165 suzanne, 0.096 / 0.110 teapot, 0.183 / 0.180 bunny) only
+changes the voxel-scale tolerances, so the effect is within the noise.
+
+**Sample counts** (hybrid totals 2/3 shells + 1/3 volume; actual kept
+counts are lower, because shell points outside their own prism and volume
+points inside the shells are dropped). Chamfer, GPU, 24 primitives:
+
+| requested (kept) | suzanne | teapot | bunny |
+|---|---|---|---|
+| 8k (4.0-5.1k) | 0.188±0.013, 4.7 s | 0.119±0.032, 2.4 s | 0.194±0.006, 6.9 s |
+| default 8192+4096 (6.0-7.8k) | 0.175±0.002, 6.8 s | 0.102±0.010, 4.0 s | 0.188±0.013, 9.9 s |
+| 24k (11.8-15.2k) | 0.173±0.004, 9.3 s | 0.125±0.030, 5.3 s | 0.186±0.006, 10.6 s |
+| 50k (25-32k) | 0.169±0.015, 15.5 s | 0.127±0.061, 7.3 s | 0.168±0.006, 18.2 s |
+
+More samples help bunny (-0.02 at 50k for 1.8x time), and help suzanne a
+little. Teapot gets noisier: more samples resolve fine residuals, the
+extension stops earlier (18 primitives), and the path varies. The default
+count is the cost / quality knee.
+
+**Recommendation.**
+- `fitMesh` keeps `'grid'` as its default (exact old behaviour).
+  `fitMeshFromMesh` and the app use `'hybrid'`. It beats default grid on
+  Chamfer and normals in most paired runs, ties on Hausdorff, and costs
+  the same on the GPU (0.6-0.9x on the CPU).
+- `'surface'` is not recommended alone: its spurious far-field surfaces
+  are unbounded.
+- If the far-field distance matters (the UI's grid RMS, CSG with other
+  SDFs), use grid, or hybrid with `volumeWeight: 1`. The UI's "RMS ... vox"
+  is a full-grid number, so it reads worse for hybrid (suzanne 0.67 vs
+  0.49) even when the surface is closer.
+- The cheapest near-surface gain is grid `farWeight: 0.1` (opt-in). It is
+  worth testing as a grid default next; it was not made one here, to keep
+  grid bit-identical.
+
+**App.** A "Fit samples" selector, default "Mesh: surface shells + volume".
+The page copies the mesh vertices / indices into the FitRequest and
+transfers them to the worker. `runFitRequest` falls back to grid (with a
+progress note) when a request has no mesh. Checked in real Chrome
+(Playwright, headless: false, --enable-unsafe-webgpu, GPU fit in the
+worker): suzanne 64^3, 12 primitives, hybrid fit in 2.7 s. The 3D view and
+the build-up animation work.

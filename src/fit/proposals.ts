@@ -53,7 +53,8 @@ export interface ProposalOptions {
   seed?: number;
 }
 
-const SURFACE_BAND = 1.5;
+/** Region voxels / samples within this many voxels of the surface give the oriented surface samples. */
+export const SURFACE_BAND = 1.5;
 
 // ---------- small vector / linear algebra helpers ----------
 
@@ -284,7 +285,7 @@ function boxFromRange(origin: V3, axes: [V3, V3, V3], range: [number, number][],
 }
 
 /** Cylinder with axis `a` (local Y) at centre c. */
-function orientedCylinder(c: V3, a: V3, r: number, hh: number): SdfNode {
+export function orientedCylinder(c: V3, a: V3, r: number, hh: number): SdfNode {
   const x = perpendicular(a);
   return translate(rotate(cylinder(r, hh), ...quatFromFrame(x, a)), ...c);
 }
@@ -588,6 +589,154 @@ export function proposeFromPeaks(
   return out;
 }
 
+/** One region component, in grid voxels (proposeFromRegions) or sample points (point-proposals.ts). */
+export interface RegionComponent {
+  /** Region points (voxel centres or samples) */
+  pts: V3[];
+  /** Volume represented by each point (weighted moments); default equal */
+  wts?: number[];
+  /** Deepest point (largest region score) and its score */
+  deepest: V3;
+  depth: number;
+  /** The component holds the global deepest seed (already proposed by the axis-aligned seeds) */
+  hasGlobalSeed: boolean;
+  /** Oriented surface samples of the component */
+  surf: SurfaceSamples;
+}
+
+export interface ComponentContext {
+  op: 'union' | 'subtract';
+  gens: Set<ProposalGenerator>;
+  kinds: Set<string>;
+  /** Length scale ("voxel") of the tolerances */
+  vs: number;
+  extent: number;
+  rng: () => number;
+  /** A ring (torus) is proposed when the centroid is farther than this from every region point */
+  ringGap: number;
+  ransacIterations?: number;
+  push: (kind: string, node: SdfNode) => void;
+}
+
+/** Weighted mean and covariance of a point list. */
+function weightedMoments(pts: V3[], w: number[]): { mean: V3; cov: number[] } {
+  let W = 0;
+  const m: V3 = [0, 0, 0];
+  pts.forEach((p, i) => { W += w[i]; m[0] += w[i] * p[0]; m[1] += w[i] * p[1]; m[2] += w[i] * p[2]; });
+  W = W || 1;
+  const mean = mul(m, 1 / W);
+  const cov = new Array(9).fill(0);
+  pts.forEach((p, i) => {
+    const d = sub(p, mean);
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) cov[a * 3 + b] += w[i] * d[a] * d[b];
+  });
+  return { mean, cov: cov.map((c) => c / W) };
+}
+
+/** Shape proposals for one component (the generators of the file comment). */
+export function proposeForComponent(comp: RegionComponent, ctx: ComponentContext): void {
+  const { op, gens, vs, extent, rng, push } = ctx;
+  const tol = 0.5 * vs;
+  const { pts, wts, depth, surf } = comp;
+  const { mean, cov } = wts ? weightedMoments(pts, wts) : moments(pts);
+  const { values: lam, vectors: E } = symmetricEigen3(cov);
+
+  if (gens.has('components')) {
+    const frame: [V3, V3, V3] = [E[0], E[1], cross(E[0], E[1])];
+    push('box:pca', boxFromRange(mean, frame, frameRange(pts, mean, frame), tol));
+    // cylinder along the longest axis; a disk along the shortest if the region is flat
+    const [r0] = frameRange(pts, mean, [E[0]]);
+    push('cylinder:pca', orientedCylinder(add(mean, mul(E[0], (r0[0] + r0[1]) / 2)), E[0],
+      Math.max(tol, Math.sqrt(2 * (lam[1] + lam[2]))), Math.max(tol, (r0[1] - r0[0]) / 2 + tol)));
+    if (lam[2] < 0.5 * lam[1]) {
+      const [r2] = frameRange(pts, mean, [E[2]]);
+      push('cylinder:pca-disk', orientedCylinder(add(mean, mul(E[2], (r2[0] + r2[1]) / 2)), E[2],
+        Math.max(tol, Math.sqrt(2 * (lam[0] + lam[1]))), Math.max(tol, (r2[1] - r2[0]) / 2 + tol)));
+    }
+    // a ring when the centroid is far from every region voxel
+    let near = Infinity;
+    for (const p of pts) near = Math.min(near, len(sub(p, mean)));
+    if (near > ctx.ringGap) {
+      const a = E[2];
+      let major = 0;
+      for (const p of pts) { const d = sub(p, mean); major += len(sub(d, mul(a, dot(d, a)))); }
+      major /= pts.length;
+      let m2 = 0;
+      for (const p of pts) { const d = sub(p, mean); const h = dot(d, a); m2 += (len(sub(d, mul(a, h))) - major) ** 2 + h * h; }
+      const minor = Math.max(tol, Math.min(0.9 * major, Math.sqrt(2 * m2 / pts.length)));
+      if (major > minor) push('torus:pca', orientedTorus(mean, a, major, minor));
+    }
+    // deepest-voxel sphere for components other than the global seed's
+    if (!comp.hasGlobalSeed && depth >= tol) push('sphere:component', translate(sphere(depth), ...comp.deepest));
+  }
+
+  const minInliers = Math.max(10, Math.floor(0.1 * surf.p.length));
+  const ransac = (active?: number[]): RansacOptions => ({
+    tol: 0.75 * vs, iterations: ctx.ransacIterations ?? 150, minInliers,
+    minRadius: tol, maxRadius: extent / 2, rng, active,
+  });
+
+  if (gens.has('normalBox') && surf.p.length >= 12) {
+    const cl = normalClusters(surf.n, { max: 1, minCount: Math.max(4, Math.floor(0.08 * surf.p.length)), rng });
+    if (cl.length) {
+      const a1 = cl[0].axis;
+      const cosOrtho = Math.cos((75 * Math.PI) / 180);
+      const cl2 = normalClusters(surf.n, {
+        max: 1, minCount: Math.max(4, Math.floor(0.05 * surf.p.length)), rng,
+        exclude: (n) => Math.abs(dot(n, a1)) > cosOrtho,
+      });
+      const a2 = cl2.length ? unit(sub(cl2[0].axis, mul(a1, dot(cl2[0].axis, a1)))) : null;
+      if (a2) {
+        const frame: [V3, V3, V3] = [a1, a2, cross(a1, a2)];
+        // per axis: face planes from the surface points of each signed cluster, else the voxel range
+        const vr = frameRange(pts, mean, frame);
+        const range = frame.map((e, k) => {
+          let sp = 0, np = 0, sn = 0, nn = 0;
+          const cosA = Math.cos(Math.PI / 12);
+          surf.n.forEach((n, i) => {
+            const c = dot(n, e), t = dot(sub(surf.p[i], mean), e);
+            if (c > cosA) { sp += t; np++; } else if (c < -cosA) { sn += t; nn++; }
+          });
+          const lo = nn >= 3 ? sn / nn + tol : vr[k][0], hi = np >= 3 ? sp / np - tol : vr[k][1];
+          return (hi > lo ? [lo, hi] : vr[k]) as [number, number];
+        });
+        push('box:normals', boxFromRange(mean, frame, range, tol));
+      }
+    }
+  }
+
+  if (gens.has('cylinderFit')) {
+    let active: number[] | undefined;
+    for (let k = 0; k < 2; k++) {
+      const cf = ransacCylinder(surf, ransac(active));
+      if (!cf || cf.halfHeight < vs) break;
+      push('cylinder:fit', orientedCylinder(cf.center, cf.axis, cf.radius, cf.halfHeight + tol));
+      const used = new Set(cf.inliers);
+      active = (active ?? surf.p.map((_, i) => i)).filter((i) => !used.has(i));
+    }
+  }
+
+  if (gens.has('sphereFit')) {
+    let active: number[] | undefined;
+    for (let k = 0; k < 2; k++) {
+      const sf = ransacSphere(surf, ransac(active));
+      if (!sf) break;
+      push('sphere:fit', translate(sphere(sf.radius), ...sf.center));
+      const used = new Set(sf.inliers);
+      active = (active ?? surf.p.map((_, i) => i)).filter((i) => !used.has(i));
+    }
+  }
+
+  if (gens.has('planeCut') && op === 'subtract' && surf.p.length >= 6) {
+    // surf.n is already the cut's outward normal (-mesh normal)
+    for (const c of normalClusters(surf.n, { signed: true, max: 2, minCount: Math.max(4, Math.floor(0.15 * surf.p.length)), rng })) {
+      let off = 0;
+      for (const i of c.members) off += dot(surf.p[i], c.axis);
+      push('plane:cut', plane(...c.axis, off / c.members.length));
+    }
+  }
+}
+
 // ---------- the proposal driver ----------
 
 /**
@@ -628,10 +777,11 @@ export function proposeFromRegions(
     if (kinds.has(kind.split(':')[0])) out.push({ op, kind, node });
   };
 
+  const ctx: ComponentContext = {
+    op, gens, kinds, vs, extent, rng, ringGap: 1.5 * vs, ransacIterations: options.ransacIterations, push,
+  };
   comps.forEach((comp) => {
     const pts = comp.map((j) => voxelCenter(field, j));
-    const { mean, cov } = moments(pts);
-    const { values: lam, vectors: E } = symmetricEigen3(cov);
     let depth = 0, deepest = comp[0];
     for (const j of comp) if (score(j) > depth) { depth = score(j); deepest = j; }
 
@@ -644,101 +794,7 @@ export function proposeFromRegions(
       surf.p.push(sub(voxelCenter(field, j), mul(n, ref[j])));
       surf.n.push(mul(unit(n), sgn));
     }
-
-    if (gens.has('components')) {
-      const frame: [V3, V3, V3] = [E[0], E[1], cross(E[0], E[1])];
-      push('box:pca', boxFromRange(mean, frame, frameRange(pts, mean, frame), tol));
-      // cylinder along the longest axis; a disk along the shortest if the region is flat
-      const [r0] = frameRange(pts, mean, [E[0]]);
-      push('cylinder:pca', orientedCylinder(add(mean, mul(E[0], (r0[0] + r0[1]) / 2)), E[0],
-        Math.max(tol, Math.sqrt(2 * (lam[1] + lam[2]))), Math.max(tol, (r0[1] - r0[0]) / 2 + tol)));
-      if (lam[2] < 0.5 * lam[1]) {
-        const [r2] = frameRange(pts, mean, [E[2]]);
-        push('cylinder:pca-disk', orientedCylinder(add(mean, mul(E[2], (r2[0] + r2[1]) / 2)), E[2],
-          Math.max(tol, Math.sqrt(2 * (lam[0] + lam[1]))), Math.max(tol, (r2[1] - r2[0]) / 2 + tol)));
-      }
-      // a ring when the centroid is far from every region voxel
-      let near = Infinity;
-      for (const p of pts) near = Math.min(near, len(sub(p, mean)));
-      if (near > 1.5 * vs) {
-        const a = E[2];
-        let major = 0;
-        for (const p of pts) { const d = sub(p, mean); major += len(sub(d, mul(a, dot(d, a)))); }
-        major /= pts.length;
-        let m2 = 0;
-        for (const p of pts) { const d = sub(p, mean); const h = dot(d, a); m2 += (len(sub(d, mul(a, h))) - major) ** 2 + h * h; }
-        const minor = Math.max(tol, Math.min(0.9 * major, Math.sqrt(2 * m2 / pts.length)));
-        if (major > minor) push('torus:pca', orientedTorus(mean, a, major, minor));
-      }
-      // deepest-voxel sphere for components other than the global seed's
-      if (!comp.includes(globalSeed) && depth >= tol) push('sphere:component', translate(sphere(depth), ...voxelCenter(field, deepest)));
-    }
-
-    const minInliers = Math.max(10, Math.floor(0.1 * surf.p.length));
-    const ransac = (active?: number[]): RansacOptions => ({
-      tol: 0.75 * vs, iterations: options.ransacIterations ?? 150, minInliers,
-      minRadius: tol, maxRadius: extent / 2, rng, active,
-    });
-
-    if (gens.has('normalBox') && surf.p.length >= 12) {
-      const cl = normalClusters(surf.n, { max: 1, minCount: Math.max(4, Math.floor(0.08 * surf.p.length)), rng });
-      if (cl.length) {
-        const a1 = cl[0].axis;
-        const cosOrtho = Math.cos((75 * Math.PI) / 180);
-        const cl2 = normalClusters(surf.n, {
-          max: 1, minCount: Math.max(4, Math.floor(0.05 * surf.p.length)), rng,
-          exclude: (n) => Math.abs(dot(n, a1)) > cosOrtho,
-        });
-        const a2 = cl2.length ? unit(sub(cl2[0].axis, mul(a1, dot(cl2[0].axis, a1)))) : null;
-        if (a2) {
-          const frame: [V3, V3, V3] = [a1, a2, cross(a1, a2)];
-          // per axis: face planes from the surface points of each signed cluster, else the voxel range
-          const vr = frameRange(pts, mean, frame);
-          const range = frame.map((e, k) => {
-            let sp = 0, np = 0, sn = 0, nn = 0;
-            const cosA = Math.cos(Math.PI / 12);
-            surf.n.forEach((n, i) => {
-              const c = dot(n, e), t = dot(sub(surf.p[i], mean), e);
-              if (c > cosA) { sp += t; np++; } else if (c < -cosA) { sn += t; nn++; }
-            });
-            const lo = nn >= 3 ? sn / nn + tol : vr[k][0], hi = np >= 3 ? sp / np - tol : vr[k][1];
-            return (hi > lo ? [lo, hi] : vr[k]) as [number, number];
-          });
-          push('box:normals', boxFromRange(mean, frame, range, tol));
-        }
-      }
-    }
-
-    if (gens.has('cylinderFit')) {
-      let active: number[] | undefined;
-      for (let k = 0; k < 2; k++) {
-        const cf = ransacCylinder(surf, ransac(active));
-        if (!cf || cf.halfHeight < vs) break;
-        push('cylinder:fit', orientedCylinder(cf.center, cf.axis, cf.radius, cf.halfHeight + tol));
-        const used = new Set(cf.inliers);
-        active = (active ?? surf.p.map((_, i) => i)).filter((i) => !used.has(i));
-      }
-    }
-
-    if (gens.has('sphereFit')) {
-      let active: number[] | undefined;
-      for (let k = 0; k < 2; k++) {
-        const sf = ransacSphere(surf, ransac(active));
-        if (!sf) break;
-        push('sphere:fit', translate(sphere(sf.radius), ...sf.center));
-        const used = new Set(sf.inliers);
-        active = (active ?? surf.p.map((_, i) => i)).filter((i) => !used.has(i));
-      }
-    }
-
-    if (gens.has('planeCut') && op === 'subtract' && surf.p.length >= 6) {
-      // surf.n is already the cut's outward normal (-mesh normal)
-      for (const c of normalClusters(surf.n, { signed: true, max: 2, minCount: Math.max(4, Math.floor(0.15 * surf.p.length)), rng })) {
-        let off = 0;
-        for (const i of c.members) off += dot(surf.p[i], c.axis);
-        push('plane:cut', plane(...c.axis, off / c.members.length));
-      }
-    }
+    proposeForComponent({ pts, deepest: voxelCenter(field, deepest), depth, hasGlobalSeed: comp.includes(globalSeed), surf }, ctx);
   });
   return out;
 }

@@ -55,7 +55,13 @@ import { makeObjective, refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
 import { ALL_GENERATORS, proposeFromPeaks, proposeFromRegions, type ProposalGenerator } from './proposals';
 import { detectSymmetry, fitFrozenMirrored, mirroredSamples, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
-import { gridPoints, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleOptions, type SampleSet } from './samples';
+import { gridPoints, HYBRID_VOLUME_WEIGHT, normalizeSampling, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleMode, type SampleOptions, type SampleSet } from './samples';
+import type { Mesh } from '../mesh/types';
+import { buildBvh, type Bvh } from '../sdf/bvh';
+import { computeDistanceFieldCPU } from '../sdf/cpu-distance-field';
+import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, type SurfaceSampleSet } from './surface-samples';
+import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from './point-proposals';
+import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
 
 export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
 
@@ -128,7 +134,18 @@ export interface FitOptions {
   restarts?: number;
   /** Base Adam learning rate; default 0.02 */
   lr?: number;
-  sampling?: SampleOptions;
+  /**
+   * Sample selection. `mode` (or a bare mode string) picks the source:
+   * 'grid' (default) voxel centres of the field; 'surface' / 'hybrid'
+   * mesh-derived samples with exact distances (needs `mesh`, see
+   * SampleMode). With a mesh mode the structure proposals also run on the
+   * samples (point-proposals.ts); the field is still used for the volume
+   * bounds, the voxel length scale, mirror-symmetry detection and the
+   * reported fieldLoss / normalError.
+   */
+  sampling?: SampleOptions | SampleMode;
+  /** The mesh the field was computed from (required by sampling mode 'surface' / 'hybrid') */
+  mesh?: Mesh;
   /**
    * Weight of the near-surface normal term mean(1 - dot(n_ref, n_cand))
    * (RESEARCH.md option B), relative to the distance MSE in voxel^2 units:
@@ -295,6 +312,10 @@ export interface FitResult {
   fieldLoss: FieldLoss;
   primitiveCount: number;
   history: FitStep[];
+  /** Samples in the fit's full sample set (grid voxels or mesh samples) */
+  sampleCount?: number;
+  /** Sample source used ('grid' / 'surface' / 'hybrid') */
+  sampling?: SampleMode;
 }
 
 const SQRT1_2 = Math.SQRT1_2;
@@ -462,6 +483,21 @@ export function fitMesh(field: ReferenceField, options: FitOptions = {}): FitRes
   return runFitCpu(fitMeshCore(field, options, CPU_BACKEND));
 }
 
+/** Default sampling mode of fitMeshFromMesh. */
+export const MESH_FIT_DEFAULT_SAMPLING: SampleMode = 'hybrid';
+
+/**
+ * fitMesh straight from a mesh: computes a `resolution`^3 (default 32) CPU
+ * field for the volume bounds, voxel scale, symmetry detection and the
+ * reported field losses (or uses `field`), and fits on mesh-derived samples
+ * (default sampling mode MESH_FIT_DEFAULT_SAMPLING).
+ */
+export function fitMeshFromMesh(mesh: Mesh, options: FitOptions & { resolution?: number; field?: ReferenceField } = {}): FitResult {
+  const { resolution, field: given, ...rest } = options;
+  const field = given ?? computeDistanceFieldCPU(mesh, { resolution: resolution ?? 32 });
+  return fitMesh(field, { sampling: MESH_FIT_DEFAULT_SAMPLING, ...rest, mesh });
+}
+
 /** How the core batches its work (see jobs.ts). */
 export interface FitBackendInfo {
   /** Merge independent sub-searches (beam states, extension modes) into one batch per round */
@@ -497,8 +533,14 @@ function lazy<T>(f: () => T): () => T {
  * The fit as a generator of job batches (see jobs.ts): drive it with
  * runFitCpu (fitMesh) or the GPU driver (fitMeshGpu).
  */
-export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
-  const c2f = options.coarseToFine ?? 0;
+export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
+  const sopts = normalizeSampling(options0.sampling);
+  type Normalized = Omit<FitOptions, 'sampling'> & { sampling?: SampleOptions };
+  const options: Normalized = typeof options0.sampling === 'string' ? { ...options0, sampling: sopts } : options0 as Normalized;
+  const mode: SampleMode = sopts?.mode ?? 'grid';
+  const meshMode = mode !== 'grid';
+  if (meshMode && !options.mesh) throw new Error(`fitMesh: sampling mode '${mode}' needs options.mesh`);
+  const c2f = meshMode ? 0 : options.coarseToFine ?? 0;
   if (c2f > 0 && !options.initialTree && field.resolution >= 32 && field.resolution % 2 === 0 && (options.maxPrimitives ?? 4) > 1) {
     const ds = downsampleField(field.data, field.resolution, 2);
     const coarse = yield* fitMeshCore({ data: ds.data, resolution: ds.resolution, bounds: field.bounds }, {
@@ -514,18 +556,61 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
   const searchPrims = Math.max(1, Math.min(maxPrims, options.searchPrimitives ?? (maxPrims > 8 ? 3 : maxPrims)));
   const kinds = options.primitives ?? ['sphere', 'box', 'cylinder', 'torus', 'plane'];
   const generators = options.generators ?? ALL_GENERATORS;
-  const refNormals = generators.length ? referenceNormals(field) : null;
+  const refNormals = generators.length && !meshMode ? referenceNormals(field) : null;
   const emit = options.onProgress ?? (() => {});
   const minImp = options.minImprovement ?? 0.1;
   const target = options.targetLoss ?? (0.1 * vs) ** 2;
   const lr = options.lr ?? 0.02;
   const band = options.sampling?.band ?? 2 * vs;
-  const samples: SampleSet = selectSamples(field, { ...options.sampling, band });
+  // Mesh-derived samples (surface / hybrid) share one BVH.
+  let bvh: Bvh | undefined;
+  const meshSet = (o: SampleOptions): SurfaceSampleSet => {
+    const mesh = options.mesh!;
+    if (!bvh && mesh.triangleCount >= SURFACE_SAMPLES_BVH_MIN_TRIANGLES) bvh = buildBvh(mesh);
+    const so = {
+      seed: o.seed, surfaceCount: o.surfaceCount, volumeCount: o.volumeCount, offsets: o.offsets, lengthScale: o.lengthScale,
+      band: o.band, bounds: field.bounds, voxelSize: vs, bvh,
+    };
+    const set = mode === 'hybrid' ? hybridSampleSet(mesh, field, so) : surfaceSampleSet(mesh, so);
+    const vw = mode === 'hybrid' ? o.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 1;
+    if (vw !== 1) for (let i = 0; i < set.weight.length; i++) if (set.kind[i] === 1) set.weight[i] *= vw;
+    return set;
+  };
+  const makeSet = (o: SampleOptions): SampleSet => (meshMode ? meshSet(o) : selectSamples(field, o));
+  const samples: SampleSet = makeSet({ ...options.sampling, band });
   // Search samples: optionally sparser (searchSampling), the rest uses `samples`.
   const searchSampling: SampleOptions | undefined = options.searchSampling
-    ?? (field.resolution >= 24 ? { stride: Math.max(2, Math.round(field.resolution / 8)), maxNear: 2000 } : undefined);
-  let ss: SampleSet = searchSampling ? selectSamples(field, { ...options.sampling, ...searchSampling, band }) : samples;
+    ?? (meshMode
+      ? { surfaceCount: Math.round((sopts?.surfaceCount ?? 8192) / 4), volumeCount: Math.round((sopts?.volumeCount ?? 4096) / 8) }
+      : field.resolution >= 24 ? { stride: Math.max(2, Math.round(field.resolution / 8)), maxNear: 2000 } : undefined);
+  let ss: SampleSet = searchSampling ? makeSet({ ...options.sampling, ...searchSampling, band }) : samples;
   const points = gridPoints(field);
+
+  // Structure proposals: on the grid (voxel residuals of the field) or, with
+  // mesh samples, on the full sample set (point-proposals.ts).
+  interface Proposer {
+    model(tree: SdfNode): Float64Array;
+    axis(model: Float64Array | null, op: 'union' | 'subtract', kinds: PrimitiveKind[]): Proposal[];
+    regions: ((model: Float64Array | null, op: 'union' | 'subtract', o: ProposalOptions) => Proposal[]) | null;
+    peaks(model: Float64Array, op: 'union' | 'subtract', o: PeakOptions): Proposal[];
+  }
+  const proposer: Proposer = (() => {
+    if (!meshMode) {
+      return {
+        model: (t) => evaluateTreeOnField(t, field, points),
+        axis: (m, op, k) => proposeCandidates(field, m, op, k),
+        regions: refNormals ? (m, op, o) => proposeFromRegions(field, refNormals, m, op, o) : null,
+        peaks: (m, op, o) => proposeFromPeaks(field, m, op, o),
+      };
+    }
+    const space = makePointSpace(samples, { vs, band, extent, volumeWeight: mode === 'hybrid' ? sopts?.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 1 });
+    return {
+      model: (t) => evaluateNode(t, samples),
+      axis: (m, op, k) => pointAxisCandidates(space, m, op, k),
+      regions: generators.length ? (m, op, o) => pointRegions(space, m, op, o) : null,
+      peaks: (m, op, o) => pointPeaks(space, m, op, o),
+    };
+  })();
   const nw = options.normalWeight ?? 0, ew = options.eikonalWeight ?? 0;
   let normalTerm: NormalTermOptions | undefined;
   if (nw > 0 || ew > 0) {
@@ -627,27 +712,28 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
     const prims = (state?.prims ?? 0) + 1;
     const grow = state?.grow ?? null;
     const full = state?.res.tree ?? null;
-    const model = grow ? evaluateTreeOnField(grow, field, points) : null;
+    const model = grow ? proposer.model(grow) : null;
     const subtractOk = !!grow && options.allowSubtract !== false;
     const regionOpts = { generators, kinds, maxComponents: options.maxComponents };
     const withBase = (base: SdfNode | null, generated: boolean) => (c: { op: 'union' | 'subtract'; kind: string; node: SdfNode }): Candidate =>
       ({ ...c, base, generated });
     const cands: Candidate[] = [
-      ...proposeCandidates(field, model, 'union', kinds).map(withBase(grow, false)),
-      ...(subtractOk ? proposeCandidates(field, model, 'subtract', kinds) : []).map(withBase(grow, false)),
+      ...proposer.axis(model, 'union', kinds).map(withBase(grow, false)),
+      ...(subtractOk ? proposer.axis(model, 'subtract', kinds) : []).map(withBase(grow, false)),
     ];
-    if (refNormals) {
+    const regions = proposer.regions;
+    if (regions) {
       // what the conservative tree leaves uncovered (built on it) ...
-      cands.push(...proposeFromRegions(field, refNormals, model, 'union', regionOpts).map(withBase(grow, true)));
-      if (subtractOk) cands.push(...proposeFromRegions(field, refNormals, model, 'subtract', regionOpts).map(withBase(grow, true)));
+      cands.push(...regions(model, 'union', regionOpts).map(withBase(grow, true)));
+      if (subtractOk) cands.push(...regions(model, 'subtract', regionOpts).map(withBase(grow, true)));
       // ... and what the full refine still gets wrong (built on that)
       if (full) {
-        const fullModel = evaluateTreeOnField(full, field, points);
-        cands.push(...proposeFromRegions(field, refNormals, fullModel, 'union', regionOpts).map(withBase(full, true)));
-        if (subtractOk) cands.push(...proposeFromRegions(field, refNormals, fullModel, 'subtract', regionOpts).map(withBase(full, true)));
+        const fullModel = proposer.model(full);
+        cands.push(...regions(fullModel, 'union', regionOpts).map(withBase(full, true)));
+        if (subtractOk) cands.push(...regions(fullModel, 'subtract', regionOpts).map(withBase(full, true)));
       }
     }
-    const unique = refNormals ? dedupe(cands) : cands;
+    const unique = regions ? dedupe(cands) : cands;
     // Values of each base tree on the search samples (the frozen part of a candidate fit).
     const baseVals = new Map<SdfNode, Float64Array>();
     const valsOf = (b: SdfNode) => {
@@ -778,13 +864,13 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
         // The rest of the chain (leading SUBTRACTs have nothing to cut from).
         const rest = chain.filter((_, j) => j !== k);
         while (rest.length && rest[0].op === 'subtract') rest.shift();
-        const model = rest.length ? evaluateTreeOnField(chainToTree(rest), field, points) : null;
+        const model = rest.length ? proposer.model(chainToTree(rest)) : null;
         const regionOpts = { generators, kinds, maxComponents: options.maxComponents };
         const ops: ('union' | 'subtract')[] = k === 0 || !model || options.allowSubtract === false ? ['union'] : ['union', 'subtract'];
         const cands: { op: 'union' | 'subtract'; node: SdfNode }[] = [{ op: chain[k].op, node: chain[k].node }];
         for (const op of ops) {
-          cands.push(...proposeCandidates(field, model, op, kinds));
-          if (refNormals) cands.push(...proposeFromRegions(field, refNormals, model, op, regionOpts));
+          cands.push(...proposer.axis(model, op, kinds));
+          if (proposer.regions) cands.push(...proposer.regions(model, op, regionOpts));
         }
         const boundsOf = { union: lazy(() => frozenBounds(chain, vals, k, 'union')), subtract: lazy(() => frozenBounds(chain, vals, k, 'subtract')) };
         const outerOf = { union: lazy(() => clampOuter(boundsOf.union())), subtract: lazy(() => clampOuter(boundsOf.subtract())) };
@@ -859,14 +945,14 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
       if (n >= limit || cur.distanceLoss <= target) break;
       const baseVals = chain ? null : evaluateNode(cur.tree, ss);
       const reflected = mirror ? withReflections(ss, mirror) : undefined;
-      const model = evaluateTreeOnField(cur.tree, field, points);
+      const model = proposer.model(cur.tree);
       const ops: ('union' | 'subtract')[] = options.allowSubtract === false ? ['union'] : ['union', 'subtract'];
       const props: { op: 'union' | 'subtract'; kind: string; node: SdfNode }[] = [];
       const half = mirror ? { axis: mirror.axis, center: mirror.center } : undefined;
       for (const op of ops) {
-        props.push(...proposeCandidates(field, model, op, kinds));
-        if (refNormals) props.push(...proposeFromRegions(field, refNormals, model, op, regionOpts));
-        props.push(...proposeFromPeaks(field, model, op, { kinds: peakKinds, halfSpace: half }));
+        props.push(...proposer.axis(model, op, kinds));
+        if (proposer.regions) props.push(...proposer.regions(model, op, regionOpts));
+        props.push(...proposer.peaks(model, op, { kinds: peakKinds, halfSpace: half }));
       }
       // Frozen values of each link on the search samples, and insertion points:
       // the end, and (UNION only) before the first SUBTRACT so cavities stay cut.
@@ -1030,8 +1116,8 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
   for (let r = 0; r < restarts; r++) {
     if (r > 0) {
       const seed = (searchSampling?.seed ?? options.sampling?.seed ?? 1) + 7919 * r;
-      ss = selectSamples(field, { ...options.sampling, ...searchSampling, band, seed });
-      if (normalTerm) attachNormals(ss, referenceNormals(field));
+      ss = makeSet({ ...options.sampling, ...searchSampling, band, seed });
+      if (normalTerm && !ss.nx) attachNormals(ss, referenceNormals(field));
       states = [];
       finished.length = 0;
     }
@@ -1094,7 +1180,8 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
     emit({ type: 'stage', stage: 'anneal', message: `annealing structure (${a0.chains ?? 4} chains x ${a0.proposals ?? 6} neighbours, lambda ${a0.lambda ?? 2e-4})` });
     const a = yield* annealStructure(current, {
       field, samples, kinds, mirror, maxPrimitives: maxPrims, allowSubtract: options.allowSubtract !== false, lr, extent,
-      evaluateOnGrid: (t) => evaluateTreeOnField(t, field, points),
+      evaluateOnGrid: (t) => proposer.model(t),
+      proposePeaks: (m, op, o) => proposer.peaks(m, op, o),
       onProgress: (p) => emit({ type: 'anneal', ...p }),
     }, a0);
     if (a.changed) {
@@ -1125,5 +1212,7 @@ export function* fitMeshCore(field: ReferenceField, options: FitOptions, backend
     fieldLoss: computeLoss(field.data, grid, band),
     primitiveCount: countPrimitives(current.tree),
     history,
+    sampleCount: samples.x.length,
+    sampling: mode,
   };
 }

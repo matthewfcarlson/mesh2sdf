@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import * as T from '../../src/rpn/tree';
 import { parameterize } from '../../src/fit/params';
 import { appendBounds, appendedObjective, evaluateNode, frozenObjective } from '../../src/fit/chain';
-import { fitMesh, makeObjective, selectSamples, voxelSizeOf, type FitProgressEvent } from '../../src/fit';
+import { evaluateFitDense, fitMesh, makeObjective, selectSamples, voxelSizeOf, type FitProgressEvent } from '../../src/fit';
 import { computeDistanceFieldCPU } from '../../src/sdf/cpu-distance-field';
 import { GpuRefiner, fitMeshGpu } from '../../src/fit-gpu';
 import { getNodeGPU, loadSampleMesh, nodeGpuSkipReason, withValidation } from './node-gpu';
@@ -86,6 +86,28 @@ describe.skipIf(!gpu)('GPU frozen-outer jobs and fitMeshGpu', () => {
     const ac = new AbortController();
     const p = fitMeshGpu(refiner, field, { maxPrimitives: 12, signal: ac.signal, onBatch: () => ac.abort() });
     await expect(p).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it.each([['cube', 'box'], ['sphere', 'sphere']])('%s.obj on hybrid mesh samples -> one %s', async (name, kind) => {
+    const mesh = loadSampleMesh(name);
+    const field = computeDistanceFieldCPU(mesh, { resolution: 24 });
+    const r = await withValidation(gpu!.device, () => fitMeshGpu(refiner, field, { mesh, sampling: 'hybrid' }));
+    expect(r.backend).toBe('gpu');
+    expect(r.sampling).toBe('hybrid');
+    expect(r.primitiveCount).toBe(1);
+    expect(r.history[0].kind.startsWith(kind)).toBe(true);
+  });
+
+  it('suzanne 32^3, 12 primitives on hybrid samples: dense error like the grid fit', async () => {
+    const mesh = loadSampleMesh('suzanne');
+    const field = computeDistanceFieldCPU(mesh, { resolution: 32 });
+    const r = await fitMeshGpu(refiner, field, { maxPrimitives: 12, mesh, sampling: { mode: 'hybrid', seed: 2 } });
+    expect(r.primitiveCount).toBe(12);
+    const d = evaluateFitDense(mesh, r.tree, { surfacePoints: 50000, gridResolution: 96, normalPoints: 5000 });
+    // grid fits (GPU, 3 seeds): chamfer 0.23-0.26 vox32
+    expect(d.chamfer / d.vox32).toBeLessThan(0.32);
+    // the reported loss is re-scored in f64 on the mesh samples
+    expect(r.sampleCount).toBeGreaterThan(4000);
   });
 
   it('normal term falls back to the CPU', async () => {

@@ -21,7 +21,16 @@ export interface FitSettings {
   symmetry?: FitSymmetry;
   /** Run the refines on the GPU (fitMeshGpu); default 'cpu' */
   backend?: FitBackend;
+  /**
+   * Fit samples (fitMesh `sampling` mode): 'grid' voxels of the fit grid,
+   * or mesh-derived 'surface' / 'hybrid' samples (needs FitRequest.mesh;
+   * without it the fit falls back to 'grid'). Default DEFAULT_FIT_SETTINGS.sampling.
+   */
+  sampling?: FitSampling;
 }
+
+export type FitSampling = 'grid' | 'surface' | 'hybrid';
+const SAMPLING_VALUES: readonly FitSampling[] = ['grid', 'surface', 'hybrid'];
 
 export type FitBackend = 'cpu' | 'gpu';
 
@@ -36,9 +45,10 @@ export interface ResolvedFitSettings {
   generators?: ProposalGenerator[];
   symmetry: FitSymmetry;
   backend: FitBackend;
+  sampling: FitSampling;
 }
 
-export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto' } as const;
+export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto', sampling: 'hybrid' } as const;
 /** Upper bound of the primitive budget (left-deep trees keep the stacks at 2 entries at any size). */
 export const MAX_FIT_PRIMITIVES = 32;
 
@@ -53,6 +63,7 @@ export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
     generators: s.generators,
     symmetry: SYMMETRY_VALUES.includes(s.symmetry as FitSymmetry) ? (s.symmetry as FitSymmetry) : DEFAULT_FIT_SETTINGS.symmetry,
     backend: s.backend === 'gpu' ? 'gpu' : 'cpu',
+    sampling: SAMPLING_VALUES.includes(s.sampling as FitSampling) ? (s.sampling as FitSampling) : DEFAULT_FIT_SETTINGS.sampling,
   };
 }
 
@@ -63,6 +74,8 @@ export interface FitRequest {
   resolution: number;
   bounds: BoundingBox;
   settings: FitSettings;
+  /** The mesh the field was computed from (for 'surface' / 'hybrid' sampling); transferable arrays */
+  mesh?: { vertices: Float32Array; indices: Uint32Array };
 }
 
 export type WorkerRequest = FitRequest;
@@ -81,6 +94,8 @@ export interface FitResultMessage {
   elapsedMs: number;
   /** Backend the fit ran on */
   backend?: FitBackend;
+  /** Sample source the fit used */
+  sampling?: FitSampling;
 }
 
 export interface FitProgressMessage {
@@ -104,7 +119,10 @@ export function isWorkerRequest(m: unknown): m is WorkerRequest {
     r.data instanceof Float32Array &&
     typeof r.resolution === 'number' &&
     r.data.length === r.resolution ** 3 &&
-    !!r.bounds
+    !!r.bounds &&
+    (r.mesh === undefined ||
+      (!!r.mesh && r.mesh.vertices instanceof Float32Array && r.mesh.indices instanceof Uint32Array &&
+        r.mesh.vertices.length % 3 === 0 && r.mesh.indices.length % 3 === 0 && r.mesh.indices.length > 0))
   );
 }
 

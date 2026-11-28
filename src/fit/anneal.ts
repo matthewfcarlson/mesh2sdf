@@ -27,7 +27,7 @@ import {
 } from '../rpn/tree';
 import { decode, nodeLayout, parameterize, children } from './params';
 import { refine, stepScaleFor, type RefineResult } from './optimize';
-import { proposeFromPeaks } from './proposals';
+import { proposeFromPeaks, type PeakOptions } from './proposals';
 import { mirrorNode, offsetFromPlane, type MirrorPlane } from './symmetry';
 import { makeRng, voxelSizeOf, type ReferenceField, type SampleSet } from './samples';
 import { runJobs, type FitGen, type FitJob, type JobOptions } from './jobs';
@@ -102,6 +102,8 @@ export interface AnnealContext {
   extent: number;
   /** Values of a tree on every voxel (for the residual-peak proposals) */
   evaluateOnGrid: (tree: SdfNode) => Float64Array;
+  /** Residual-peak proposals from evaluateOnGrid's values (default proposeFromPeaks on `field`) */
+  proposePeaks?: (model: Float64Array, op: 'union' | 'subtract', o: PeakOptions) => { op: 'union' | 'subtract'; kind: string; node: SdfNode }[];
   onProgress?: (p: AnnealProgress) => void;
   /** Wall clock (ms) */
   now?: () => number;
@@ -428,7 +430,8 @@ export function* annealStructure(start: RefineResult, ctx: AnnealContext, opts: 
     if (!s.peaks) {
       const model = ctx.evaluateOnGrid(s.res.tree);
       const ops: ('union' | 'subtract')[] = ctx.allowSubtract ? ['union', 'subtract'] : ['union'];
-      s.peaks = ops.flatMap((op) => proposeFromPeaks(ctx.field, model, op, { kinds: peakKinds, halfSpace: half }));
+      const peaks = ctx.proposePeaks ?? ((m: Float64Array, op: 'union' | 'subtract', o: PeakOptions) => proposeFromPeaks(ctx.field, m, op, o));
+      s.peaks = ops.flatMap((op) => peaks(model, op, { kinds: peakKinds, halfSpace: half }));
     }
     return s.peaks;
   };

@@ -42,6 +42,7 @@ let fitMaxPrims: HTMLInputElement;
 let fitTarget: HTMLInputElement;
 let fitResSelect: HTMLSelectElement;
 let fitGpuCheckbox: HTMLInputElement;
+let fitSamplingSelect: HTMLSelectElement;
 let viewModeSelect: HTMLSelectElement;
 
 // State
@@ -190,13 +191,14 @@ async function finishFit(res: FitResultMessage): Promise<void> {
   fitInfo.style.display = 'block';
   setStatus(
     `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid` +
-      `${res.backend ? ` (${res.backend.toUpperCase()})` : ''}; ` +
+      `${res.backend ? ` (${res.backend.toUpperCase()}${res.sampling ? `, ${res.sampling} samples` : ''})` : ''}; ` +
       `RMS ${(rms / vs).toFixed(2)} voxels`
   );
 }
 
 function handleFit(): void {
   const df = currentDistanceField;
+  const meshAtFit = currentMesh;
   if (!gpuContext || !df || fitRunning()) return;
   clearError();
   clearFit();
@@ -233,9 +235,13 @@ function handleFit(): void {
     maxFitResolution: parseInt(fitResSelect.value, 10),
     symmetry: (document.getElementById('fit-symmetry') as HTMLSelectElement).value as FitSettings['symmetry'],
     backend: fitGpuCheckbox.checked && !fitGpuCheckbox.disabled ? 'gpu' : 'cpu',
+    sampling: fitSamplingSelect.value as FitSettings['sampling'],
   };
   const readRequest = async (): Promise<FitRequest> => ({
     type: 'fit', data: await readDistanceFieldData(gpuContext!, df), resolution: df.resolution, bounds: df.bounds, settings,
+    // mesh-derived samples need the mesh in the worker (copies: the buffers are transferred)
+    mesh: settings.sampling !== 'grid' && meshAtFit
+      ? { vertices: meshAtFit.vertices.slice(), indices: meshAtFit.indices.slice() } : undefined,
   });
   /** No WebGPU in the worker: run the GPU fit on this thread (async between GPU batches, cancellable). */
   const runOnMainThread = () => {
@@ -298,7 +304,7 @@ function handleFit(): void {
   readRequest()
     .then((req) => {
       if (fitWorker !== worker) return; // cancelled
-      worker.postMessage(req, [req.data.buffer]);
+      worker.postMessage(req, [req.data.buffer, ...(req.mesh ? [req.mesh.vertices.buffer, req.mesh.indices.buffer] : [])]);
       setStatus('Fitting...');
     })
     .catch((e) => {
@@ -441,6 +447,7 @@ async function init(): Promise<void> {
   fitTarget = document.getElementById('fit-target') as HTMLInputElement;
   fitResSelect = document.getElementById('fit-res') as HTMLSelectElement;
   fitGpuCheckbox = document.getElementById('fit-gpu') as HTMLInputElement;
+  fitSamplingSelect = document.getElementById('fit-sampling') as HTMLSelectElement;
   viewModeSelect = document.getElementById('view-mode') as HTMLSelectElement;
 
   // Set up event listeners
