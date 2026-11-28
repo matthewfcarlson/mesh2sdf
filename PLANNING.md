@@ -177,16 +177,19 @@ Option B: **2D texture**
 ## Development Phases
 
 ### Phase 1: Foundation
-- [ ] Project setup (Vite + TypeScript + WebGPU)
-- [ ] Basic WebGPU initialization and canvas setup
-- [ ] Simple shader compilation pipeline
-- [ ] Mesh loading (OBJ parser)
+- [x] Project setup (Vite + TypeScript + WebGPU)
+- [x] Basic WebGPU initialization and canvas setup
+- [x] Simple shader compilation pipeline
+- [x] Mesh loading (OBJ parser)
+- [x] Mesh loading (STL parser)
 
 ### Phase 2: Reference Distance Field
-- [ ] Mesh data upload to GPU
-- [ ] Distance-to-triangle compute shader
-- [ ] Inside/outside determination
+- [x] Mesh data upload to GPU
+- [x] Distance-to-triangle compute shader
+- [x] Inside/outside determination
 - [ ] 3D texture output and visualization
+
+Known issues: closest-point clamping and sign computation being corrected; CPU reference + analytic tests being added; slice visualization in progress
 
 ### Phase 3: SDF Encoding & Evaluation
 - [ ] Define instruction binary format
@@ -212,23 +215,27 @@ Option B: **2D texture**
 /
 ├── src/
 │   ├── main.ts              # Entry point
-│   ├── webgpu/
-│   │   ├── context.ts       # WebGPU initialization
-│   │   ├── pipeline.ts      # Shader pipeline management
-│   │   └── buffers.ts       # Buffer/texture helpers
 │   ├── mesh/
-│   │   ├── loader.ts        # OBJ/mesh loading
-│   │   └── distance-field.ts # Mesh-to-DF computation
+│   │   ├── index.ts         # Re-exports
+│   │   ├── types.ts         # Mesh, BoundingBox helpers
+│   │   ├── obj-loader.ts    # OBJ parser
+│   │   └── stl-loader.ts    # STL parser
 │   ├── sdf/
-│   │   ├── encoder.ts       # RPN encoding
-│   │   ├── primitives.ts    # Primitive definitions
-│   │   └── operations.ts    # CSG operations
-│   └── shaders/
-│       ├── mesh-distance.wgsl
-│       ├── sdf-eval.wgsl
-│       └── comparison.wgsl
+│   │   ├── index.ts         # Re-exports
+│   │   └── distance-field.ts # Mesh-to-DF computation (GPU)
+│   ├── webgpu/
+│   │   ├── index.ts         # Re-exports
+│   │   └── context.ts       # WebGPU device/adapter setup
+│   ├── shaders/
+│   │   └── mesh-distance.wgsl
+│   └── vite-env.d.ts        # ?raw shader import typings
 ├── public/
-│   └── meshes/              # Sample meshes
+│   └── meshes/              # Sample meshes (.obj, .stl)
+├── scripts/
+│   ├── generate-test-meshes.mjs
+│   └── take-screenshots.mjs
+├── tests/                   # Vitest suites (Node, no GPU)
+├── .github/workflows/       # CI and PR screenshots
 ├── index.html
 ├── package.json
 ├── tsconfig.json

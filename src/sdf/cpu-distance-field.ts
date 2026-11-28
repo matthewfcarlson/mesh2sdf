@@ -1,0 +1,247 @@
+/**
+ * Pure-TypeScript reference implementation of the mesh -> signed distance
+ * field algorithm used by `src/shaders/mesh-distance.wgsl`.
+ *
+ * Distance: exact closest point on each triangle (Ericson, "Real-Time
+ * Collision Detection", 5.1.5), with a segment-based fallback for degenerate
+ * triangles. Sign: angle-weighted pseudonormal of the closest feature
+ * (Baerentzen & Aanaes 2005).
+ *
+ * Keep this in sync with the WGSL shader; it exists so the algorithm can be
+ * tested in Node where no GPU is available.
+ */
+
+import type { Mesh, BoundingBox, Vec3 } from '../mesh/types';
+import { computeVolumeBounds, type DistanceFieldConfig } from './distance-field';
+import {
+  computePseudonormals,
+  getPseudonormal,
+  TriangleFeature,
+  type MeshPseudonormals,
+} from './pseudonormals';
+
+export type Vec3Tuple = [number, number, number];
+
+export interface ClosestPointResult {
+  /** Closest point on the triangle */
+  point: Vec3Tuple;
+  /** Which feature of the triangle the closest point lies on */
+  feature: TriangleFeature;
+  /** Squared distance from the query point to `point` */
+  distSq: number;
+}
+
+/**
+ * Relative threshold below which a triangle is treated as degenerate:
+ * |cross(ab, ac)|^2 <= DEGENERATE_EPS * (max edge length^2)^2.
+ * Must match the shader.
+ */
+export const DEGENERATE_EPS = 1e-12;
+
+function sub(a: Vec3Tuple, b: Vec3Tuple): Vec3Tuple {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+function dot(a: Vec3Tuple, b: Vec3Tuple): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+function madd(a: Vec3Tuple, d: Vec3Tuple, s: number): Vec3Tuple {
+  return [a[0] + d[0] * s, a[1] + d[1] * s, a[2] + d[2] * s];
+}
+function distSq(a: Vec3Tuple, b: Vec3Tuple): number {
+  const d = sub(a, b);
+  return dot(d, d);
+}
+
+/** Closest point on segment a-b; returns parameter t in [0,1]. */
+function closestOnSegment(p: Vec3Tuple, a: Vec3Tuple, b: Vec3Tuple): { point: Vec3Tuple; t: number } {
+  const ab = sub(b, a);
+  const len2 = dot(ab, ab);
+  let t = len2 > 0 ? dot(sub(p, a), ab) / len2 : 0;
+  t = Math.min(1, Math.max(0, t));
+  return { point: madd(a, ab, t), t };
+}
+
+/**
+ * Closest point on a degenerate (zero-area) triangle: the nearest point on
+ * its three edges, classified as an edge or vertex feature.
+ */
+function closestPointDegenerate(p: Vec3Tuple, a: Vec3Tuple, b: Vec3Tuple, c: Vec3Tuple): ClosestPointResult {
+  const segs: [Vec3Tuple, Vec3Tuple, TriangleFeature, TriangleFeature, TriangleFeature][] = [
+    [a, b, TriangleFeature.Edge01, TriangleFeature.Vertex0, TriangleFeature.Vertex1],
+    [b, c, TriangleFeature.Edge12, TriangleFeature.Vertex1, TriangleFeature.Vertex2],
+    [c, a, TriangleFeature.Edge20, TriangleFeature.Vertex2, TriangleFeature.Vertex0],
+  ];
+  let best: ClosestPointResult | null = null;
+  for (const [s0, s1, edge, v0, v1] of segs) {
+    const { point, t } = closestOnSegment(p, s0, s1);
+    const d = distSq(p, point);
+    if (best === null || d < best.distSq) {
+      const feature = t <= 0 ? v0 : t >= 1 ? v1 : edge;
+      best = { point, feature, distSq: d };
+    }
+  }
+  return best!;
+}
+
+/**
+ * Exact closest point on triangle (a, b, c) to p, plus the Voronoi feature
+ * region it lies in. Robust to degenerate triangles.
+ */
+export function closestPointOnTriangle(
+  p: Vec3Tuple,
+  a: Vec3Tuple,
+  b: Vec3Tuple,
+  c: Vec3Tuple
+): ClosestPointResult {
+  const ab = sub(b, a);
+  const ac = sub(c, a);
+  const bc = sub(c, b);
+
+  // Degeneracy check (relative to triangle scale).
+  const cx = ab[1] * ac[2] - ab[2] * ac[1];
+  const cy = ab[2] * ac[0] - ab[0] * ac[2];
+  const cz = ab[0] * ac[1] - ab[1] * ac[0];
+  const area2 = cx * cx + cy * cy + cz * cz;
+  const maxLen2 = Math.max(dot(ab, ab), dot(ac, ac), dot(bc, bc));
+  if (area2 <= DEGENERATE_EPS * maxLen2 * maxLen2) {
+    return closestPointDegenerate(p, a, b, c);
+  }
+
+  const result = (point: Vec3Tuple, feature: TriangleFeature): ClosestPointResult => ({
+    point,
+    feature,
+    distSq: distSq(p, point),
+  });
+
+  const ap = sub(p, a);
+  const d1 = dot(ab, ap);
+  const d2 = dot(ac, ap);
+  if (d1 <= 0 && d2 <= 0) return result(a, TriangleFeature.Vertex0);
+
+  const bp = sub(p, b);
+  const d3 = dot(ab, bp);
+  const d4 = dot(ac, bp);
+  if (d3 >= 0 && d4 <= d3) return result(b, TriangleFeature.Vertex1);
+
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+    const v = d1 / (d1 - d3);
+    return result(madd(a, ab, v), TriangleFeature.Edge01);
+  }
+
+  const cp = sub(p, c);
+  const d5 = dot(ab, cp);
+  const d6 = dot(ac, cp);
+  if (d6 >= 0 && d5 <= d6) return result(c, TriangleFeature.Vertex2);
+
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+    const w = d2 / (d2 - d6);
+    return result(madd(a, ac, w), TriangleFeature.Edge20);
+  }
+
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+    const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
+    return result(madd(b, bc, w), TriangleFeature.Edge12);
+  }
+
+  const denom = 1 / (va + vb + vc);
+  const v = vb * denom;
+  const w = vc * denom;
+  return result(madd(madd(a, ab, v), ac, w), TriangleFeature.Face);
+}
+
+function vertexAt(mesh: Mesh, index: number): Vec3Tuple {
+  const o = index * 3;
+  return [mesh.vertices[o], mesh.vertices[o + 1], mesh.vertices[o + 2]];
+}
+
+export interface SignedDistanceResult {
+  /** Signed distance (negative inside) */
+  distance: number;
+  /** Index of the closest triangle */
+  triangle: number;
+  /** Feature of the closest triangle the closest point lies on */
+  feature: TriangleFeature;
+  /** Closest point on the mesh */
+  closestPoint: Vec3Tuple;
+}
+
+/**
+ * Signed distance from `p` to `mesh` (brute force over all triangles).
+ * Pass precomputed `normals` when evaluating many points.
+ */
+export function meshSignedDistance(
+  mesh: Mesh,
+  p: Vec3Tuple | Vec3,
+  normals: MeshPseudonormals = computePseudonormals(mesh)
+): SignedDistanceResult {
+  const q: Vec3Tuple = Array.isArray(p) ? p : [p.x, p.y, p.z];
+  let best: ClosestPointResult | null = null;
+  let bestTri = 0;
+
+  for (let t = 0; t < mesh.triangleCount; t++) {
+    const r = closestPointOnTriangle(
+      q,
+      vertexAt(mesh, mesh.indices[t * 3]),
+      vertexAt(mesh, mesh.indices[t * 3 + 1]),
+      vertexAt(mesh, mesh.indices[t * 3 + 2])
+    );
+    if (best === null || r.distSq < best.distSq) {
+      best = r;
+      bestTri = t;
+    }
+  }
+
+  if (best === null) {
+    return { distance: Infinity, triangle: -1, feature: TriangleFeature.Face, closestPoint: [0, 0, 0] };
+  }
+
+  const n = getPseudonormal(normals, bestTri, best.feature);
+  const s = dot(sub(q, best.point), n) < 0 ? -1 : 1;
+  return {
+    distance: s * Math.sqrt(best.distSq),
+    triangle: bestTri,
+    feature: best.feature,
+    closestPoint: best.point,
+  };
+}
+
+export interface CpuDistanceField {
+  /** Signed distances, x fastest then y then z (same layout as GPU readback) */
+  data: Float32Array;
+  resolution: number;
+  bounds: BoundingBox;
+  voxelSize: number;
+}
+
+/**
+ * CPU equivalent of `computeDistanceField`: samples voxel centres of the
+ * same padded cubic volume.
+ */
+export function computeDistanceFieldCPU(
+  mesh: Mesh,
+  config: Partial<DistanceFieldConfig> = {}
+): CpuDistanceField {
+  const cfg: DistanceFieldConfig = { resolution: 64, padding: 0.1, ...config };
+  const { bounds, voxelSize } = computeVolumeBounds(mesh.bounds, cfg);
+  const res = cfg.resolution;
+  const normals = computePseudonormals(mesh);
+  const data = new Float32Array(res * res * res);
+
+  for (let z = 0; z < res; z++) {
+    for (let y = 0; y < res; y++) {
+      for (let x = 0; x < res; x++) {
+        const p: Vec3Tuple = [
+          bounds.min.x + (x + 0.5) * voxelSize,
+          bounds.min.y + (y + 0.5) * voxelSize,
+          bounds.min.z + (z + 0.5) * voxelSize,
+        ];
+        data[(z * res + y) * res + x] = meshSignedDistance(mesh, p, normals).distance;
+      }
+    }
+  }
+
+  return { data, resolution: res, bounds, voxelSize };
+}

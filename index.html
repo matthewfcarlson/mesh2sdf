@@ -125,8 +125,21 @@
       <div id="controls">
         <h2>Input</h2>
         <div class="control-group">
-          <label for="mesh-file">Load Mesh (.obj)</label>
-          <input type="file" id="mesh-file" accept=".obj" />
+          <label for="sample-mesh">Sample Mesh</label>
+          <select id="sample-mesh">
+            <option value="">-- choose --</option>
+            <option value="cube.obj">Cube</option>
+            <option value="sphere.obj">Sphere</option>
+            <option value="cylinder.obj">Cylinder</option>
+            <option value="torus.obj">Torus</option>
+            <option value="suzanne.obj">Suzanne</option>
+            <option value="teapot.obj">Teapot</option>
+            <option value="bunny.obj">Bunny</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label for="mesh-file">Or Upload Mesh (.obj, .stl)</label>
+          <input type="file" id="mesh-file" accept=".obj,.stl" />
         </div>
         <div class="control-group">
           <label for="resolution">Resolution</label>
@@ -137,6 +150,19 @@
           </select>
         </div>
         <button id="compute-btn" disabled>Compute Distance Field</button>
+        <h2 style="margin-top: 1.5rem">Slice View</h2>
+        <div class="control-group">
+          <label for="slice-axis">Axis</label>
+          <select id="slice-axis" disabled>
+            <option value="0">X</option>
+            <option value="1">Y</option>
+            <option value="2" selected>Z</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label for="slice-pos">Slice: <span id="slice-label">-</span></label>
+          <input type="range" id="slice-pos" min="0" max="63" value="32" step="1" disabled style="width: 100%" />
+        </div>
         <div id="status">Initializing WebGPU...</div>
         <div id="error"></div>
       </div>

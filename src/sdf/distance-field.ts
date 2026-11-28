@@ -5,6 +5,7 @@
 import { GPUContext, createBuffer, createShaderModule } from '../webgpu/context';
 import { Mesh, BoundingBox, boundsCenter, boundsSize } from '../mesh/types';
 import distanceFieldShader from '../shaders/mesh-distance.wgsl?raw';
+import { computePseudonormals } from './pseudonormals';
 
 export interface DistanceFieldConfig {
   /** Resolution of the 3D texture (e.g., 64 for 64³) */
@@ -23,6 +24,9 @@ export interface DistanceField {
   /** Size of one voxel in world units */
   voxelSize: number;
 }
+
+/** Per-axis compute workgroup size of mesh-distance.wgsl. */
+export const DISTANCE_WORKGROUP_SIZE = 4;
 
 const DEFAULT_CONFIG: DistanceFieldConfig = {
   resolution: 64,
@@ -107,6 +111,15 @@ export async function computeDistanceField(
     'Mesh Indices'
   );
 
+  // Angle-weighted pseudonormals (face/edge/vertex per triangle) for sign
+  const pseudonormals = computePseudonormals(mesh);
+  const normalBuffer = createBuffer(
+    device,
+    pseudonormals.triangleNormals,
+    GPUBufferUsage.STORAGE,
+    'Mesh Pseudonormals'
+  );
+
   // Create uniform buffer with volume info
   const uniformData = new Float32Array([
     volumeBounds.min.x, volumeBounds.min.y, volumeBounds.min.z, 0, // min (vec3 + padding)
@@ -142,6 +155,7 @@ export async function computeDistanceField(
       { binding: 1, resource: { buffer: vertexBuffer } },
       { binding: 2, resource: { buffer: indexBuffer } },
       { binding: 3, resource: texture.createView() },
+      { binding: 4, resource: { buffer: normalBuffer } },
     ],
   });
 
@@ -151,8 +165,8 @@ export async function computeDistanceField(
   passEncoder.setPipeline(pipeline);
   passEncoder.setBindGroup(0, bindGroup);
 
-  // Dispatch workgroups (8x8x8 threads per workgroup)
-  const workgroupSize = 8;
+  // Dispatch workgroups (must match @workgroup_size in mesh-distance.wgsl)
+  const workgroupSize = DISTANCE_WORKGROUP_SIZE;
   const workgroupCount = Math.ceil(cfg.resolution / workgroupSize);
   passEncoder.dispatchWorkgroups(workgroupCount, workgroupCount, workgroupCount);
 
@@ -165,6 +179,7 @@ export async function computeDistanceField(
   // Clean up temporary buffers
   vertexBuffer.destroy();
   indexBuffer.destroy();
+  normalBuffer.destroy();
   uniformBuffer.destroy();
 
   return {
@@ -183,12 +198,15 @@ export async function readDistanceFieldData(
   df: DistanceField
 ): Promise<Float32Array> {
   const { device, queue } = ctx;
-  const size = df.resolution ** 3;
-  const byteSize = size * 4; // f32 = 4 bytes
+  const res = df.resolution;
+  // copyTextureToBuffer requires bytesPerRow to be a multiple of 256.
+  const rowBytes = res * 4; // f32 = 4 bytes
+  const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
+  const paddedRowFloats = paddedRowBytes / 4;
 
   // Create staging buffer
   const stagingBuffer = device.createBuffer({
-    size: byteSize,
+    size: paddedRowBytes * res * res,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
 
@@ -196,14 +214,18 @@ export async function readDistanceFieldData(
   const commandEncoder = device.createCommandEncoder();
   commandEncoder.copyTextureToBuffer(
     { texture: df.texture },
-    { buffer: stagingBuffer, bytesPerRow: df.resolution * 4, rowsPerImage: df.resolution },
-    [df.resolution, df.resolution, df.resolution]
+    { buffer: stagingBuffer, bytesPerRow: paddedRowBytes, rowsPerImage: res },
+    [res, res, res]
   );
   queue.submit([commandEncoder.finish()]);
 
-  // Map and read
+  // Map, read and strip row padding (x fastest, then y, then z)
   await stagingBuffer.mapAsync(GPUMapMode.READ);
-  const data = new Float32Array(stagingBuffer.getMappedRange().slice(0));
+  const padded = new Float32Array(stagingBuffer.getMappedRange());
+  const data = new Float32Array(res * res * res);
+  for (let row = 0; row < res * res; row++) {
+    data.set(padded.subarray(row * paddedRowFloats, row * paddedRowFloats + res), row * res);
+  }
   stagingBuffer.unmap();
   stagingBuffer.destroy();
 

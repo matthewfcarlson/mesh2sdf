@@ -37,12 +37,13 @@ function generateSphere(radius, latSegments, lonSegments) {
       const current = lat * (lonSegments + 1) + lon;
       const next = current + lonSegments + 1;
 
-      // Two triangles per quad (1-based for OBJ)
+      // Two triangles per quad (1-based for OBJ), counter-clockwise
+      // when viewed from outside so face normals point outward.
       if (lat !== 0) {
-        faces.push([current + 1, next + 1, current + 2]);
+        faces.push([current + 1, current + 2, next + 1]);
       }
       if (lat !== latSegments - 1) {
-        faces.push([current + 2, next + 1, next + 2]);
+        faces.push([current + 2, next + 2, next + 1]);
       }
     }
   }
@@ -69,9 +70,9 @@ function generateTorus(majorRadius, minorRadius, majorSegments, minorSegments) {
     for (let j = 0; j < minorSegments; j++) {
       const current = i * (minorSegments + 1) + j;
       const next = (i + 1) * (minorSegments + 1) + j;
-      // 1-based for OBJ
-      faces.push([current + 1, next + 1, next + 2]);
-      faces.push([current + 1, next + 2, current + 2]);
+      // 1-based for OBJ, outward-facing (counter-clockwise from outside)
+      faces.push([current + 1, next + 2, next + 1]);
+      faces.push([current + 1, current + 2, next + 2]);
     }
   }
 
@@ -118,13 +119,13 @@ function generateCylinder(radius, height, radialSegments, heightSegments) {
   const topRingStart = heightSegments * radialSegments;
   for (let r = 0; r < radialSegments; r++) {
     const next = (r + 1) % radialSegments;
-    faces.push([topCenterIdx + 1, topRingStart + r + 1, topRingStart + next + 1]);
+    faces.push([topCenterIdx + 1, topRingStart + next + 1, topRingStart + r + 1]);
   }
 
   // Bottom cap faces
   for (let r = 0; r < radialSegments; r++) {
     const next = (r + 1) % radialSegments;
-    faces.push([bottomCenterIdx + 1, next + 1, r + 1]);
+    faces.push([bottomCenterIdx + 1, r + 1, next + 1]);
   }
 
   return { vertices, faces };
