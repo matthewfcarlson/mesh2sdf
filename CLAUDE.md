@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Browser-based (WebGPU) tool that converts a triangle mesh into a signed distance field, with the long-term goal of fitting an RPN-encoded primitive SDF to it. `PLANNING.md` holds the full design (pipeline stages, draft opcode set, phases). Only Phase 1–2 (mesh loading + reference distance field generation) is implemented so far; RPN encoding, evaluation and optimization are planned, not present.
+Browser-based (WebGPU) tool that converts a triangle mesh into a signed distance field, with the long-term goal of fitting an RPN-encoded primitive SDF to it. `PLANNING.md` holds the original design (pipeline stages, opcode set, phases); `RESEARCH.md` holds prior art and the dated benchmark/status sections for each experiment. Implemented: mesh loading, reference distance field (CPU and GPU, BVH, winding-number signs, normals), the RPN format with CPU/GPU evaluators and loss, the fitter (`src/fit/`, GPU backend in `src/fit-gpu/`), and the 3D view, primitive tree view and build-up animation/recording UI.
 
 ## Commands
 
@@ -30,6 +30,6 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, then build on Node 20.
 
 ## Testing notes
 
-Tests run in plain Node with no GPU, so they cover the pure logic (loaders, bounds/volume math, error types, support detection, and the sample models in `public/meshes/`). GPU dispatch itself isn't unit-tested; verify it in a browser.
+`npm test` runs in plain Node with no GPU, so it covers the pure logic (loaders, bounds/volume math, error types, support detection, the fitter and the sample models in `public/meshes/`). GPU dispatch is verified by `npm run test:gpu` (below). **Do not use Chrome/Playwright to test or verify anything**: check GPU work under Node with the Dawn bindings, render images offscreen with Dawn and write PNGs from Node, and report anything that only a browser can check as unverified. Keep local load low: run at most one or two heavy processes at once, and send benchmarks and sweeps to the job queue once it exists rather than running them in parallel on the laptop.
 
 GPU tests (`npm run test:gpu`): `tests/gpu/node-gpu.ts` exports `getNodeGPU()` (shared `{adapter, device, ctx}` or `null`) and `withValidation()`; use `createContextFromDevice(device)` (`src/webgpu/context.ts`) to pass a headless context to `computeDistanceField`. The Dawn `GPU` instance must stay referenced (it is, in `node-gpu.ts`) or GC causes a native segfault. They cover GPU vs CPU distance fields (both sign modes, normals), BVH vs brute force, `sdf-eval.wgsl` vs `evaluateRPN`, `sdf-compare.wgsl` vs `computeLoss`, and `raymarch.wgsl` sdf parity. Normals are compared by fraction because medial-axis voxels have ambiguous normals.
