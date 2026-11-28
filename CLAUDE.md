@@ -14,6 +14,7 @@ Browser-based (WebGPU) tool that converts a triangle mesh into a signed distance
 - `npm test` — `vitest run` (Node environment, tests in `tests/**/*.test.ts`, excluding `tests/gpu/`)
 - `npm run test:gpu` — real-GPU parity tests (`tests/gpu/*.gpu.test.ts`, `vitest.gpu.config.ts`) run in Node through the `webgpu` package (Dawn bindings; no browser). Skips with a warning when no adapter exists or `SKIP_GPU_TESTS=1`; not run in CI
 - Single test file: `npx vitest run tests/obj-loader.test.ts`; by name: `npx vitest run -t "pattern"`
+- `npm run q:test-gpu [-- tests/gpu/X.gpu.test.ts]` — run the GPU suite on a remote Mac (gpu host) via the shared job queue; `npm run q:bench -- CMD...` runs any command remotely; `node scripts/queue/mq.mjs status|cancel --all`. Jobs are named `mesh2sdf`, low priority; see `scripts/queue/README.md`. Chrome/Playwright are still never used for tests.
 - `node scripts/take-screenshots.mjs` — Playwright screenshots of the app (used by the PR screenshots workflow after a build)
 - `node scripts/generate-test-meshes.mjs` — regenerates the sample meshes in `public/meshes/`
 
