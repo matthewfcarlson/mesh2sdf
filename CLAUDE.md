@@ -28,6 +28,10 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, then build on Node 20.
 - `src/sdf/distance-field.ts` — builds a padded **cubic** volume around the mesh (`computeVolumeBounds`), uploads mesh buffers, dispatches the compute shader, and returns a 3D texture of signed distances plus bounds/voxel size.
 - `src/sdf/bvh.ts` / `src/sdf/gpu-bvh.ts` — triangle BVH (CPU closest-triangle + hierarchical winding) and its GPU buffer packing; `computeDistanceField` uses it for meshes with >= `BVH_TRIANGLE_THRESHOLD` triangles (`GpuFieldOptions.accel` forces either path).
 - `src/shaders/mesh-distance.wgsl` — compute shader doing per-voxel nearest-triangle distance (brute force or BVH traversal) and inside/outside sign. It is imported into TS with Vite's `?raw` suffix (typed in `src/vite-env.d.ts`), so it only resolves under Vite/Vitest.
+- `src/fit/`, `src/fit-gpu/` — the fitter (greedy beam search, Adam with reverse-mode gradients, symmetry, annealing, grid/surface/hybrid sampling) and its GPU backend. Budgets above 24 primitives use a local joint-refinement mode (up to 256); long chains use a per-link GPU "chain mode" (`CHAIN_MIN_LINKS`) and a CPU culling evaluator (`src/fit/chain-eval.ts`).
+- `src/rpn/codegen.ts`, `export-shader.ts`, `src/viz/compiled-raymarch.ts`, `src/ui/export-panel.ts` — compile the RPN tree to a WGSL/GLSL `map()` (bounding-sphere culling) and export WGSL, Shadertoy GLSL or a standalone HTML page. Checked against `evaluateRPN` in Node (`tests/shader-interp.ts`) and on Dawn; exported pages and the GLSL are unverified in a browser.
+- `src/viz/raymarch-view.ts`, `raymarch-cull.ts`, `src/shaders/raymarch-grid.wgsl` — raymarcher with a flattened program and GPU-built 32^3 cell masks for culling (300 primitives render in ~8.5 ms); `tree-layout.ts` folds long chains and `animation-plan.ts` batches large builds.
+- `src/anim/` — pure, seeded physics for the optional "Fly-in (physics)" build-up animation (`physics.ts`, `presets.ts`, `fly-in.ts`, `ui-controls.ts`); deterministic under video frame stepping.
 
 ## Testing notes
 
