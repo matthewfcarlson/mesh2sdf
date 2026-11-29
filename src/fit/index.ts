@@ -12,3 +12,4 @@ export * from './anneal';
 export * from './dense-eval';
 export * from './point-proposals';
 export { surfaceSampleSet, hybridSampleSet, residualClusters, type SurfaceSampleSet, type SurfaceSampleOptions, type ResidualCluster } from './surface-samples';
+export * from './prune';

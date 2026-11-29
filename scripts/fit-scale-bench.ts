@@ -68,9 +68,10 @@ for (const name of meshes) {
         const stages: Record<string, number> = {};
         let stage = 'search', stageT = performance.now();
         const t0 = performance.now();
-        let batchMs = 0;
+        let batchMs = 0, removed = 0;
         const onProgress = (e: FitProgressEvent) => {
           const t = (performance.now() - t0) / 1000;
+          if (e.type === 'prune') removed += e.removed;
           if (e.type === 'extend' && e.added > 0) curve.push([e.primitives, +t.toFixed(2), +(Math.sqrt(e.loss) / vs).toFixed(4)]);
           if (e.type === 'stage' || e.type === 'done') {
             const now = performance.now();
@@ -78,7 +79,7 @@ for (const name of meshes) {
             stage = e.type === 'stage' ? e.stage : 'done';
             stageT = now;
           }
-          if (verbose && (e.type === 'stage' || (e.type === 'extend' && e.primitives % 8 === 0))) console.error(t.toFixed(1), JSON.stringify(e));
+          if (verbose && (e.type === 'stage' || e.type === 'prune' || (e.type === 'extend' && (e.primitives % 8 === 0 || e.added === 0)))) console.error(t.toFixed(1), JSON.stringify(e));
         };
         const opts: FitOptions = {
           maxPrimitives: budget, ...rest, sampling: { ...extraSampling, mode, seed }, mesh: mode === 'grid' ? undefined : mesh, onProgress,
@@ -90,7 +91,7 @@ for (const name of meshes) {
         const { param, raw } = parameterize(r.tree);
         const wrms32 = Math.sqrt(makeObjective(param, s32).distanceLoss(raw)) / vs32;
         const line: Record<string, unknown> = {
-          variant: arg('label', ''), name, res, budget, mode, backend, seed, prims: r.primitiveCount, time: +time.toFixed(1),
+          variant: arg('label', ''), name, res, budget, mode, backend, seed, prims: r.primitiveCount, removed, time: +time.toFixed(1),
           gpuBatchS: +(batchMs / 1000).toFixed(1), batches: (r as { batches?: number }).batches, jobs: (r as { jobs?: number }).jobs,
           wrms32: r4(wrms32), lossVox: r4(Math.sqrt(r.loss) / vs), stages, curve,
           // primitive kinds in the result

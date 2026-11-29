@@ -5,7 +5,8 @@
  *   npx vite-node scripts/fit-smooth-look.ts [-- --variants a,b,c,d,e --seeds 1,2 --budget 100 --res 48 --out out/smooth]
  *
  * Variants: a default; b no box + capsule/ellipsoid/roundBox; c sphere/cylinder/torus/plane + roundBox only
- * (boxes only as rounded boxes); d = b + smooth-only extension and wider blends; e = c + the same smooth settings.
+ * (boxes only as rounded boxes); d = b + smooth-only extension and wider blends; e = c + the same smooth settings;
+ * p / q = defaults with removal moves (FitOptions.prune) on / off.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
  * (for the first seed) <out>/sheet-all.png (rows = variants, half resolution).
  */
@@ -39,6 +40,9 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   d: { primitives: ['sphere', 'cylinder', 'torus', 'plane', 'capsule', 'ellipsoid', 'roundBox'], extendSmooth: 1, smoothUnion: [1.5, 3] },
   e: { primitives: ['sphere', 'cylinder', 'torus', 'plane', 'roundBox'], extendSmooth: 1, smoothUnion: [1.5, 3] },
   f: { extendSmooth: 1, smoothUnion: [1.5, 3] },
+  // removal moves on / off (RESEARCH.md 2026-11-29 removal moves)
+  p: { prune: true },
+  q: { prune: false },
 };
 
 function crc32(buf: Uint8Array): number {

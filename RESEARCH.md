@@ -1352,3 +1352,129 @@ fingerprint identical before / after (same host); a default suzanne budget-100
 seed-1 fit now equals the earlier variant-e row exactly (Chamfer 0.118,
 Hausdorff 1.074, normal 22.06). `npm test` and `npm run typecheck` pass.
 Unverified: the browser app itself (no Chrome by rule).
+
+## 2026-11-29: removal moves in the large-budget extension (status)
+
+Question: the extension only appends links to a left-deep UNION / SUBTRACT
+(smooth) chain, so a later union can fill what an earlier subtract carved and
+joint refines can leave earlier primitives without effect. Are there dead
+primitives, and does removing them (and re-using the slots) help?
+**Answer: yes on both counts; `FitOptions.prune` is on by default for budgets
+> 24** (budgets <= 24 run the exact old path).
+
+**Measurement** (`scripts/fit-prune-probe.ts`, fits made with the defaults
+before this change: GPU under Node + Dawn on the laptop, hybrid samples, 48^3
+field, seeds 1-3, sums over the 3 seeds). Each link of the final chain is
+removed on its own (chain re-linked, see below) and the full tree re-scored
+exactly on the fit's sample set, then again after a 100-iteration local
+refine of its 12 nearest links (kept if better). Dead = removal raises the
+loss by < 0.5 %; harmful = removal lowers it.
+
+| mesh, budget | prims | union | dead union | harmful | subtract | dead subtract | harmful | removal changes nothing at all |
+|---|---|---|---|---|---|---|---|---|
+| suzanne 64 | 192 | 114 | 16 (14 %) | 1 | 78 | 29 (37 %) | 1 | 30 |
+| suzanne 100 | 298 | 174 | 48 (28 %) | 1 | 124 | 60 (48 %) | 0 | 80 |
+| teapot 64 | 148 | 110 | 33 (30 %) | 1 | 38 | 24 (63 %) | 0 | 50 |
+| teapot 100 | 182 | 133 | 44 (33 %) | 1 | 49 | 37 (76 %) | 0 | 69 |
+| bunny 64 | 192 | 122 | 9 (7 %) | 0 | 70 | 17 (24 %) | 0 | 23 |
+| bunny 100 | 300 | 176 | 32 (18 %) | 0 | 124 | 51 (41 %) | 0 | 66 |
+
+About a quarter of a budget-100 fit is dead, and a third of it (one in
+four to five links) has exactly zero effect on every sample (culled
+everywhere, or overridden by later links). Subtracts are dead about twice as
+often as unions (41-76 % of subtracts at budget 100), which matches the
+suspicion that later unions refill earlier cuts. The neighbour refine never
+turned a live link into a dead one (the dead counts with and without it are
+identical), so dead links are dead outright, not "almost redundant".
+Harmful links are rare (0-1 per 3 fits).
+
+**What was added.**
+- `src/fit/prune.ts`: `removeLinks` (drop links, re-link: the first remaining
+  link becomes the base with op UNION and k 0, leading SUBTRACTs that are
+  left with nothing to cut are dropped as well; works for hard and smooth
+  ops), `mirrorGroups` (mirrored pairs: same op and kind, bounding spheres
+  mirror images within 1.5 voxels + 20 % of the radius; removed together or
+  not at all), `removalCosts` (exact loss change of each removal: a link can
+  only change the chain where the culling `ChainEvaluator` did not skip it, new
+  `ChainEvaluator.activeIndices(j)`, so each removal is re-evaluated on that
+  subset only), `linkMask` / `removalNeighbours` for the local refine.
+- `greedy.ts`, local (scale) mode only: every `every` = 8 added primitives and
+  whenever the budget is full, removals are taken cheapest first while the
+  cost per removed primitive is <= `tolerance` (default: the local
+  extendGain, i.e. less than any accepted add must gain, so a removed link
+  cannot be re-added and the loop cannot cycle); if none qualifies, the 4
+  cheapest (cost <= 8 tolerance) get a local refine of their 12 neighbours
+  (one job batch) and the best is taken if it then qualifies. At a full budget
+  with nothing dead, a swap removes the cheapest group if its cost is below
+  the median recent add gain per primitive; the freed slot is refilled by the
+  normal add step and the swap is undone unless the loss ends below the start
+  (up to 4 swaps). The extension returns its lowest-loss state, then drops
+  links whose removal is free (cost <= 1e-6). Removals at most
+  round(maxPrimitives / 2) per extension. Progress: a `prune` event, history
+  entries `remove:<kind>`.
+
+**Benchmark** (`scripts/fit-scale-bench.ts --mode hybrid --res 48`, GPU under
+Node + Dawn on the laptop, 3 seeds, defaults, `prune` on vs `prune: false`;
+Chamfer / Hausdorff in 32^3 voxels, dense metric at 128^3; lossVox = sqrt of
+the fit loss in 48^3 voxels; time includes compiling):
+
+| mesh | budget | prune | prims | removed | time s | lossVox | Chamfer | Hausdorff | normal deg |
+|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 64 | off | 64.0 | 0 | 6.3 | 0.219 | 0.128±0.001 | 1.06 | 22.77 |
+| suzanne | 64 | on | 64.0 | 16.3 | 8.5 | 0.210 | 0.124±0.002 | 1.09 | 22.40 |
+| suzanne | 100 | off | 99.3 | 0 | 9.1 | 0.197 | 0.118±0.002 | 1.05 | 22.13 |
+| suzanne | 100 | on | 94.7 | 19.0 | 12.9 | 0.193 | 0.117±0.002 | 1.04 | 22.14 |
+| teapot | 64 | off | 49.3 | 0 | 4.7 | 0.176 | 0.094±0.014 | 1.00 | 13.68 |
+| teapot | 64 | on | 47.0 | 12.0 | 6.0 | 0.168 | 0.092±0.014 | 1.01 | 13.67 |
+| teapot | 100 | off | 60.7 | 0 | 5.9 | 0.163 | 0.088±0.015 | 1.00 | 13.60 |
+| teapot | 100 | on | 45.0 | 15.0 | 6.4 | 0.168 | 0.090±0.014 | 0.93 | 13.48 |
+| bunny | 64 | off | 64.0 | 0 | 9.8 | 0.213 | 0.120±0.001 | 1.64 | 15.06 |
+| bunny | 64 | on | 61.7 | 8.7 | 12.0 | 0.210 | 0.117±0.002 | 1.65 | 14.74 |
+| bunny | 100 | off | 100.0 | 0 | 14.5 | 0.192 | 0.110±0.003 | 1.64 | 14.75 |
+| bunny | 100 | on | 98.3 | 21.0 | 22.0 | 0.171 | 0.100±0.004 | 1.64 | 13.88 |
+
+Per seed (Chamfer off / on): suzanne 64 0.128 / 0.124, 0.127 / 0.122,
+0.129 / 0.127; suzanne 100 0.118 / 0.120, 0.116 / 0.114, 0.120 / 0.117;
+bunny 100 0.106 / 0.104, 0.114 / 0.101, 0.110 / 0.095; teapot 100
+0.077 / 0.081, 0.109 / 0.110, 0.078 / 0.081 (with 42 / 38, 40 / 31,
+100 / 66 primitives).
+
+**Reading.**
+- Where the budget binds (suzanne 64, bunny 64 / 100) the freed slots are
+  refilled with useful primitives: Chamfer -3 % (suzanne 64), -2.5 % (bunny
+  64), -9 % (bunny 100, every seed better, normal error -0.9 deg). Hausdorff is
+  unchanged (bunny's is pinned by one thin feature as before).
+- Where the extension runs dry before the budget (suzanne 100 ends at 90-99,
+  teapot at 31-66 primitives) pruning mostly compacts: equal Chamfer / normals
+  within the seed noise with 5 % (suzanne) to 26 % (teapot 100: 45 vs 61)
+  fewer primitives. Teapot 100's loss and Chamfer are 2-3 % worse on average,
+  within the seed sd (0.014); its Hausdorff is a little better.
+- Cost: 1.1-1.5x wall time (the exact ranking is CPU work: one culled chain
+  evaluation plus one subset evaluation per group, per removal).
+- Swaps were not counted separately (the `removed` column includes them);
+  the budget is full only on bunny and suzanne 64, where dead links already
+  free slots at every full-budget check, so swaps can only have run late.
+- Stills (suzanne 100, seed 1, `scripts/fit-smooth-look.ts --variants p,q`,
+  `build/prune/sheet-all.png`; top prune, bottom no prune): the same overall
+  shape; the pruned fit (90 primitives) has smoother, less cut-up ears (the
+  dead ear-hole subtracts are gone) and otherwise the same eye / brow
+  cylinders. This seed is its worst case in normals (23.0 vs 22.1 deg); the
+  other two seeds are equal or better (22.06 vs 22.04, 21.35 vs 22.29).
+
+**Decision.** On by default for maxPrimitives > SCALE_AUTO_BUDGET (it never
+loses beyond the seed noise, wins clearly where the budget binds, and always
+gives fewer or equal primitives); `prune: false` restores the old extension.
+Budgets <= 24 are untouched (prune needs the scale mode): `scripts/fit-baseline.ts`
+prints the same fingerprint as HEAD (checked in a worktree of HEAD on the same
+host). `npm test` (incl. `tests/fit-prune.test.ts`: re-linking of hard and
+smooth chains, leading SUBTRACTs, `linkMask`, mirror pairs removed together,
+exact removal costs on random 40-link hard / smooth chains, a budget-28 CPU
+fit seeded with 24 dead links: removals happen, budget respected, loss
+within 2 % of the fit without prune) and `npm run typecheck` pass.
+
+**Unverified / not done.** The browser app (progress text for the new event)
+was not looked at (no Chrome by rule). Only the GPU backend was benchmarked
+(the CPU path runs the same generator). The hard-chain extension mode
+(`extendSmooth: 0`) is covered by the unit test only, not benchmarked. The
+"dead on the samples" test can remove a link that shapes the surface between
+samples; the dense metric shows no systematic effect.

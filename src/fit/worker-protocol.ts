@@ -162,6 +162,8 @@ export function describeProgressEvent(e: FitProgressEvent, voxelSize: number): s
         : `extend: no further gain at ${e.primitives} primitives (RMS ${vox(e.loss)} vox)`;
     case 'anneal':
       return `anneal ${e.iteration}: best ${e.bestPrimitives} primitives, energy ${e.bestEnergy.toFixed(4)} (T ${e.temperature.toPrecision(2)}, ${e.accepted}/${e.proposed} accepted)`;
+    case 'prune':
+      return `prune: removed ${e.kind} -> ${e.primitives} primitives, RMS ${vox(e.loss)} vox`;
     case 'done':
       return `done: ${e.primitives} primitive${e.primitives === 1 ? '' : 's'}, RMS ${vox(e.loss)} vox`;
   }

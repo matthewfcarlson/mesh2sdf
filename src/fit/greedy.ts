@@ -63,6 +63,7 @@ import { computeDistanceFieldCPU } from '../sdf/cpu-distance-field';
 import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, type SurfaceSampleSet } from './surface-samples';
 import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from './point-proposals';
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
+import { linkMask, mirrorGroups, removalCosts, removalNeighbours, type Removal, type RemovalCost } from './prune';
 import { DEFAULT_KINDS, generatorKinds, hasExtraKinds, PEAK_KINDS, withKindVariants, type PrimitiveKind } from './kinds';
 
 export type { PrimitiveKind } from './kinds';
@@ -104,6 +105,14 @@ export type FitProgressEvent =
       type: 'stage';
       stage: 'extend' | 'replace' | 'smooth' | 'polish' | 'anneal';
       message: string;
+    }
+  | {
+      /** Primitives removed from the chain by a prune / swap step (FitOptions.prune) */
+      type: 'prune';
+      primitives: number;
+      loss: number;
+      removed: number;
+      kind: string;
     }
   | ({
       /** One iteration of the annealing stage (see anneal.ts) */
@@ -304,6 +313,41 @@ export interface FitOptions {
    * to the smooth-look set when unset (resolveLargeBudgetDefaults).
    */
   scale?: boolean | ScaleOptions;
+  /**
+   * Removal moves in the large-budget extension (see PruneOptions). Only
+   * applies with `scale`; default on when maxPrimitives > SCALE_AUTO_BUDGET
+   * (and so off for every budget that keeps the old path). false disables.
+   */
+  prune?: boolean | PruneOptions;
+}
+
+/**
+ * Removal moves of the large-budget extension (RESEARCH.md 2026-11-29
+ * "removal moves"). The extension only appends, so later unions can fill what
+ * earlier subtracts carved and joint refines leave earlier primitives without
+ * effect. Every `every` added primitives, and whenever the budget is full, the
+ * links (mirrored pairs as one group, see mirrorGroups) are ranked by their
+ * exact marginal loss (removalCosts: culled chain evaluation on the points the
+ * link touches); removals whose cost per primitive is at most `tolerance` of
+ * the loss are taken directly, the cheapest `candidates` above that get a
+ * local refine of their neighbours first. At a full budget with nothing dead,
+ * up to `swaps` times the cheapest group is removed when its refined cost is
+ * below the recent add gain per primitive and the freed slot is refilled by
+ * the next add; the swap is kept only if the loss ends below the start. The
+ * extension returns its lowest-loss state; links whose removal is free
+ * (cost <= 1e-6) are dropped at the end.
+ */
+export interface PruneOptions {
+  /** Relative loss increase allowed per removed primitive; default the local mode's extendGain (an add must gain more) */
+  tolerance?: number;
+  /** Removal candidates given a local refine per step; default 4 */
+  candidates?: number;
+  /** Prune every this many added primitives (and at a full budget); default 8 */
+  every?: number;
+  /** Removed primitives over the whole extension (swaps included); default round(maxPrimitives / 2) */
+  maxRemovals?: number;
+  /** Swap attempts at a full budget; default 4 */
+  swaps?: number;
 }
 
 /** Budgets above this use the large-budget extension (FitOptions.scale) by default. */
@@ -1145,6 +1189,71 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     return { res: single.res, fits: [asFit(single)] };
   }
 
+  // Removal moves (PruneOptions): large-budget mode only.
+  const pruneOpt = options.prune ?? (maxPrims > SCALE_AUTO_BUDGET);
+  const po: PruneOptions = typeof pruneOpt === 'object' ? pruneOpt : {};
+  const prune = scale && pruneOpt !== false ? {
+    every: Math.max(1, po.every ?? 8), candidates: Math.max(0, po.candidates ?? 4),
+    maxRemovals: po.maxRemovals ?? Math.round(maxPrims / 2), swaps: po.swaps ?? 4, tolerance: po.tolerance,
+  } : null;
+  type Removed = { op: 'union' | 'subtract'; kind: string; count: number };
+  /**
+   * Remove links of `cur` while each removal costs at most `tol` (relative,
+   * per primitive), at most `maxRemove` primitives (`once`: one group).
+   * Exact marginal costs first (no refine); then the cheapest `candidates`
+   * (cost up to 8 tol) with a local refine of their neighbours.
+   */
+  function* pruneRound(cur: RefineResult, tol: number, maxRemove: number, once = false): FitGen<{ res: RefineResult; removed: Removed[] }> {
+    const sc = scale!, pr = prune!;
+    let res = cur, left = maxRemove;
+    const removed: Removed[] = [];
+    const take = (links: Link[], r: Removal, next: RefineResult) => {
+      res = next;
+      left -= r.removed.length;
+      const op = links[r.removed[0]].op;
+      removed.push({ op, kind: r.removed.map((i) => primitiveKindOf(links[i].node)).join('+'), count: r.removed.length });
+    };
+    while (left > 0 && !(once && removed.length)) {
+      const links = treeToLinks(res.tree);
+      if (!links || links.length < 2) break;
+      const groups = mirrorGroups(links, mirror, 1.5 * vs).filter((g) => g.length <= left);
+      const { costs, model } = removalCosts(res, links, groups, samples);
+      const per = (c: RemovalCost) => c.delta / c.removal.removed.length;
+      const ok = costs.filter((c) => c.removal.removed.length <= left).sort((a, b) => per(a) - per(b));
+      if (!ok.length) break;
+      if (per(ok[0]) <= tol * res.loss) {
+        const next = scoreTree(linksToTree(ok[0].removal.links));
+        if ((next.loss - res.loss) / ok[0].removal.removed.length <= tol * res.loss) {
+          take(links, ok[0].removal, next);
+          continue;
+        }
+      }
+      const top = ok.filter((c) => per(c) <= 8 * tol * res.loss).slice(0, pr.candidates);
+      if (!top.length) break;
+      const jobs: FitJob[] = [];
+      const meta: RemovalCost[] = [];
+      for (const c of top) {
+        const neigh = removalNeighbours(links, c.removal, sc.neighbours);
+        const sph = [...c.removal.removed.map((i) => nodeSphere(links[i].node)), ...neigh.map((i) => nodeSphere(c.removal.links[i].node))];
+        const idx = pointsNear(samples, model, sph, sc.margin);
+        if (!idx.length || !neigh.length) continue;
+        jobs.push(fullJob(linksToTree(c.removal.links), subsetOf(samples, idx), { mask: linkMask(c.removal.links, neigh), iterations: sc.localIters }));
+        meta.push(c);
+      }
+      const out = yield* runJobs(jobs);
+      let best: { c: RemovalCost; res: RefineResult; cost: number } | null = null;
+      out.forEach((r, k) => {
+        const s = scoreTree(r.res!.tree);
+        const cost = (s.loss - res.loss) / meta[k].removal.removed.length;
+        if (!best || cost < best.cost) best = { c: meta[k], res: s, cost };
+      });
+      const b = best as { c: RemovalCost; res: RefineResult; cost: number } | null;
+      if (!b || b.cost > tol * res.loss) break;
+      take(links, b.c.removal, b.res);
+    }
+    return { res, removed };
+  }
+
   /**
    * Greedy extension of a left-deep chain up to maxPrims (see `extendGain`).
    * Candidates are fitted against the frozen chain on the search samples,
@@ -1156,7 +1265,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     const k0 = smoothK * vs;
     // Smooth mode: smooth the start, then append smooth links (no chain needed).
     let cur = k0 > 0 ? yield* smoothRefine(start) : start;
-    const history = [...hist];
+    let history = [...hist];
     const iterations = candIters;
     const width = Math.max(1, options.extendWidth ?? 3);
     const pairBias = options.pairBias ?? 1.3;
@@ -1168,11 +1277,72 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     // Large budgets: the small-budget extension (global refine per accept) up
     // to scale.from primitives or its first failure, then the local mode.
     let local = false;
+    // Removal moves (prune, local mode only): budget left for removals and
+    // swaps, the pending swap (state before its removal), the lowest-loss
+    // state, and the relative gain per primitive of recent accepts.
+    let removalsLeft = prune?.maxRemovals ?? 0, swapsLeft = prune?.swaps ?? 0, sincePrune = 0;
+    let swap: { res: RefineResult; history: FitStep[]; n: number } | null = null;
+    let bestSeen: { res: RefineResult; history: FitStep[] } | null = null;
+    const addGains: number[] = [];
+    const pruneTol = prune?.tolerance ?? extendGain;
+    function* applyPrune(tol: number, max: number, once: boolean): FitGen<boolean> {
+      const n0 = countPrimitives(cur.tree);
+      const r = yield* pruneRound(cur, tol, max, once);
+      if (!r.removed.length) return false;
+      cur = r.res;
+      let at = n0;
+      for (const x of r.removed) {
+        at -= x.count;
+        history.push({ primitives: at, op: x.op, kind: `remove:${x.kind}`, candidateLoss: cur.loss, loss: cur.loss, accepted: true });
+        emit({ type: 'prune', primitives: at, loss: cur.distanceLoss, removed: x.count, kind: `${x.op} ${x.kind}` });
+      }
+      removalsLeft -= n0 - countPrimitives(cur.tree);
+      return true;
+    }
+    const revertSwap = () => {
+      cur = swap!.res;
+      history = swap!.history;
+      swap = null;
+      swapsLeft = 0;
+    };
     for (;;) {
+      let n = countPrimitives(cur.tree);
+      // A swap is settled once its slot is refilled: kept only if the loss went down.
+      if (swap && n >= swap.n) {
+        if (cur.loss < swap.res.loss) swap = null;
+        else {
+          revertSwap();
+          n = countPrimitives(cur.tree);
+        }
+      }
+      if (prune && scale && !local && n >= scale.from) {
+        // (with prune the switch comes first, so a start at the full budget is pruned)
+        local = true;
+        cur = scoreTree(cur.tree);
+      }
+      if (local && prune && !swap && (!bestSeen || cur.loss < bestSeen.res.loss)) bestSeen = { res: cur, history: [...history] };
+      if (cur.distanceLoss <= target) break;
+      if (n >= limit) {
+        // Full budget: free the slots of dead links, else try one swap.
+        if (!(local && prune && removalsLeft > 0)) break;
+        if (yield* applyPrune(pruneTol, removalsLeft, false)) {
+          sincePrune = 0;
+          continue;
+        }
+        const recent = addGains.slice(-8).sort((a, b) => a - b);
+        const gain = recent.length ? recent[Math.floor(recent.length / 2)] : 0;
+        if (swapsLeft > 0 && gain > pruneTol) {
+          const ck = { res: cur, history: [...history], n };
+          swapsLeft--;
+          if (yield* applyPrune(gain, Math.min(2, removalsLeft), true)) {
+            swap = ck;
+            continue;
+          }
+        }
+        break;
+      }
       // Hard chains take insertions anywhere (frozen clamp bounds); other trees appends only.
       const chain = k0 > 0 ? null : treeToChain(cur.tree);
-      const n = countPrimitives(cur.tree);
-      if (n >= limit || cur.distanceLoss <= target) break;
       if (scale && !local && n >= scale.from) {
         local = true;
         cur = scoreTree(cur.tree); // exact f64 losses for the acceptance tests
@@ -1285,9 +1455,15 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
               continue;
             }
           }
+          if (swap) {
+            // the freed slot could not be refilled
+            revertSwap();
+            continue;
+          }
           emit({ type: 'extend', primitives: n, loss: cur.distanceLoss, added: 0, kind: '' });
           break;
         }
+        const prevLoss = cur.loss;
         cur = step.res;
         let at = n;
         for (const f of step.fits) {
@@ -1297,11 +1473,17 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
           emit({ type: 'extend', primitives: at, loss: cur.distanceLoss, added: f.nodes.length, kind: `${f.op} ${f.kind}` });
         }
         sincePolish += at - n;
+        if (prevLoss > 0) addGains.push((prevLoss - cur.loss) / (prevLoss * (at - n)));
         if (scale.polishEvery > 0 && sincePolish >= scale.polishEvery && countPrimitives(cur.tree) < limit) {
           sincePolish = 0;
           const r = yield* refineOne({ param: cur.param, raw: cur.raw }, samples, { iterations: scale.polishIters });
           const sc = scoreTree(r.tree);
           if (sc.loss < cur.loss) cur = sc;
+        }
+        sincePrune += at - n;
+        if (prune && !swap && removalsLeft > 0 && sincePrune >= prune.every && countPrimitives(cur.tree) < limit) {
+          sincePrune = 0;
+          yield* applyPrune(pruneTol, removalsLeft, false);
         }
         continue;
       }
@@ -1342,6 +1524,13 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
         history.push({ primitives: n + i + 1, op: pk.fit.op, kind: pk.fit.kind, candidateLoss: pk.fit.loss, loss: cur.loss, accepted: true });
       }
       emit({ type: 'extend', primitives: n + added, loss: cur.distanceLoss, added, kind: `${pk.fit.op} ${pk.fit.kind}` });
+    }
+    if (prune && local) {
+      // The lowest-loss state wins (removals not recovered by later adds are
+      // undone), then links whose removal is free are dropped.
+      if (swap) revertSwap();
+      if (bestSeen && bestSeen.res.loss < cur.loss) ({ res: cur, history } = bestSeen);
+      yield* applyPrune(1e-6, Infinity, false);
     }
     return { res: cur, history };
   }

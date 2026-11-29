@@ -290,6 +290,17 @@ export class ChainEvaluator implements Evaluator {
     return P;
   }
 
+  /**
+   * Points where link j was evaluated (not culled) in the last forward: the
+   * only points where removing the link can change the chain's value. All
+   * points for the first link (and before any forward).
+   */
+  activeIndices(j: number): Int32Array {
+    const L = this.links[j];
+    if (j === 0 || L.idx.length < this.n) return Int32Array.from({ length: this.n }, (_, i) => i);
+    return L.idx.slice(0, L.m);
+  }
+
   lossAndGrad(raw: ArrayLike<number>, ref: ArrayLike<number>, weight: ArrayLike<number>, grad?: Float64Array, asymmetry?: LossAsymmetry): number {
     const d = this.forward(raw);
     if (!grad) return residualLoss(d, ref, weight, asymmetry);
