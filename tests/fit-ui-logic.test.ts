@@ -5,6 +5,7 @@ import {
   isWorkerRequest, isWorkerResponse, resolveFitSettings, DEFAULT_FIT_SETTINGS, describeProgressEvent,
 } from '../src/fit/worker-protocol';
 import { sphere, box, union, subtract, translate } from '../src/rpn/tree';
+import { resolveLargeBudgetDefaults, SCALE_AUTO_BUDGET } from '../src/fit/greedy';
 
 describe('downsample', () => {
   it('picks a dividing factor', () => {
@@ -135,5 +136,28 @@ describe('runFitRequest with mesh samples (CPU)', () => {
     expect(g01.farFieldWeight).toBe(0.1);
     // the weighted loss changes (the far samples count less)
     expect(g01.loss).not.toBe(g1.loss);
+  });
+});
+
+describe('large-budget smooth-look defaults', () => {
+  it('fills unset options above SCALE_AUTO_BUDGET', () => {
+    const r = resolveLargeBudgetDefaults({ maxPrimitives: 100 });
+    expect(r.primitives).toEqual(['sphere', 'cylinder', 'torus', 'plane', 'roundBox']);
+    expect(r.extendSmooth).toBe(1);
+    expect(r.smoothUnion).toEqual([1.5, 3]);
+    expect(resolveLargeBudgetDefaults({ maxPrimitives: SCALE_AUTO_BUDGET + 1 }).extendSmooth).toBe(1);
+  });
+  it('keeps each option the caller set', () => {
+    const r = resolveLargeBudgetDefaults({ maxPrimitives: 64, primitives: ['sphere', 'box'], extendSmooth: [0, 1], smoothUnion: false });
+    expect(r.primitives).toEqual(['sphere', 'box']);
+    expect(r.extendSmooth).toEqual([0, 1]);
+    expect(r.smoothUnion).toBe(false);
+    expect(resolveLargeBudgetDefaults({ maxPrimitives: 64, extendSmooth: 0 }).extendSmooth).toBe(0);
+  });
+  it('leaves budgets <= 24 and unset budgets untouched', () => {
+    for (const o of [{}, { maxPrimitives: 4 }, { maxPrimitives: SCALE_AUTO_BUDGET }]) expect(resolveLargeBudgetDefaults(o)).toBe(o);
+  });
+  it('the worker settings pass unset kinds through (so the fitter default applies)', () => {
+    expect(resolveFitSettings({ maxPrimitives: 100 }).primitives).toBeUndefined();
   });
 });

@@ -300,12 +300,35 @@ export interface FitOptions {
    * Large-budget mode of the greedy extension (see ScaleOptions). Default
    * on when maxPrimitives > SCALE_AUTO_BUDGET (24), so smaller budgets keep
    * the exact old path; true / an object forces it, false disables it.
+   * The same budgets also default `primitives`, `extendSmooth` and `smoothUnion`
+   * to the smooth-look set when unset (resolveLargeBudgetDefaults).
    */
   scale?: boolean | ScaleOptions;
 }
 
 /** Budgets above this use the large-budget extension (FitOptions.scale) by default. */
 export const SCALE_AUTO_BUDGET = 24;
+
+/** Large-budget defaults ("smooth look", RESEARCH.md 2026-11-29): rounded boxes in place of hard boxes, smooth-only extension, wider blends. */
+export const LARGE_BUDGET_KINDS: PrimitiveKind[] = ['sphere', 'cylinder', 'torus', 'plane', 'roundBox'];
+export const LARGE_BUDGET_EXTEND_SMOOTH = 1;
+export const LARGE_BUDGET_SMOOTH_UNION = [1.5, 3];
+
+/**
+ * For maxPrimitives > SCALE_AUTO_BUDGET, fills `primitives`, `extendSmooth` and
+ * `smoothUnion` with the large-budget defaults, each only when the caller left it
+ * undefined; budgets <= 24 return the options unchanged (same object).
+ */
+export function resolveLargeBudgetDefaults(options: FitOptions): FitOptions {
+  if ((options.maxPrimitives ?? 4) <= SCALE_AUTO_BUDGET) return options;
+  if (options.primitives !== undefined && options.extendSmooth !== undefined && options.smoothUnion !== undefined) return options;
+  return {
+    ...options,
+    primitives: options.primitives ?? LARGE_BUDGET_KINDS,
+    extendSmooth: options.extendSmooth ?? LARGE_BUDGET_EXTEND_SMOOTH,
+    smoothUnion: options.smoothUnion ?? LARGE_BUDGET_SMOOTH_UNION,
+  };
+}
 
 /**
  * Large-budget extension: per-primitive cost about O(1) instead of an
@@ -594,7 +617,8 @@ function lazy<T>(f: () => T): () => T {
  * The fit as a generator of job batches (see jobs.ts): drive it with
  * runFitCpu (fitMesh) or the GPU driver (fitMeshGpu).
  */
-export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
+export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
+  const options0 = resolveLargeBudgetDefaults(options00);
   const sopts = normalizeSampling(options0.sampling);
   type Normalized = Omit<FitOptions, 'sampling'> & { sampling?: SampleOptions };
   const options: Normalized = typeof options0.sampling === 'string' ? { ...options0, sampling: sopts } : options0 as Normalized;

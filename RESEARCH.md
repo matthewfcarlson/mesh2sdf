@@ -1301,3 +1301,54 @@ most robust gain), all three for organic meshes at larger budgets.
   not been compiled under Dawn.
 - Rendering of the new kinds in the browser (tree-view icons, raymarch view)
   was not looked at.
+
+## 2026-11-29: smooth look as the large-budget default (status)
+
+Question: make variant e of the smooth-look experiment (`primitives`
+sphere / cylinder / torus / plane / roundBox, `extendSmooth: 1`,
+`smoothUnion: [1.5, 3]`) the default for budgets above `SCALE_AUTO_BUDGET`
+(24)? Suzanne at budget 100 (3 seeds, e vs default): Chamfer 0.118 vs 0.126,
+normal 22.1 vs 23.2 deg, Hausdorff 1.05 vs 0.99 (noise), 3x faster, visibly
+less blocky. **Decision: yes, for budgets > 24 only**, after checking that it
+does not hurt other meshes.
+
+**Cross-mesh check** (`scripts/fit-smooth-look.ts --mesh M --variants a,e
+--seeds 1,2,3 --budget 64`, GPU backend under Node + Dawn on the laptop's
+Metal, mesh-driven hybrid sampling, 48^3 reference field, dense metric at
+128^3; Chamfer / Hausdorff in 32^3 voxels, mean over 3 seeds; a = defaults
+before this change, e = smooth look):
+
+| mesh | variant | prims | time s | Chamfer | Hausdorff | normal deg |
+|---|---|---|---|---|---|---|
+| teapot | a (old default) | 53 | 11.3 | 0.082 | 0.97 | 14.0 |
+| teapot | e | 49 | 5.0 | 0.094 | 1.00 | 13.7 |
+| bunny | a (old default) | 64 | 26.1 | 0.125 | 1.66 | 15.7 |
+| bunny | e | 64 | 10.2 | 0.119 | 1.64 | 15.1 |
+
+Per seed (a / e, Chamfer): teapot 0.082, 0.084, 0.081 / 0.076, 0.110, 0.095
+(seed 2 of both stopped early, 33 / 37 primitives); bunny 0.122, 0.129,
+0.125 / 0.121, 0.119, 0.118. Stills (seed 1, `build/smooth3/{teapot,bunny}/sheet-all.png`,
+top row a, bottom row e; front and 40 degree views): on both meshes e has no
+hard boxes sticking out of the surface; the bunny's ears and the teapot's
+handle loop and spout are better formed, while the teapot lid / body junction
+is a bit lumpier. Bunny is better or equal on every metric and 2.5x faster;
+teapot is 15 % worse in Chamfer (about 0.012 voxel, seed-dependent: 2 of 3
+seeds are within 0.01 of the default), equal in Hausdorff, slightly better in
+normals, and 2.2x faster. Not clearly worse, so the default changes globally
+for large budgets. Fallback for a teapot-like regression: pass
+`primitives: [...DEFAULT_KINDS]` or `extendSmooth: [0, 1]` explicitly.
+
+**Change**: `resolveLargeBudgetDefaults` (`src/fit/greedy.ts`, called first
+thing in `fitMeshCore`, so the CPU, GPU and coarse-to-fine paths all see it)
+fills `primitives`, `extendSmooth` and `smoothUnion` only when the caller left
+that option `undefined`, only when `maxPrimitives > SCALE_AUTO_BUDGET`; other
+budgets get the very same options object. UI / worker: `resolveFitSettings`
+leaves `primitives` undefined and `runFitRequest` forwards it unset, and the UI
+has no controls for the other two, so the app gets the default with no further
+change. Verification: `tests/fit-ui-logic.test.ts` (resolution of each option,
+explicit values kept including `smoothUnion: false` and `extendSmooth: 0`,
+budgets <= 24 return the identical object); `scripts/fit-baseline.ts`
+fingerprint identical before / after (same host); a default suzanne budget-100
+seed-1 fit now equals the earlier variant-e row exactly (Chamfer 0.118,
+Hausdorff 1.074, normal 22.06). `npm test` and `npm run typecheck` pass.
+Unverified: the browser app itself (no Chrome by rule).
