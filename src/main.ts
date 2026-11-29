@@ -18,6 +18,7 @@ import { SdfEvaluator, FieldComparator } from './rpn';
 import { formatProgram, listPrimitives } from './fit/describe';
 import { FitView, queryFitViewElements } from './ui/fit-view';
 import { createAnimationPanel, type AnimationPanel } from './ui/animation-panel';
+import { createExportPanel, type ExportPanel } from './ui/export-panel';
 import { setupTabs, type Tabs } from './ui/tabs';
 import { isWorkerResponse, type FitRequest, type FitResultMessage, type FitSettings, type WorkerResponse } from './fit/worker-protocol';
 import { runFitRequest } from './fit-gpu/run-fit-request';
@@ -63,6 +64,7 @@ let evaluator: SdfEvaluator | null = null;
 let comparator: FieldComparator | null = null;
 let fitView: FitView | null = null;
 let animationPanel: AnimationPanel | null = null;
+let exportPanel: ExportPanel | null = null;
 let tabs: Tabs | null = null;
 let currentMeshName = 'mesh';
 
@@ -124,6 +126,7 @@ function updateUI(): void {
 
 function disposeFitView(): void {
   animationPanel?.setTarget(null); // cancels playback / recording before GPU resources go away
+  exportPanel?.setTarget(null);
   fitView?.destroy();
   fitView = null;
   tabs?.setEnabled('3d', false);
@@ -176,6 +179,7 @@ async function finishFit(res: FitResultMessage): Promise<void> {
   try {
     fitView = new FitView(device, df, df.bounds, res.tree, res.program, queryFitViewElements());
     animationPanel?.setTarget(fitView);
+    exportPanel?.setTarget(fitView);
   } catch (e) {
     showError(`3D view failed: ${e instanceof Error ? e.message : e}`);
   }
@@ -472,6 +476,7 @@ async function init(): Promise<void> {
     { id: '3d', tab: document.getElementById('tab-3d')!, pane: document.getElementById('view3d-pane')! },
   ], (id) => { if (id === '3d') fitView?.resizeAndRender(); else renderSlice(); });
   animationPanel = createAnimationPanel(() => `${currentMeshName}-fit`);
+  exportPanel = createExportPanel(() => `${currentMeshName}-fit`);
 
   // Initialize WebGPU
   setStatus('Initializing WebGPU...');
