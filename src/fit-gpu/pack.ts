@@ -174,8 +174,8 @@ export function specializeAdamShader(src: string, c: SizeClass): string {
 export const CHAIN_MAX_LINKS = 256;
 /** Private gradient entries per link in chain mode (link parameters + the op's k must fit, see LRS in fit-eval.wgsl). */
 export const CHAIN_LINK_PARAMS = 16;
-/** Default: programs with at least this many chain links use chain mode (above the old UI cap of 32, so every budget the interpreter served before keeps that path). */
-export const CHAIN_MIN_LINKS = 33;
+/** Default: programs with at least this many chain links use chain mode (above SCALE_AUTO_BUDGET, so budgets <= 24 keep the interpreter path exactly; parity in tests/gpu/fit-chain.gpu.test.ts). */
+export const CHAIN_MIN_LINKS = 25;
 
 export interface ChainLinkLayout {
   /** The link's own program (local slots / frames / parameter indices from 0) */

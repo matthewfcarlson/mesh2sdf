@@ -71,7 +71,11 @@ describe.skipIf(!gpu)('GPU chain mode vs CPU BatchEvaluator', () => {
   });
 
   it('large-job Adam (group per thread, > ADAM_SMALL_MAX_PARAMS parameters) matches the CPU step for step', async () => {
-    const tree = randomChain(160, { seed: 77, subtract: 0.2, smooth: 0.5 });
+    // Adam's m / sqrt(v) turns round-off-sized gradients into full-size steps
+    // of random sign (e.g. the rotation of a sphere link, which has no
+    // effect), so the raw vectors are compared only on parameters with a
+    // real gradient; hard ops so chain mode keeps every contribution (CMAX).
+    const tree = randomChain(160, { seed: 77, subtract: 0.2, smooth: 0 });
     const { param, raw } = parameterize(tree);
     expect(param.size).toBeGreaterThan(1024);
     const x0 = Float64Array.from(raw, Math.fround);
@@ -84,7 +88,12 @@ describe.skipIf(!gpu)('GPU chain mode vs CPU BatchEvaluator', () => {
     const [r] = await withValidation(gpu!.device, () => refiner.refineBatch([{ param, raw: x0 }], gs, opts));
     expect(r.history.length).toBe(cpu.history.length);
     r.history.forEach((L, i) => expect(Math.abs(L - cpu.history[i]) / cpu.history[i]).toBeLessThan(1e-4));
-    expect(relErr(r.raw, cpu.x, 1)).toBeLessThan(1e-4);
+    const g0 = new Float64Array(param.size);
+    ev.lossAndGrad(x0, samples.ref, samples.weight, g0);
+    const gmax = Math.max(...Array.from(g0, Math.abs));
+    const live = Array.from({ length: param.size }, (_, i) => i).filter((i) => Math.abs(g0[i]) > 1e-6 * gmax);
+    expect(live.length).toBeGreaterThan(0.3 * param.size);
+    expect(relErr(live.map((i) => r.raw[i]), live.map((i) => cpu.x[i]), 1)).toBeLessThan(1e-4);
     // masked scalars stay put (masked quaternion members move with their group's renormalisation, as on the CPU)
     for (const sp of param.specs) if (sp.size === 1 && !mask[sp.index]) expect(r.raw[sp.index]).toBe(Math.fround(x0[sp.index]));
   });

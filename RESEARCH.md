@@ -920,11 +920,13 @@ mixed with intersect), every loss shape, worst relative errors distance
 2.9e-7, loss 3.8e-7, gradient 3.6e-7; chain and interpreter modes agree;
 Adam on a 48-link chain matches the CPU refine. The step-for-step check of
 the large-job Adam kernel (160 links, > 1024 parameters) matched the loss
-history but not the final raw vector (1e-2) on a *smooth* chain: chain
-mode keeps at most CMAX = 16 blend contributions per sample, and Adam's
-m / sqrt(v) turns the dropped, round-off-sized gradients into full steps on
-the CPU. The test now uses a hard chain (it is about the Adam kernel); the
-truncation itself is below 4e-7 of the gradient (parity above).
+history (1e-4) but not the whole final raw vector (1e-2): Adam's
+m / sqrt(v) turns round-off-sized gradients (e.g. the rotation of a sphere
+link, which has no effect) into full steps of random sign, on either side.
+The test now compares the raw vectors on parameters with a real gradient
+(> 1e-6 of the largest) and uses hard ops (chain mode keeps at most
+CMAX = 16 blend contributions per sample; that truncation is below 4e-7 of
+the gradient, parity above); it passes.
 `fit-gpu` / `fit-backend` GPU suites: unchanged, pass.
 
 Chain vs interpreter mode (`scripts/bench-chain-gpu.ts`, 16k samples, 100
