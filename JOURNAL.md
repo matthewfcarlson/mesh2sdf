@@ -33,3 +33,30 @@ Dated notes on what went wrong, what the user did not like, and what we learned.
 
 ### Still unverified (needs a browser, which we do not use)
 Folded tree view, fly-in controls, export buttons, recording, on-page frame rates, the Shadertoy GLSL (no GLSL compiler available), and how the 4096-wide exported HTML pages behave.
+
+## 2026-11-29 (later): clean fits at 16-48 primitives, and papers to read
+
+### What we did and what we saw
+- Built quality measures that go beyond Chamfer (`evaluateQuality` in `src/fit/dense-eval.ts`): precision and recall Chamfer, normal p90, connected components, curvature roughness (excess over the mesh where the mesh is smooth), mirror asymmetry, 8-view silhouette/depth/normal error. **Roughness was the best single match to the eye**; component count flags floating pieces; Chamfer, depth error and silhouette error did not (at 32-48 the old default had the best Chamfer while looking worst).
+- The big lever was **algorithmic initialisation**, not search: k-means of the interior voxels on one side of the mirror plane into ~18 ellipsoids (`init: 'ellipsoids'`), mirrored. That gives a round cranium and two real ears immediately. Recipe is the default for budgets 16-48 (`clean: false` to turn off); see `RESEARCH.md`.
+- Still not good: at 16-24 the head and ears read as Suzanne, but the eyes and snout are soft blobs and the neck is lumpy; at 32-48 eyeballs and a knobby chin come back and Chamfer is worse (18% on one seed); thin tips (ear rims, teapot spout) are missed so Hausdorff is worse; teapot handle opens up; small features can come out one-sided because refines do not tie mirrored pairs.
+- Not tried yet: tied (exactly symmetric) pair parameters, roughness inside the Adam loss, curvature/residual importance sampling, genetic/memetic search, budgets 12-15.
+- The app fits at 32^3 or coarser, so `minPrimitiveSize: 2` voxels is 1.5x larger in world units there; browser app unchecked.
+
+### Papers and prior art found (web search snippets only; full papers not read)
+Curvature and error-driven sampling (the user's idea: sample where the normal changes fast, not only by area; the derivative of the normal is the shape operator / curvature):
+- Novello et al., *Exploring Differential Geometry in Neural Implicits* (arXiv 2201.09263): uniform batch sampling picks mostly smooth points; sample by curvature (shape operator known at sample points). https://ar5iv.labs.arxiv.org/html/2201.09263
+- Sang et al., *Enhancing Surface Neural Implicits with Curvature-Guided Sampling and Uncertainty-Augmented Representations* (arXiv 2306.02099): estimates mean curvature from depth images to guide sampling; cites earlier work grouping points by |k1|+|k2|. https://arxiv.org/html/2306.02099v4
+- Miao et al., adaptive curvature-aware point sampling with an isophotic error metric (SMI 2009). https://www.ics.uci.edu/~gopi/PAPERS/SMI09.pdf
+- Diaz-Gutierrez and Gopi, feature-preserving mesh sampling via the Gaussian sphere (CGI 2009). https://files.ifi.uzh.ch/vmml/SummerSeminars2010/PaperWriting/papers/CGI09.pdf
+- Error-aware sampling in adaptive shells for neural surface reconstruction (IJCAI 2024; ray sampling, not surface points). https://ijcai.org/proceedings/2024/0153.pdf
+- Result cited in that literature: sample count for shape approximation scales with the integral of |Gaussian curvature|.
+
+Few smooth primitives (closest to what we do):
+- Thiery, Guy, Boubekeur, *Sphere-Meshes* (spherical quadric error metric, medial axis transform). https://www.telecom-paristech.fr/~boubek/papers/SphereMeshes/SphereMeshes.pdf
+- Simari, approximating dense meshes with few ellipsoids; notes ellipsoids cannot represent saddle regions. https://www.cs.princeton.edu/courses/archive/spring11/cos598A/pdfs/Simari05.pdf
+- *Residual Primitive Fitting of 3D Shapes with SuperFrusta* (arXiv 2512.09201): smooth union applied recursively over primitives, close to our chain. https://arxiv.org/pdf/2512.09201
+- Superquadric decomposition work (Light-SQ, geometric-aware inlier refinement, arXiv 2609.35725) reports the same failure modes we saw: overlap and fragmentation. Armadillo as a smooth union of 18 superquadric SDFs.
+- *Medial Skeletal Diagram* (arXiv 2310.09395): local enveloping primitives on medial elements, expansion vs smoothness weight. https://arxiv.org/pdf/2310.09395
+
+Next experiment this suggests: hybrid sample density = a * area + b * area * |mean curvature| + c * current residual, weighted by 1/density so the loss stays unbiased; and a curvature prior for lumpiness (penalise bumps where the mesh is smooth).

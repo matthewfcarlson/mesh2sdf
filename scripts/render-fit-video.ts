@@ -3,7 +3,7 @@
  *
  *   npx vite-node scripts/render-fit-video.ts [-- --mesh suzanne --res 48 --budget 100 --styles grow,flyin
  *     --out out/videos --cache out/videos/suzanne-fit.json --w 1280 --h 720 --fps 30 --preset Rain --seed 1
- *     --seconds 0.45 --hold 0.1 --final-hold 2 --crf 18 --check 0]
+ *     --seconds 0.45 --hold 0.1 --final-hold 2 --crf 18 --check 0 --colors 1]
  *
  * 1. Fits the mesh on the GPU backend (fitMeshGpu, UI defaults: hybrid samples,
  *    default kinds, symmetry 'auto') at --res^3, or loads the cached tree from
@@ -147,7 +147,8 @@ function startEncoder(file: string) {
 }
 
 // SDF only (no reference ghost), the page's default toggles otherwise
-const STYLE: RaymarchStyle = { ghost: false, shadows: true, ambientOcclusion: true, ground: true, edges: false, colorByPrimitive: true, theme: 'dark' };
+// --colors 0: one neutral material instead of per-primitive owner colours
+const STYLE: RaymarchStyle = { ghost: false, shadows: true, ambientOcclusion: true, ground: true, edges: false, colorByPrimitive: arg('colors', '1') !== '0', theme: 'dark' };
 const bounds = fit.bounds;
 const steps = buildSteps(fit.tree);
 const programs = encodeSteps(steps);

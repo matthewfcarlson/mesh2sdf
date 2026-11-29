@@ -1478,3 +1478,156 @@ was not looked at (no Chrome by rule). Only the GPU backend was benchmarked
 (`extendSmooth: 0`) is covered by the unit test only, not benchmarked. The
 "dead on the samples" test can remove a link that shapes the surface between
 samples; the dense metric shows no systematic effect.
+
+## 2026-11-29: clean fits for 16-48 primitives (status)
+
+User complaint: suzanne fits at small and medium budgets are lumpy and do not
+read as Suzanne (floating cylinders on the brow, plates, odd and unequal ears,
+100-200 tiny pieces at large budgets). Goal: fewer, larger, cleaner,
+mirror-symmetric shapes at budgets 12-48, judged by looking at neutral-shaded
+stills and by new shape-quality measures rather than Chamfer alone.
+**Result: a "clean recipe" (ellipsoid init + organic kinds + roughness / size /
+mirror priors) is now the default for 16 <= maxPrimitives <= 48.** It looks
+clearly better on suzanne, bunny and teapot at 16-24 and on suzanne / bunny at
+32-48, is 2-3x faster at 16-24, and wins on Chamfer up to 24 but loses 5-25 %
+of Chamfer at 32-48 on suzanne / teapot (it stops early, with fewer
+primitives).
+
+**New measures** (`evaluateQuality` in `src/fit/dense-eval.ts`, also
+`evaluateFitDense(..., { quality })`, ~2-4 s per fit; all in vox32 units):
+precision / recall Chamfer (fit surface -> mesh, mesh -> fit; the existing
+`modelToMesh` / `meshToModel`), normal angle p90, surface-area ratio,
+6-connected inside components (all / >= 0.2 % of the volume), volume outside
+the mesh and missing volume (sampled on a 65^3 sub-lattice; suzanne's eye
+shells overlap the head, so the divergence-theorem volume was not usable),
+curvature error and roughness (Laplacian of the distance at 4000 mesh points,
+step 1 vox32; roughness = mean |k - mean k of 12 neighbours|, "excess" = fit
+minus mesh where the mesh's own variation is below its median), mirror
+asymmetry mean |f(p) - f(mirror p)| at mesh points, and 8 orthographic views
+(azimuth 45 deg steps, 128^2, mesh ray-traced through the BVH, fit
+sphere-traced on the CPU): silhouette XOR / union, depth error, normal error.
+
+Which measures agree with the eye (calibrated on ~30 stills: rounds r1-r8 in
+`build/clean/`; my visual order e.g. at 24: old default << search with soft
+kinds < ellipsoid init < ellipsoid init + min size / roughness):
+- **roughness (roughFit / roughEx): the best single correlate.** The old
+  default is 0.18-0.24 at every budget and mesh, clean fits 0.06-0.15, and
+  within the clean variants it ranks the knobbier ones higher.
+- **components (significant)**: a reliable detector of floating pieces (old
+  default seed 2: 3 components at 16-32; ellipsoid init with too many
+  clusters: 2-4; the clean recipe 1 except teapot 48).
+- **asymmetry**: ranks the old default and the plain search worse (0.11-0.15
+  vs 0.06-0.09) and caught lopsided ears; misses one-sided small features (a
+  single eye socket) because those sit behind the mesh points.
+- Chamfer / precision / recall / depth / image normals: separate the old
+  default from clean fits at 16-24 only; at 32-48 the old default has the best
+  Chamfer while looking worst. Within the clean variants Chamfer is
+  anti-correlated with the look (more small primitives = lower Chamfer).
+- silhouette error favours the old default at 32-48 (coverage, not look);
+  area ratio (0.83-0.87 for everything on suzanne) and outside volume barely
+  move: not useful here.
+
+**What was added (all opt-in options; the recipe turns them on):**
+- `FitOptions.init: 'ellipsoids'` + `initPrimitives` (`src/fit/ellipsoid-init.ts`):
+  k-means (k-means++ seeded) of the field's inside voxels on one side of the
+  mirror plane, one ellipsoid per cluster from its covariance (semi-axes
+  sqrt(5 lambda)); a cluster reaching the plane whose centre is within half the
+  extent of (cluster + reflection) becomes one on-plane symmetric ellipsoid,
+  every other cluster a mirrored pair; largest first, then refined and extended
+  like `initialTree`. More than ~18 clusters fragment thin parts (suzanne's
+  ears became 2-3 floating ellipsoids at 24-36 clusters), hence the cap.
+- `roughnessWeight` (`src/fit/roughness.ts`): score = loss + w voxel^2
+  roughness on a 384-point near-surface probe (7 forward evaluations per point,
+  no backward pass), used for the extension's acceptance and ranking (global
+  pick and `scaleAccept`, incl. the batched merge). Not in the Adam loss, prune
+  or replace pass. At 0.1 it changed nothing; at 0.3 it stops the extension
+  earlier (suzanne 48: 26-33 instead of 48 primitives) and drops knobby adds.
+- `minPrimitiveSize` (voxels, bounding radius): extension candidates below it
+  are dropped.
+- `mirrorPairsOnly`: with a mirror plane the extension adds off-plane
+  primitives only as mirrored pairs.
+- `clean` / `resolveCleanDefaults` (greedy.ts, applied before
+  `resolveLargeBudgetDefaults` in `fitMeshCore`): for 16 <= budget <= 48 fills,
+  each only when undefined, primitives sphere / ellipsoid / capsule, init
+  'ellipsoids' with min(18, round(0.75 budget)), extendSmooth 1, smoothUnion
+  [1.5, 3], replacePasses 0, roughnessWeight 0.3, minPrimitiveSize 2,
+  mirrorPairsOnly true. `clean: false` restores the previous defaults (the
+  large-budget smooth look + prune for 25-48, the old path for 16-24).
+- `scripts/fit-smooth-look.ts`: `--ref` (mesh reference row), `--from`
+  (re-evaluate saved fits), fixed framing (mesh bounds) for every row, the
+  quality measures, variants `old` and the s / e / f / g rounds.
+  `scripts/render-fit-video.ts --colors 0` renders videos in one neutral
+  material instead of the rainbow owner colours.
+
+**Rounds** (suzanne, seed 1, GPU under Node + Dawn on the laptop, hybrid
+samples, 48^3 field; sheets `build/clean/r*/sheet-all.png`, rows = mesh, then
+variants in the order run): r1 soft kinds via the search (s1, s2 no subtract,
+s4 conservativeWeight 20): smoother but still asymmetric plates and odd ears;
+r2 ellipsoid init (e1, e2): symmetric round cranium and real ears at once;
+roundBoxes from the replace pass made plates -> organic kinds only,
+replacePasses 0 (r3: e3-e7, s5); min size 2 removed the knobs (e6, e7 best);
+r4 at 16 / 32 / 48: more init clusters fragment the ears (2-4 components), so
+the init is capped at 18 (r5: f1-f4); wider blends ([3, 6], f2) fill the budget
+with eye sockets but one-sided ones; r6 mirrorPairsOnly (g1, g2); r7 teapot /
+bunny; r8 seed 2. g1 became the recipe.
+
+**Comparison** (defaults after vs before, `scripts/fit-smooth-look.ts
+--variants old,a`, sheets `build/clean/final-<mesh>-b<budget>/sheet-all.png`,
+rows mesh / old / new; Chamfer, Hausdorff, precision P, recall R, roughness in
+vox32, normal in deg; suzanne seeds 1 and 2, teapot / bunny seed 1):
+
+| mesh | budget | defaults | prims | time s | Chamfer | Hausdorff | P | R | normal mean / p90 | comps | rough | asym |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | old | 16 / 16 | 5.9 / 5.1 | 0.210 / 0.193 | 1.40 / 1.56 | 0.200 / 0.185 | 0.220 / 0.201 | 28.4 / 60.8, 27.5 / 57.9 | 1 / 3 | 0.236 / 0.183 | 0.154 / 0.116 |
+| suzanne | 16 | clean | 16 / 16 | 1.5 / 1.6 | 0.187 / 0.184 | 1.70 / 1.65 | 0.167 / 0.167 | 0.207 / 0.202 | 24.8 / 51.2, 24.9 / 50.5 | 1 / 1 | 0.111 / 0.112 | 0.066 / 0.082 |
+| suzanne | 24 | old | 24 / 24 | 9.3 / 8.7 | 0.194 / 0.179 | 1.23 / 1.65 | 0.192 / 0.174 | 0.197 / 0.184 | 28.1 / 60.4, 26.7 / 57.3 | 1 / 3 | 0.230 / 0.216 | 0.130 / 0.125 |
+| suzanne | 24 | clean | 24 / 24 | 3.2 / 3.0 | 0.168 / 0.164 | 1.69 / 1.27 | 0.152 / 0.149 | 0.184 / 0.179 | 24.0 / 49.6, 24.0 / 48.6 | 1 / 1 | 0.109 / 0.124 | 0.067 / 0.067 |
+| suzanne | 32 | old | 32 / 32 | 4.4 / 4.5 | 0.151 / 0.143 | 1.20 / 1.01 | 0.145 / 0.133 | 0.158 / 0.152 | 24.4 / 52.5, 24.1 / 53.5 | 1 / 3 | 0.201 / 0.215 | 0.118 / 0.074 |
+| suzanne | 32 | clean | 28 / 32 | 5.3 / 5.0 | 0.161 / 0.148 | 1.76 / 1.06 | 0.146 / 0.134 | 0.176 / 0.162 | 23.5 / 48.3, 23.1 / 46.1 | 1 / 1 | 0.123 / 0.149 | 0.076 / 0.076 |
+| suzanne | 48 | old | 48 / 48 | 7.3 / 6.2 | 0.134 / 0.132 | 1.08 / 1.11 | 0.128 / 0.126 | 0.139 / 0.138 | 23.2 / 49.5, 23.2 / 50.3 | 1 / 2 | 0.217 / 0.216 | 0.109 / 0.072 |
+| suzanne | 48 | clean | 33 / 48 | 6.0 / 10.5 | 0.158 / 0.137 | 1.52 / 1.22 | 0.145 / 0.127 | 0.170 / 0.148 | 23.8 / 48.7, 22.8 / 47.8 | 1 / 1 | 0.133 / 0.159 | 0.095 / 0.086 |
+| teapot | 24 | old | 24 | 5.6 | 0.107 | 0.95 | 0.101 | 0.112 | 15.1 / 37.9 | 1 | 0.125 | 0.074 |
+| teapot | 24 | clean | 24 | 3.2 | 0.098 | 1.71 | 0.085 | 0.111 | 14.2 / 33.3 | 1 | 0.065 | 0.036 |
+| teapot | 48 | old | 46 | 7.0 | 0.076 | 0.98 | 0.072 | 0.081 | 13.1 / 32.5 | 1 | 0.114 | 0.040 |
+| teapot | 48 | clean | 37 | 6.3 | 0.095 | 1.51 | 0.084 | 0.107 | 14.0 / 32.7 | 2 | 0.074 | 0.049 |
+| bunny | 24 | old | 24 | 15.6 | 0.178 | 1.64 | 0.187 | 0.169 | 17.9 / 37.2 | 1 | 0.181 | - |
+| bunny | 24 | clean | 24 | 4.6 | 0.161 | 1.64 | 0.163 | 0.158 | 17.4 / 36.1 | 1 | 0.086 | - |
+| bunny | 48 | old | 48 | 11.2 | 0.135 | 1.65 | 0.140 | 0.129 | 15.5 / 31.5 | 1 | 0.170 | - |
+| bunny | 48 | clean | 44 | 81.9* | 0.121 | 1.69 | 0.124 | 0.118 | 14.2 / 28.4 | 1 | 0.120 | - |
+
+(* the same fit took 10.5 s in round r7; the 82 s is laptop load, not the
+recipe.) "old" at 16-24 is the small-budget path (hard boxes / cylinders, the
+search); at 32-48 the large-budget smooth look with prune.
+
+**Reading.**
+- Looks (stills): at 16 and 24 the clean fits read as Suzanne: one round
+  cranium, two equal flat ears, brow / eye ellipsoids, snout and chin, no
+  plates or floating parts; the old default has boxes on the brow, a square
+  chin column and unequal ears (or floating ear pieces, seed 2). Bunny
+  improves the same way (smooth ears and feet instead of plates). Teapot: no
+  plates on the lid rim and a smooth spout, but the handle is an open crescent
+  at 24 and has a gap at 48, and the lid knob is a ring at 24.
+- At 32-48 the clean fits are still far cleaner than the old default
+  (roughness 0.12-0.16 vs 0.20-0.22, 1 component), but they are lumpier than
+  at 24 (eye balls and a knobby chin appear) and not perfectly symmetric
+  (asymmetric small features after the unconstrained refines). With fewer
+  primitives (28-33 of 32-48 on suzanne seed 1) Chamfer is 5-18 % worse on
+  suzanne and 25 % worse on teapot 48 (spout shorter, a handle gap: 2
+  components). Hausdorff is worse in most clean rows (a missed thin tip: ear
+  rim, spout), Haus99 not inspected.
+- Not tried / left: a symmetric parameterisation (tied pair parameters in the
+  refine), so symmetry would hold exactly; roughness inside the Adam loss;
+  genetic / memetic search (item 4 of the brief; the objective and init gave
+  the big jump, so it was not started); budgets 12-15 (the recipe starts at
+  16, the fit-baseline budgets 4 / 6 / 12 are untouched).
+
+**Checks.** `tests/fit-clean.test.ts` (k-means, init ellipsoids recovered
+within a voxel, mirror pairs / on-plane singles and an exactly symmetric init
+tree, `init: 'ellipsoids'` fit, roughness of sphere vs box vs lumpy union,
+roughnessWeight 0 bit-identical, minPrimitiveSize, mirrorPairsOnly, the
+quality measures on sphere.obj, `resolveCleanDefaults` ranges and explicit
+values). `npm test` and `npm run typecheck` pass; `scripts/fit-baseline.ts`
+prints the same fingerprint as HEAD (checked in a worktree of HEAD on the same
+host). Unverified: the browser app (no Chrome by rule); the app fits at
+<= 32^3, where minPrimitiveSize 2 voxels is 1.5x larger in world units than
+in these 48^3 runs.

@@ -64,6 +64,8 @@ import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, t
 import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from './point-proposals';
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
 import { linkMask, mirrorGroups, removalCosts, removalNeighbours, type Removal, type RemovalCost } from './prune';
+import { ellipsoidInitTree } from './ellipsoid-init';
+import { makeRoughnessProbe, treeRoughness } from './roughness';
 import { DEFAULT_KINDS, generatorKinds, hasExtraKinds, PEAK_KINDS, withKindVariants, type PrimitiveKind } from './kinds';
 
 export type { PrimitiveKind } from './kinds';
@@ -283,6 +285,40 @@ export interface FitOptions {
    * beam search (refined, then extended up to maxPrimitives).
    */
   initialTree?: SdfNode;
+  /**
+   * Start of the fit when no `initialTree` is given: 'search' (default) the
+   * greedy beam search; 'ellipsoids' a union of k-means ellipsoids of the
+   * inside voxels, mirrored when the field has a mirror plane
+   * (ellipsoid-init.ts), refined and then extended like an initialTree.
+   */
+  init?: 'search' | 'ellipsoids';
+  /** Primitives of the 'ellipsoids' init (the extension fills the rest of the budget); default maxPrimitives */
+  initPrimitives?: number;
+  /**
+   * Weight of the roughness add-on to the extension's selection / acceptance
+   * score: score = loss + roughnessWeight * voxel^2 * roughness, roughness
+   * the mean local curvature variation (1/voxel) on a probe of near-surface
+   * samples (roughness.ts). Forward evaluations only; the Adam loss is
+   * unchanged. Default 0 (off).
+   */
+  roughnessWeight?: number;
+  /**
+   * Smallest primitive the extension may add: candidates whose bounding
+   * radius is below this many voxels are dropped. Default 0 (off).
+   */
+  minPrimitiveSize?: number;
+  /**
+   * Clean recipe (resolveCleanDefaults): default on for budgets 16..48, so
+   * smaller budgets keep the old path; true forces it at any budget, false
+   * disables it. Fills only options left undefined.
+   */
+  clean?: boolean;
+  /**
+   * With a mirror plane: the extension adds off-plane primitives only as
+   * mirrored pairs (no unpaired singles away from the plane), so the fit stays
+   * symmetric. Default false.
+   */
+  mirrorPairsOnly?: boolean;
   /** History reported for `initialTree` */
   initialHistory?: FitStep[];
   /**
@@ -310,7 +346,8 @@ export interface FitOptions {
    * on when maxPrimitives > SCALE_AUTO_BUDGET (24), so smaller budgets keep
    * the exact old path; true / an object forces it, false disables it.
    * The same budgets also default `primitives`, `extendSmooth` and `smoothUnion`
-   * to the smooth-look set when unset (resolveLargeBudgetDefaults).
+   * to the smooth-look set when unset (resolveLargeBudgetDefaults); budgets
+   * 16..48 get the clean recipe first (resolveCleanDefaults), which sets them.
    */
   scale?: boolean | ScaleOptions;
   /**
@@ -371,6 +408,40 @@ export function resolveLargeBudgetDefaults(options: FitOptions): FitOptions {
     primitives: options.primitives ?? LARGE_BUDGET_KINDS,
     extendSmooth: options.extendSmooth ?? LARGE_BUDGET_EXTEND_SMOOTH,
     smoothUnion: options.smoothUnion ?? LARGE_BUDGET_SMOOTH_UNION,
+  };
+}
+
+/** Budgets that default to the clean recipe (resolveCleanDefaults), inclusive. */
+export const CLEAN_MIN_BUDGET = 16;
+export const CLEAN_MAX_BUDGET = 48;
+/** Clean recipe (RESEARCH.md 2026-11-29 "clean fits"): organic kinds, ellipsoid init, roughness / size / symmetry priors. */
+export const CLEAN_KINDS: PrimitiveKind[] = ['sphere', 'ellipsoid', 'capsule'];
+/** Most primitives of the clean recipe's ellipsoid init (more k-means clusters fragment thin parts) */
+export const CLEAN_INIT_MAX = 18;
+
+/**
+ * Fills the clean-recipe defaults when `clean` is true, or left undefined
+ * with CLEAN_MIN_BUDGET <= maxPrimitives <= CLEAN_MAX_BUDGET: primitives
+ * CLEAN_KINDS, init 'ellipsoids' with min(18, round(0.75 maxPrimitives))
+ * primitives, smooth-only extension (extendSmooth 1, smoothUnion [1.5, 3]),
+ * replacePasses 0, roughnessWeight 0.3, minPrimitiveSize 2, mirrorPairsOnly.
+ * Each option only when the caller left it undefined. Other budgets (and
+ * clean: false) return the same options object.
+ */
+export function resolveCleanDefaults(options: FitOptions): FitOptions {
+  const n = options.maxPrimitives ?? 4;
+  if (options.clean === false || (options.clean === undefined && (n < CLEAN_MIN_BUDGET || n > CLEAN_MAX_BUDGET))) return options;
+  return {
+    ...options,
+    primitives: options.primitives ?? CLEAN_KINDS,
+    init: options.init ?? 'ellipsoids',
+    initPrimitives: options.initPrimitives ?? Math.min(CLEAN_INIT_MAX, Math.round(0.75 * n)),
+    extendSmooth: options.extendSmooth ?? 1,
+    smoothUnion: options.smoothUnion ?? [1.5, 3],
+    replacePasses: options.replacePasses ?? 0,
+    roughnessWeight: options.roughnessWeight ?? 0.3,
+    minPrimitiveSize: options.minPrimitiveSize ?? 2,
+    mirrorPairsOnly: options.mirrorPairsOnly ?? true,
   };
 }
 
@@ -662,7 +733,7 @@ function lazy<T>(f: () => T): () => T {
  * runFitCpu (fitMesh) or the GPU driver (fitMeshGpu).
  */
 export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backend: FitBackendInfo): FitGen<FitResult> {
-  const options0 = resolveLargeBudgetDefaults(options00);
+  const options0 = resolveLargeBudgetDefaults(resolveCleanDefaults(options00));
   const sopts = normalizeSampling(options0.sampling);
   type Normalized = Omit<FitOptions, 'sampling'> & { sampling?: SampleOptions };
   const options: Normalized = typeof options0.sampling === 'string' ? { ...options0, sampling: sopts } : options0 as Normalized;
@@ -794,6 +865,11 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   // `res` is the all-parameter (symmetric loss) refine used for ranking and
   // output; `grow` is the conservative tree that later primitives build on.
   interface State { res: RefineResult; grow: SdfNode; prims: number; history: FitStep[] }
+  // Roughness add-on of the extension's selection score (0 when roughnessWeight is off).
+  const roughW = options.roughnessWeight ?? 0;
+  const roughProbe = roughW > 0 ? makeRoughnessProbe(samples, vs) : null;
+  const roughPen = (t: SdfNode) => (roughProbe ? roughW * vs * vs * treeRoughness(t, roughProbe) : 0);
+  const minSize = (options.minPrimitiveSize ?? 0) * vs;
   const beam = Math.max(1, options.beamWidth ?? 3);
   const asym = options.conservativeWeight ?? 8;
   const expandWidth = Math.max(1, options.expandWidth ?? (generators.length ? 8 : Infinity));
@@ -1151,12 +1227,14 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     const res = yield* runJobs(jobs);
     // Exact re-score; best passing alternative per region.
     const best: ({ res: RefineResult; f: ScaleFit; at: number; gain: number } | null)[] = regions.map(() => null);
+    const curScore = cur.loss + roughPen(cur.tree);
     res.forEach((r, k) => {
       const { r: ri, f, at } = meta[k];
       const scd = scoreTree(r.res!.tree);
       const nn = f.nodes.length;
-      const gain = (cur.loss - scd.loss) / nn;
-      if (scd.loss < cur.loss * (1 - extendGain * nn) && (!best[ri] || gain > best[ri]!.gain)) best[ri] = { res: scd, f, at, gain };
+      const score = scd.loss + roughPen(scd.tree);
+      const gain = (curScore - score) / nn;
+      if (score < curScore * (1 - extendGain * nn) && (!best[ri] || gain > best[ri]!.gain)) best[ri] = { res: scd, f, at, gain };
     });
     const ok = best.map((b, ri) => ({ b, ri })).filter((x) => x.b) as { b: NonNullable<(typeof best)[number]>; ri: number }[];
     if (!ok.length) return null;
@@ -1183,7 +1261,8 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       if (i < links.length) merged.push(repl.get(i) ?? links[i]);
     }
     const m = scoreTree(linksToTree(merged));
-    if (m.loss < single.res.loss && m.loss < cur.loss * (1 - extendGain * added)) {
+    const mScore = m.loss + roughPen(m.tree);
+    if (mScore < single.res.loss + roughPen(single.res.tree) && mScore < curScore * (1 - extendGain * added)) {
       return { res: m, fits: merged0.map(({ b }) => ({ ...b.f, nodes: b.f.nodes })) };
     }
     return { res: single.res, fits: [asFit(single)] };
@@ -1404,7 +1483,10 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
         if (p.op === 'union' && firstSub > 0) at.push(firstSub);
         const off = mirror ? Math.abs(offsetFromPlane(p.node, mirror)) : 0;
         const variants: ('single' | 'pair')[] = ['single'];
-        if (mirror && room >= 2 && off > vs && Number.isFinite(off)) variants.push('pair');
+        if (mirror && room >= 2 && off > vs && Number.isFinite(off)) {
+          if (options.mirrorPairsOnly) variants[0] = 'pair';
+          else variants.push('pair');
+        } else if (options.mirrorPairsOnly && mirror && off > vs) continue;
         for (const k of at) {
           for (const v of variants) {
             const pair = v === 'pair';
@@ -1436,6 +1518,11 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
         const gain = ((base - r.loss) / (pair ? 2 : 1)) * (pair ? pairBias : 1);
         if (gain > 0) fits.push({ op: p.op, kind: `${p.kind}${pair ? ':pair' : ''}`, nodes: r.nodes, at: k, loss: r.loss, gain });
       });
+      if (minSize > 0) {
+        for (let i = fits.length - 1; i >= 0; i--) {
+          if (fits[i].nodes.some((nd) => { const sp = nodeSphere(nd); return !!sp && sp[3] < minSize; })) fits.splice(i, 1);
+        }
+      }
       fits.sort((a, b) => b.gain - a.gain);
       if (local && scale) {
         // Nothing passes: try the next-ranked fits (up to 3 rounds), then one
@@ -1498,13 +1585,15 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       };
       // Refine the best `width` by frozen gain; if none passes, try the next ones (up to 3 rounds).
       const limitFi = Math.min(fits.length, 3 * width);
+      const curScore = cur.loss + roughPen(cur.tree);
       for (let r0 = 0; r0 < limitFi && !pick; r0 += width) {
         const round = fits.slice(r0, Math.min(limitFi, r0 + width));
         const res = yield* runJobs(round.map((f) => fullJob(treeOf(f), samples)));
         round.forEach((f, i) => {
           const r = res[i].res!;
-          const gain = (cur.loss - r.loss) / f.nodes.length;
-          if (r.loss < cur.loss * (1 - globalGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+          const score = r.loss + roughPen(r.tree);
+          const gain = (curScore - score) / f.nodes.length;
+          if (score < curScore * (1 - globalGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
         });
       }
       const pk = pick as { res: RefineResult; fit: Fit; gain: number } | null;
@@ -1582,6 +1671,14 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   const extendModes = options.extendSmooth === undefined ? [0, 1] : [options.extendSmooth].flat();
   const passes = options.replacePasses ?? (scale ? 0 : 1);
   let best: { res: RefineResult; history: FitStep[] } | null = null;
+  // Start tree: the caller's, or the k-means ellipsoid init (ellipsoid-init.ts), else the beam search.
+  let initTree = options.initialTree ?? null, initHistory = options.initialHistory ?? [];
+  if (!initTree && options.init === 'ellipsoids') {
+    const count = Math.max(1, Math.min(maxPrims, Math.round(options.initPrimitives ?? maxPrims)));
+    initTree = ellipsoidInitTree(field, { count, mirror, seed: sopts?.seed ?? 1 });
+    const n0 = initTree ? countPrimitives(initTree) : 0;
+    initHistory = Array.from({ length: n0 }, (_, i) => ({ primitives: i + 1, op: 'union' as const, kind: 'ellipsoid:init', candidateLoss: 0, loss: 0, accepted: true }));
+  }
   for (let r = 0; r < restarts; r++) {
     if (r > 0) {
       const seed = (searchSampling?.seed ?? options.sampling?.seed ?? 1) + 7919 * r;
@@ -1591,8 +1688,8 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       finished.length = 0;
     }
     let out: { res: RefineResult; history: FitStep[] };
-    if (options.initialTree) {
-      out = { res: yield* refineOne(options.initialTree, samples), history: options.initialHistory ?? [] };
+    if (initTree) {
+      out = { res: yield* refineOne(initTree, samples), history: initHistory };
     } else {
       out = yield* search();
       if (ss !== samples) out.res = yield* refineOne({ param: out.res.param, raw: out.res.raw }, samples);

@@ -1,14 +1,17 @@
 /**
- * Smooth-look experiment: fit suzanne at a large budget with different primitive-kind sets and
- * blend settings, report dense metrics and render stills (Node + Dawn, no browser).
+ * Fit-look comparison: fit a mesh with FitOptions variants, report dense metrics plus the
+ * shape-quality measures (evaluateQuality) and render neutral-shaded stills (Node + Dawn, no browser).
  *
- *   npx vite-node scripts/fit-smooth-look.ts [-- --variants a,b,c,d,e --seeds 1,2 --budget 100 --res 48 --out out/smooth]
+ *   npx vite-node scripts/fit-smooth-look.ts [-- --mesh suzanne --variants a,old,g1 --seeds 1,2 --budget 24
+ *     --res 48 --out build/clean/x --ref --from DIR]
  *
- * Variants: a default; b no box + capsule/ellipsoid/roundBox; c sphere/cylinder/torus/plane + roundBox only
- * (boxes only as rounded boxes); d = b + smooth-only extension and wider blends; e = c + the same smooth settings;
- * p / q = defaults with removal moves (FitOptions.prune) on / off.
+ * Variants: a current defaults; old = { clean: false } (defaults before the clean recipe); b..f smooth-look
+ * kind / blend sets; p / q prune on / off; s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
+ * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48).
+ * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
+ * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
- * (for the first seed) <out>/sheet-all.png (rows = variants, half resolution).
+ * (for the first seed) <out>/sheet-all.png (rows = [ref,] variants in order, half resolution).
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -16,12 +19,15 @@ import * as zlib from 'node:zlib';
 import { parseOBJ } from '../src/mesh/obj-loader';
 import { computeDistanceFieldCPU } from '../src/sdf/cpu-distance-field';
 import { evaluateFitDense, type FitOptions } from '../src/fit';
+import { resolveMirror } from '../src/fit/greedy';
 import { fitMeshGpu, GpuRefiner } from '../src/fit-gpu';
 import { buildSteps, encodeSteps } from '../src/rpn';
 import { RaymarchView, type RaymarchStyle } from '../src/viz/raymarch-view';
 import { cameraBasis, frameBounds, rayDirection } from '../src/viz/raymarch-cpu';
 import type { V3 } from '../src/rpn/math';
 import type { Mesh } from '../src/mesh/types';
+import { rayMesh } from '../src/fit/dense-eval';
+import { buildBvh } from '../src/sdf/bvh';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -30,15 +36,23 @@ const arg = (name: string, def: string) => {
 const MESH = arg('mesh', 'suzanne');
 const RES = Number(arg('res', '48'));
 const BUDGET = Number(arg('budget', '100'));
-const OUT = arg('out', 'out/smooth');
+const OUT = arg('out', 'build/clean/run');
 const VARIANTS = arg('variants', 'a,b,c,d,e').split(',');
 const SEEDS = arg('seeds', '1,2').split(',').map(Number);
 const REF = process.argv.includes('--ref');
+const FROM = arg('from', '');
 const W = 1024, H = 768;
 fs.mkdirSync(OUT, { recursive: true });
 
+const SOFT: FitOptions['primitives'] = ['sphere', 'ellipsoid', 'capsule', 'roundBox'];
+// organic kinds only (no boxes / plates), smooth-only extension with wide blends
+const ORG: Partial<FitOptions> = { primitives: ['sphere', 'ellipsoid', 'capsule'], extendSmooth: 1, smoothUnion: [1.5, 3] };
+// ellipsoid init capped at 18 primitives (k-means fragments thin parts such as the ears when asked for more)
+const INIT18: Partial<FitOptions> = { ...ORG, init: 'ellipsoids', initPrimitives: Math.min(18, Math.round(0.75 * BUDGET)), replacePasses: 0 };
 const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   a: {},
+  // defaults before the clean recipe (budgets 16..48 now default to it, RESEARCH.md 2026-11-29 clean fits)
+  old: { clean: false },
   b: { primitives: ['sphere', 'cylinder', 'torus', 'plane', 'capsule', 'ellipsoid', 'roundBox'] },
   c: { primitives: ['sphere', 'cylinder', 'torus', 'plane', 'roundBox'] },
   d: { primitives: ['sphere', 'cylinder', 'torus', 'plane', 'capsule', 'ellipsoid', 'roundBox'], extendSmooth: 1, smoothUnion: [1.5, 3] },
@@ -47,6 +61,24 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   // removal moves on / off (RESEARCH.md 2026-11-29 removal moves)
   p: { prune: true },
   q: { prune: false },
+  // clean-look recipes (RESEARCH.md 2026-11-29 clean fits): organic kinds only, smooth blends
+  s1: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3] },
+  s2: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], allowSubtract: false },
+  e1: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], init: 'ellipsoids' },
+  e2: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], init: 'ellipsoids', initPrimitives: Math.round(0.75 * BUDGET) },
+  e3: { ...ORG, init: 'ellipsoids', initPrimitives: Math.round(0.75 * BUDGET), replacePasses: 0 },
+  e4: { ...ORG, init: 'ellipsoids', replacePasses: 0 },
+  e5: { ...ORG, init: 'ellipsoids', initPrimitives: Math.round(0.75 * BUDGET), replacePasses: 0, roughnessWeight: 0.1 },
+  e6: { ...ORG, init: 'ellipsoids', initPrimitives: Math.round(0.75 * BUDGET), replacePasses: 0, minPrimitiveSize: 2 },
+  e7: { ...ORG, init: 'ellipsoids', initPrimitives: Math.round(0.75 * BUDGET), replacePasses: 0, roughnessWeight: 0.3, minPrimitiveSize: 2 },
+  f1: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2 },
+  f2: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2, smoothUnion: [3, 6], extendSmooth: 2 },
+  f3: { ...INIT18, roughnessWeight: 1, minPrimitiveSize: 2 },
+  f4: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 3 },
+  g1: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true },
+  g2: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true, smoothUnion: [3, 6], extendSmooth: 2 },
+  s5: { ...ORG, roughnessWeight: 0.1, minPrimitiveSize: 2 },
+  s4: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], conservativeWeight: 20 },
 };
 
 function crc32(buf: Uint8Array): number {
@@ -88,30 +120,14 @@ const half = (a: Uint8Array, w: number, h: number) => {
 function renderMesh(m: Mesh, az: number): Uint8Array {
   const fr = frameBounds(m.bounds);
   const b = cameraBasis({ azimuth: az, elevation: 12, distance: 2.6 }, fr.target, fr.radius);
-  const V = m.vertices, I = m.indices, nt = m.triangleCount;
+  const bvh = buildBvh(m);
   const out = new Uint8Array(W * H * 4);
   const L = (() => { const l: V3 = [0.5, 0.8, 0.6]; const n = Math.hypot(...l); return l.map((x) => x / n) as V3; })();
   for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
     const nx = ((px + 0.5) / W) * 2 - 1, ny = 1 - ((py + 0.5) / H) * 2;
     const d = rayDirection(b, W / H, nx, ny);
-    let best = Infinity, bn: V3 = [0, 0, 0];
-    for (let t = 0; t < nt; t++) {
-      const i0 = I[3 * t] * 3, i1 = I[3 * t + 1] * 3, i2 = I[3 * t + 2] * 3;
-      const e1x = V[i1] - V[i0], e1y = V[i1 + 1] - V[i0 + 1], e1z = V[i1 + 2] - V[i0 + 2];
-      const e2x = V[i2] - V[i0], e2y = V[i2 + 1] - V[i0 + 1], e2z = V[i2 + 2] - V[i0 + 2];
-      const px_ = d[1] * e2z - d[2] * e2y, py_ = d[2] * e2x - d[0] * e2z, pz_ = d[0] * e2y - d[1] * e2x;
-      const det = e1x * px_ + e1y * py_ + e1z * pz_;
-      if (Math.abs(det) < 1e-12) continue;
-      const inv = 1 / det;
-      const tx = b.eye[0] - V[i0], ty = b.eye[1] - V[i0 + 1], tz = b.eye[2] - V[i0 + 2];
-      const u = (tx * px_ + ty * py_ + tz * pz_) * inv;
-      if (u < 0 || u > 1) continue;
-      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-      const v = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
-      if (v < 0 || u + v > 1) continue;
-      const tt = (e2x * qx + e2y * qy + e2z * qz) * inv;
-      if (tt > 1e-6 && tt < best) { best = tt; bn = [e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]; }
-    }
+    const hit = rayMesh(bvh, b.eye, d);
+    const best = hit ? hit.t : Infinity, bn = hit ? hit.n : [0, 0, 0];
     const o = (py * W + px) * 4;
     if (best < Infinity) {
       const l = Math.hypot(...bn) || 1;
@@ -150,11 +166,17 @@ if (REF) {
 
 for (const v of VARIANTS) for (const seed of SEEDS) {
   const t0 = performance.now();
-  const r = await fitMeshGpu(new GpuRefiner(device), field, {
-    maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2, ...VARIANT_OPTS[v],
-  });
+  // --from DIR: re-evaluate / re-render a saved fit (DIR/<variant>-s<seed>.json) instead of fitting
+  const r: { tree: any; primitiveCount: number } = FROM
+    ? (() => { const j = JSON.parse(fs.readFileSync(path.join(FROM, `${v}-s${seed}.json`), 'utf-8')); return { tree: j.tree, primitiveCount: j.primitives }; })()
+    : await fitMeshGpu(new GpuRefiner(device), field, {
+      maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2, ...VARIANT_OPTS[v],
+    });
   const secs = (performance.now() - t0) / 1000;
-  const d = evaluateFitDense(mesh, r.tree, { gridResolution: 128, farFieldCells: 0 });
+  const tq = performance.now();
+  const d = evaluateFitDense(mesh, r.tree, { gridResolution: 128, farFieldCells: 0, quality: { mirror: resolveMirror(field, 'auto') } });
+  const q = d.quality!;
+  const qsecs = (performance.now() - tq) / 1000;
   const kinds: Record<string, number> = {};
   const walk = (n: any) => { if (n.a) { walk(n.a); walk(n.b); } else if (n.child) walk(n.child); else kinds[n.type] = (kinds[n.type] ?? 0) + 1; };
   walk(r.tree);
@@ -163,7 +185,15 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
   walkOps(r.tree);
   const row = {
     variant: v, seed, primitives: r.primitiveCount, seconds: +secs.toFixed(1), chamferVox: +(d.chamfer / d.vox32).toFixed(3),
-    hausdorffVox: +(d.hausdorff / d.vox32).toFixed(3), normalDeg: +d.normalAngleMeanDeg.toFixed(2), kinds, ops,
+    hausdorffVox: +(d.hausdorff / d.vox32).toFixed(3), normalDeg: +d.normalAngleMeanDeg.toFixed(2),
+    // precision (fit surface -> mesh) and recall (mesh -> fit), vox32
+    precisionVox: +(d.modelToMesh.mean / d.vox32).toFixed(3), recallVox: +(d.meshToModel.mean / d.vox32).toFixed(3),
+    normalP90: +d.normalAngleP90Deg.toFixed(1),
+    area: +q.areaRatio.toFixed(3), comps: q.components, compsSig: q.componentsSignificant,
+    outVol: +q.outsideVolumeFrac.toFixed(4), missVol: +q.missingVolumeFrac.toFixed(4),
+    curvErr: +q.curvatureErr.toFixed(3), roughFit: +q.roughnessFit.toFixed(3), roughRef: +q.roughnessRef.toFixed(3), roughEx: +q.roughnessExcess.toFixed(3),
+    asym: +q.asymmetryVox.toFixed(3), asymRef: +q.asymmetryRefVox.toFixed(3), silErr: +q.silhouetteErr.toFixed(4), depthVox: +q.depthErrVox.toFixed(3), imgNormal: +q.imageNormalDeg.toFixed(2), qsecs: +qsecs.toFixed(1),
+    kinds, ops,
   };
   results.push(row);
   console.log(JSON.stringify(row));
