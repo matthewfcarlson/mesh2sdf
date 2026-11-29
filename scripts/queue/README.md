@@ -54,7 +54,7 @@ slot by default; keep `--slots` small and `--limit` realistic. GPU jobs take the
 | --- | --- | --- | --- | --- |
 | mac2 (M3 Max) | 22.x (`~/.local/bin`) | missing | yes, adapter `apple / metal-3 / apple-m3-max`, compute dispatch OK | any, gpu |
 | mac1 (M1 Max) | 20.x (`/usr/local/bin`) | missing | not queue-gpu (no `gpu` cap) | any |
-| studio (M2 Ultra) | missing | present (`~/.local/bin`) | untested (no node) | any, gpu |
+| studio (M2 Ultra) | 22.23.5 (`~/.local/bin`, tarball install 2026-11-29) | present (`~/.local/bin`) | yes, adapter `apple / metal-3 / apple-m2-ultra`, compute dispatch OK | any, gpu |
 
 Probe again with `node scripts/queue/mq.mjs run --no-deps --host HOST -- sh scripts/queue/probe.sh` and, for Dawn,
 `mq run --needs gpu --host HOST -- node scripts/queue/gpu-probe.mjs` (exits non-zero without an adapter).
