@@ -48,8 +48,8 @@ describe('describe', () => {
 describe('worker protocol', () => {
   it('resolves and clamps settings', () => {
     expect(resolveFitSettings()).toMatchObject(DEFAULT_FIT_SETTINGS);
-    expect(resolveFitSettings({ maxPrimitives: 100, maxFitResolution: 1, targetVoxels: NaN })).toMatchObject({
-      maxPrimitives: 32, maxFitResolution: 8, targetVoxels: 0.1,
+    expect(resolveFitSettings({ maxPrimitives: 1000, maxFitResolution: 1, targetVoxels: NaN })).toMatchObject({
+      maxPrimitives: 256, maxFitResolution: 8, targetVoxels: 0.1,
     });
     expect(resolveFitSettings({ maxPrimitives: 24 }).maxPrimitives).toBe(24);
     expect(resolveFitSettings({ symmetry: 'none' }).symmetry).toBe('none');

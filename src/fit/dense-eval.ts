@@ -21,6 +21,7 @@
  * Distances are world units; callers divide by the mesh diagonal or a voxel.
  */
 
+import { makeEvaluator } from './chain-eval';
 import type { Mesh } from '../mesh/types';
 import type { BoundingBox } from '../mesh/types';
 import { buildBvh } from '../sdf/bvh';
@@ -29,7 +30,7 @@ import { meshSignedDistance } from '../sdf/cpu-distance-field';
 import { computePseudonormals } from '../sdf/pseudonormals';
 import type { SdfNode } from '../rpn/tree';
 import { parameterize } from './params';
-import { BatchEvaluator, compileProgram, type PointSet } from './program';
+import type { PointSet } from './program';
 import { makeRng } from './samples';
 import { triangleAreas } from './surface-samples';
 
@@ -184,12 +185,11 @@ export function evaluateFarField(mesh: Mesh, tree: SdfNode, options: FarFieldOpt
 /** Evaluate a tree at many points in chunks (bounded evaluator memory). */
 export function evaluateTreeAt(tree: SdfNode, pts: PointSet, chunk = 65536): Float64Array {
   const { param, raw } = parameterize(tree);
-  const prog = compileProgram(param);
   const n = pts.x.length, out = new Float64Array(n);
   for (let a = 0; a < n; a += chunk) {
     const b = Math.min(n, a + chunk);
     const sub = { x: pts.x.subarray(a, b), y: pts.y.subarray(a, b), z: pts.z.subarray(a, b) };
-    out.set(new BatchEvaluator(prog, sub).forward(raw), a);
+    out.set(makeEvaluator(param, sub).forward(raw), a);
   }
   return out;
 }

@@ -16,6 +16,7 @@
  * coordinate-descent passes cheap.
  */
 
+import { makeEvaluator } from './chain-eval';
 import { subtract, union, type SdfNode } from '../rpn/tree';
 import { adam, stepScaleFor } from './optimize';
 import { decode, normalizeRaw, parameterize, type Parameterization } from './params';
@@ -51,7 +52,7 @@ export function chainToTree(chain: ChainLink[]): SdfNode {
 /** Distances of one node on a point set (fresh array). */
 export function evaluateNode(node: SdfNode, points: PointSet): Float64Array {
   const { param, raw } = parameterize(node);
-  return Float64Array.from(new BatchEvaluator(compileProgram(param), points).forward(raw));
+  return Float64Array.from(makeEvaluator(param, points).forward(raw));
 }
 
 export interface FrozenBounds {

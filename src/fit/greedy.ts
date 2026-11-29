@@ -39,6 +39,7 @@
  * exceeds 2 and the transform stack never exceeds 2 (translate + rotate).
  */
 
+import { makeEvaluator, nodeSphere, pointsNear, sphereGap } from './chain-eval';
 import type { FieldLoss } from '../rpn/loss';
 import { computeLoss } from '../rpn/loss';
 import { encodeRPN, type EncodedRPN } from '../rpn/encode';
@@ -47,7 +48,7 @@ import {
 } from '../rpn/tree';
 import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain, type FrozenBounds } from './chain';
 import { decode, parameterize } from './params';
-import { annealStructure, treeToLinks, type AnnealOptions, type AnnealProgress } from './anneal';
+import { annealStructure, linkParamRanges, linksToTree, treeToLinks, type AnnealOptions, type AnnealProgress, type Link } from './anneal';
 import { parallel, runFitCpu, runJobs, type FitGen, type FitJob, type GpuJobOuterSpec, type JobOptions } from './jobs';
 import { BatchEvaluator, compileProgram } from './program';
 import { downsampleField } from './downsample';
@@ -289,6 +290,57 @@ export interface FitOptions {
    * loss / voxel^2 + lambda * primitives. Default off.
    */
   anneal?: AnnealOptions;
+  /**
+   * Large-budget mode of the greedy extension (see ScaleOptions). Default
+   * on when maxPrimitives > SCALE_AUTO_BUDGET (24), so smaller budgets keep
+   * the exact old path; true / an object forces it, false disables it.
+   */
+  scale?: boolean | ScaleOptions;
+}
+
+/** Budgets above this use the large-budget extension (FitOptions.scale) by default. */
+export const SCALE_AUTO_BUDGET = 24;
+
+/**
+ * Large-budget extension: per-primitive cost about O(1) instead of an
+ * all-parameter refine of the whole tree per accepted primitive.
+ * - Local joint refinement: an accepted candidate is refined together with
+ *   its `neighbours` nearest links (bounding-sphere gap), every other
+ *   parameter masked, on the samples it can affect (pointsNear: within
+ *   |model| + `margin` voxels of a free link's bounding sphere). The result
+ *   is re-scored exactly on the full sample set (f64, ChainEvaluator).
+ * - Batched accepts: up to `batch` spatially separated candidates (sphere
+ *   gap > margin, disjoint free sets) are refined in one batch and accepted
+ *   together if their merge beats the best single one.
+ * - A global all-parameter refine (`polishIterations`) every `polishEvery`
+ *   added primitives; the usual smoothing / polish stages at the end.
+ * - extendGain (of the local mode) defaults to min(0.003, 0.0064 /
+ *   maxPrimitives) (small residuals still count), replacePasses to 0 (each link would need a full
+ *   proposal pass).
+ * - When no region passes, the next-ranked fits are tried (3 rounds), then
+ *   one global refine and fresh proposals, before the extension stops.
+ */
+export interface ScaleOptions {
+  /** Existing links refined with each new primitive; default 12 */
+  neighbours?: number;
+  /** Adam iterations of the local refine; default 200 */
+  localIterations?: number;
+  /** Slack of the local sample region, voxels; default 4 */
+  margin?: number;
+  /** Separated candidates accepted per round; default max(1, round(maxPrimitives / 32)) */
+  batch?: number;
+  /** Global refine every this many added primitives (0: never); default 16 */
+  polishEvery?: number;
+  /** Iterations of that global refine; default 60 */
+  polishIterations?: number;
+  /** Proposal seeds per op (residual peaks); default max(24, 3 * batch) */
+  seeds?: number;
+  /**
+   * The local mode starts at this many primitives (or when the global-refine
+   * extension finds nothing earlier); default SCALE_AUTO_BUDGET (24), so a
+   * large budget first builds what a budget-24 fit would
+   */
+  from?: number;
 }
 
 export interface FitStep {
@@ -473,7 +525,7 @@ function toSmooth(n: SdfNode, ku: number, ks: number): SdfNode {
 /** Evaluate a tree on every voxel of the field. */
 export function evaluateTreeOnField(tree: SdfNode, field: ReferenceField, points = gridPoints(field)): Float64Array {
   const { param, raw } = parameterize(tree);
-  return Float64Array.from(new BatchEvaluator(compileProgram(param), points).forward(raw));
+  return Float64Array.from(makeEvaluator(param, points).forward(raw));
 }
 
 /**
@@ -922,6 +974,139 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
 
   // Mirror plane for paired proposals in the extension.
   const mirror: MirrorPlane | null = resolveMirror(field, options.symmetry ?? 'auto');
+  // Large-budget mode (ScaleOptions)
+  const scaleOn = options.scale === undefined ? maxPrims > SCALE_AUTO_BUDGET : options.scale !== false;
+  const so: ScaleOptions = typeof options.scale === 'object' ? options.scale : {};
+  const scale = scaleOn ? {
+    neighbours: so.neighbours ?? 12, localIters: so.localIterations ?? 200, margin: (so.margin ?? 4) * vs,
+    batch: Math.max(1, so.batch ?? Math.round(maxPrims / 32)), polishEvery: so.polishEvery ?? 16,
+    polishIters: so.polishIterations ?? 60, from: so.from ?? SCALE_AUTO_BUDGET,
+  } : null;
+  const seedsPerOp = scale ? so.seeds ?? Math.max(24, 3 * scale.batch) : undefined;
+  /** Exact (f64) distance loss of a tree on the full samples, as a RefineResult. */
+  const scoreTree = (tree: SdfNode): RefineResult => {
+    const { param, raw } = parameterize(tree);
+    const L = makeObjective(param, samples).distanceLoss(raw);
+    return { tree, param, raw, loss: L, distanceLoss: L, history: [] };
+  };
+  /** Subset of a sample set by index. */
+  const subsetOf = (set: SampleSet, idx: number[]): SampleSet => {
+    const pick = <A extends Float64Array | Uint32Array>(a: A): A => {
+      const o = new (a.constructor as new (n: number) => A)(idx.length);
+      for (let t = 0; t < idx.length; t++) o[t] = a[idx[t]];
+      return o;
+    };
+    return { x: pick(set.x), y: pick(set.y), z: pick(set.z), ref: pick(set.ref), weight: pick(set.weight), index: pick(set.index) };
+  };
+
+  type ScaleFit = { op: 'union' | 'subtract'; kind: string; nodes: SdfNode[]; at: number; loss: number; gain: number };
+  type Sphere = ReturnType<typeof nodeSphere>;
+  /**
+   * Large-budget accept step (ScaleOptions): local joint refines of the best
+   * frozen fits in up to `batch` separated regions, exact re-scoring, and a
+   * merged accept. Returns null when nothing passes the extendGain test.
+   */
+  function* scaleAccept(cur: RefineResult, fits0: ScaleFit[], chainLen: number, k0: number, room: number, tried: Set<ScaleFit>): FitGen<{ res: RefineResult; fits: ScaleFit[] } | null> {
+    const sc = scale!;
+    const links = treeToLinks(cur.tree);
+    const fits = fits0.filter((f) => !tried.has(f));
+    if (!links || !fits.length) return null;
+    const width = Math.max(1, options.extendWidth ?? 3);
+    const curSph = links.map((l) => nodeSphere(l.node));
+    const model = Float64Array.from(makeEvaluator(cur.param, samples).forward(cur.raw));
+    const minGap = (a: Sphere[], b: Sphere) => Math.min(...a.map((x) => sphereGap(x, b)));
+    // Regions: separated groups of candidates (the best fit first, then alternatives that overlap it).
+    interface Region { fits: ScaleFit[]; sph: Sphere[]; neigh: number[] }
+    const regions: Region[] = [];
+    let used = 0;
+    for (const f of fits.slice(0, 6 * sc.batch + 3 * width)) {
+      tried.add(f);
+      if (f.nodes.length > room) continue;
+      const sph = f.nodes.map(nodeSphere);
+      const near = regions.find((r) => r.sph.some((a) => sph.some((b) => sphereGap(a, b) <= sc.margin)));
+      if (near) {
+        if (near.fits.length < width) near.fits.push(f);
+        continue;
+      }
+      if (regions.length >= sc.batch || used + f.nodes.length > room) continue;
+      // nearest existing links not claimed by an earlier region
+      const claimed = new Set(regions.flatMap((r) => r.neigh));
+      const neigh = links.map((_, i) => i).filter((i) => !claimed.has(i))
+        .sort((a, b) => minGap(sph, curSph[a]) - minGap(sph, curSph[b])).slice(0, sc.neighbours);
+      regions.push({ fits: [f], sph, neigh });
+      used += f.nodes.length;
+    }
+    // Tree with a fit inserted: hard chains at f.at, smooth trees appended with blend width k0.
+    const insert = (f: ScaleFit): { l2: Link[]; at: number } => {
+      const nl: Link[] = f.nodes.map((node) => ({ op: f.op, k: k0, node }));
+      const at = chainLen >= 0 ? f.at : links.length;
+      return { l2: [...links.slice(0, at), ...nl, ...links.slice(at)], at };
+    };
+    const jobs: FitJob[] = [];
+    const meta: { r: number; f: ScaleFit; at: number }[] = [];
+    regions.forEach((reg, ri) => {
+      for (const f of reg.fits) {
+        const { l2, at } = insert(f);
+        const nn = f.nodes.length;
+        const free = new Set([...Array.from({ length: nn }, (_, i) => at + i), ...reg.neigh.map((i) => (i < at ? i : i + nn))]);
+        const ranges = linkParamRanges(l2);
+        const tree = linksToTree(l2);
+        const size = ranges.length ? ranges[ranges.length - 1][1] : 0;
+        const mask = new Array<boolean>(size).fill(false);
+        // smooth k of link i (i >= 1, k > 0): pre-order puts the outermost op's k first
+        let kAt = 0;
+        const kIndex = new Array<number>(l2.length).fill(-1);
+        for (let i = l2.length - 1; i >= 1; i--) if (l2[i].k > 0) kIndex[i] = kAt++;
+        for (const i of free) {
+          for (let p = ranges[i][0]; p < ranges[i][1]; p++) mask[p] = true;
+          if (kIndex[i] >= 0) mask[kIndex[i]] = true;
+        }
+        const idx = pointsNear(samples, model, [...f.nodes.map(nodeSphere), ...reg.neigh.map((i) => curSph[i])], sc.margin);
+        if (!idx.length) continue;
+        jobs.push(fullJob(tree, subsetOf(samples, idx), { mask, iterations: sc.localIters }));
+        meta.push({ r: ri, f, at });
+      }
+    });
+    const res = yield* runJobs(jobs);
+    // Exact re-score; best passing alternative per region.
+    const best: ({ res: RefineResult; f: ScaleFit; at: number; gain: number } | null)[] = regions.map(() => null);
+    res.forEach((r, k) => {
+      const { r: ri, f, at } = meta[k];
+      const scd = scoreTree(r.res!.tree);
+      const nn = f.nodes.length;
+      const gain = (cur.loss - scd.loss) / nn;
+      if (scd.loss < cur.loss * (1 - extendGain * nn) && (!best[ri] || gain > best[ri]!.gain)) best[ri] = { res: scd, f, at, gain };
+    });
+    const ok = best.map((b, ri) => ({ b, ri })).filter((x) => x.b) as { b: NonNullable<(typeof best)[number]>; ri: number }[];
+    if (!ok.length) return null;
+    ok.sort((a, b) => b.b.gain - a.b.gain);
+    const single = ok[0].b;
+    const asFit = (b: typeof single): ScaleFit => ({ ...b.f, nodes: treeToLinks(b.res.tree)!.slice(b.at, b.at + b.f.nodes.length).map((l) => l.node) });
+    if (ok.length === 1) return { res: single.res, fits: [asFit(single)] };
+    // Merge: refined neighbours replace their links, new links go in at their positions.
+    const repl = new Map<number, Link>();
+    const ins = new Map<number, Link[]>();
+    let added = 0;
+    const merged0: typeof ok = [];
+    for (const { b, ri } of ok) {
+      const nl = treeToLinks(b.res.tree)!, nn = b.f.nodes.length;
+      if (added + nn > room) continue; // a region's best may be a pair: stay within the budget
+      merged0.push({ b, ri });
+      for (const i of regions[ri].neigh) repl.set(i, nl[i < b.at ? i : i + nn]);
+      ins.set(b.at, [...(ins.get(b.at) ?? []), ...nl.slice(b.at, b.at + nn)]);
+      added += nn;
+    }
+    const merged: Link[] = [];
+    for (let i = 0; i <= links.length; i++) {
+      merged.push(...(ins.get(i) ?? []));
+      if (i < links.length) merged.push(repl.get(i) ?? links[i]);
+    }
+    const m = scoreTree(linksToTree(merged));
+    if (m.loss < single.res.loss && m.loss < cur.loss * (1 - extendGain * added)) {
+      return { res: m, fits: merged0.map(({ b }) => ({ ...b.f, nodes: b.f.nodes })) };
+    }
+    return { res: single.res, fits: [asFit(single)] };
+  }
 
   /**
    * Greedy extension of a left-deep chain up to maxPrims (see `extendGain`).
@@ -942,11 +1127,19 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
     const peakKinds = kinds.filter((k) => k === 'sphere' || k === 'box' || k === 'cylinder');
     // GPU: mirrored pairs run untied on the search samples plus their reflections (see mirroredJob)
     const ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
+    let sincePolish = 0;
+    // Large budgets: the small-budget extension (global refine per accept) up
+    // to scale.from primitives or its first failure, then the local mode.
+    let local = false;
     for (;;) {
       // Hard chains take insertions anywhere (frozen clamp bounds); other trees appends only.
       const chain = k0 > 0 ? null : treeToChain(cur.tree);
       const n = countPrimitives(cur.tree);
       if (n >= limit || cur.distanceLoss <= target) break;
+      if (scale && !local && n >= scale.from) {
+        local = true;
+        cur = scoreTree(cur.tree); // exact f64 losses for the acceptance tests
+      }
       const baseVals = chain ? null : evaluateNode(cur.tree, ss);
       const reflected = mirror ? withReflections(ss, mirror) : undefined;
       const model = proposer.model(cur.tree);
@@ -956,7 +1149,7 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
       for (const op of ops) {
         props.push(...proposer.axis(model, op, kinds));
         if (proposer.regions) props.push(...proposer.regions(model, op, regionOpts));
-        props.push(...proposer.peaks(model, op, { kinds: peakKinds, halfSpace: half }));
+        props.push(...proposer.peaks(model, op, { kinds: peakKinds, halfSpace: half, maxSeeds: local ? seedsPerOp : undefined }));
       }
       // Frozen values of each link on the search samples, and insertion points:
       // the end, and (UNION only) before the first SUBTRACT so cavities stay cut.
@@ -1037,6 +1230,44 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
         if (gain > 0) fits.push({ op: p.op, kind: `${p.kind}${pair ? ':pair' : ''}`, nodes: r.nodes, at: k, loss: r.loss, gain });
       });
       fits.sort((a, b) => b.gain - a.gain);
+      if (local && scale) {
+        // Nothing passes: try the next-ranked fits (up to 3 rounds), then one
+        // global refine and fresh proposals before giving up.
+        const tried = new Set<ScaleFit>();
+        let step: { res: RefineResult; fits: ScaleFit[] } | null = null;
+        for (let round = 0; round < 3 && !step && tried.size < fits.length; round++) {
+          step = yield* scaleAccept(cur, fits, chain ? chain.length : -1, k0, limit - n, tried);
+        }
+        if (!step) {
+          if (scale.polishEvery > 0 && sincePolish > 0) {
+            sincePolish = 0;
+            const r = yield* refineOne({ param: cur.param, raw: cur.raw }, samples, { iterations: scale.polishIters });
+            const sc = scoreTree(r.tree);
+            if (sc.loss < cur.loss) {
+              cur = sc;
+              continue;
+            }
+          }
+          emit({ type: 'extend', primitives: n, loss: cur.distanceLoss, added: 0, kind: '' });
+          break;
+        }
+        cur = step.res;
+        let at = n;
+        for (const f of step.fits) {
+          for (let i = 0; i < f.nodes.length; i++) {
+            history.push({ primitives: ++at, op: f.op, kind: f.kind, candidateLoss: f.loss, loss: cur.loss, accepted: true });
+          }
+          emit({ type: 'extend', primitives: at, loss: cur.distanceLoss, added: f.nodes.length, kind: `${f.op} ${f.kind}` });
+        }
+        sincePolish += at - n;
+        if (scale.polishEvery > 0 && sincePolish >= scale.polishEvery && countPrimitives(cur.tree) < limit) {
+          sincePolish = 0;
+          const r = yield* refineOne({ param: cur.param, raw: cur.raw }, samples, { iterations: scale.polishIters });
+          const sc = scoreTree(r.tree);
+          if (sc.loss < cur.loss) cur = sc;
+        }
+        continue;
+      }
       let pick: { res: RefineResult; fit: Fit; gain: number } | null = null;
       const treeOf = (f: Fit) => {
         const links = f.nodes.map((node) => ({ op: f.op, node }));
@@ -1054,10 +1285,16 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
         round.forEach((f, i) => {
           const r = res[i].res!;
           const gain = (cur.loss - r.loss) / f.nodes.length;
-          if (r.loss < cur.loss * (1 - extendGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+          if (r.loss < cur.loss * (1 - globalGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
         });
       }
       const pk = pick as { res: RefineResult; fit: Fit; gain: number } | null;
+      if (!pk && scale) {
+        // global phase exhausted: continue in the local mode
+        local = true;
+        cur = scoreTree(cur.tree);
+        continue;
+      }
       if (!pk) {
         emit({ type: 'extend', primitives: n, loss: cur.distanceLoss, added: 0, kind: '' });
         break;
@@ -1113,9 +1350,11 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
   // path is sensitive to them); the best after a full-sample refine wins.
   const restarts = Math.max(1, options.searchRestarts ?? 1);
   // Greedy extension: fill the rest of the budget (see `extendGain`).
-  const extendGain = options.extendGain ?? 0.003;
+  const extendGain = options.extendGain ?? (scale ? Math.min(0.003, 0.0064 / maxPrims) : 0.003);
+  /** Threshold of the global-refine extension (the whole extension up to SCALE_AUTO_BUDGET; the first phase above) */
+  const globalGain = options.extendGain ?? 0.003;
   const extendModes = options.extendSmooth === undefined ? [0, 1] : [options.extendSmooth].flat();
-  const passes = options.replacePasses ?? 1;
+  const passes = options.replacePasses ?? (scale ? 0 : 1);
   let best: { res: RefineResult; history: FitStep[] } | null = null;
   for (let r = 0; r < restarts; r++) {
     if (r > 0) {

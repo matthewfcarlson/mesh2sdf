@@ -4,10 +4,12 @@
  * Layouts mirror the structs in src/shaders/fit-eval.wgsl and fit-adam.wgsl.
  */
 
-import type { CompiledProgram } from '../fit/program';
+import { compileProgram, type CompiledProgram } from '../fit/program';
 import type { LossAsymmetry } from '../fit/program';
-import { rawToNatural, type Parameterization } from '../fit/params';
+import { children, nodeLayout, rawToNatural, type Parameterization } from '../fit/params';
 import type { PointSet } from '../fit/program';
+import { Op } from '../rpn/opcodes';
+import type { SdfNode } from '../rpn/tree';
 
 /** u32 words per instruction (2 x vec4u: op, p, frame, childFrame | out, a, b, scopeOp). */
 export const INSTRUCTION_WORDS = 8;
@@ -32,7 +34,7 @@ export const JOB = {
   neg: 16, pos: 17, clampV: 18, signMis: 19,
   invW: 20, lr0: 21, lrEnd: 22, b1: 23,
   b2: 24, eps: 25, tol: 26, outerMode: 27,
-  outerOff: 28, outerSign: 29, outerK: 30,
+  outerOff: 28, outerSign: 29, outerK: 30, chainCount: 31,
 } as const;
 
 /**
@@ -120,17 +122,38 @@ const pow2 = (n: number, min: number) => {
 export interface SizeClass {
   slots: number;
   frames: number;
+  /** Per-thread gradient array (non-chain programs: the parameter count; chain jobs need CHAIN_LINK_PARAMS) */
   params: number;
+  /** Chain links per job (workgroup bounding-sphere array; multiple of 32) */
+  links: number;
+  /** Parameters per job in the Adam pass (power of two; above ADAM_SMALL_MAX_PARAMS the group-per-thread kernel runs) */
+  adamParams: number;
 }
 
-export function sizeClassFor(progs: CompiledProgram[]): SizeClass {
-  let s = 1, f = 1, p = 1;
-  for (const pr of progs) {
+/** Largest per-job parameter count of fit-adam.wgsl (3 workgroup arrays of MAX_JP floats); fit-adam-large.wgsl above. */
+export const ADAM_SMALL_MAX_PARAMS = 1024;
+
+/**
+ * Size class of a batch: non-chain programs size the private tape by the
+ * whole program, chain jobs only by their largest link.
+ */
+export function sizeClassFor(progs: CompiledProgram[], chains: (ChainLayout | null)[] = []): SizeClass {
+  let s = 1, f = 1, p = 1, l = 1, ap = 1;
+  progs.forEach((pr, k) => {
+    ap = Math.max(ap, pr.param.size);
+    const ch = chains[k];
+    if (ch) {
+      s = Math.max(s, ch.maxSlots);
+      f = Math.max(f, ch.maxFrames);
+      p = Math.max(p, CHAIN_LINK_PARAMS);
+      l = Math.max(l, ch.links.length);
+      return;
+    }
     s = Math.max(s, pr.slotCount);
     f = Math.max(f, pr.frameCount);
     p = Math.max(p, pr.param.size);
-  }
-  return { slots: pow2(s, 8), frames: pow2(f, 4), params: pow2(p, 8) };
+  });
+  return { slots: pow2(s, 8), frames: pow2(f, 4), params: pow2(p, 8), links: pow2(l, 32), adamParams: pow2(ap, 8) };
 }
 
 /** Substitute the size-class constants into the shader sources. */
@@ -138,11 +161,112 @@ export function specializeEvalShader(src: string, c: SizeClass): string {
   return src
     .replace(/const MAX_SLOTS: u32 = \d+u;/, `const MAX_SLOTS: u32 = ${c.slots}u;`)
     .replace(/const MAX_FRAMES: u32 = \d+u;/, `const MAX_FRAMES: u32 = ${c.frames}u;`)
-    .replace(/const MAX_P: u32 = \d+u;/, `const MAX_P: u32 = ${c.params}u;`);
+    .replace(/const MAX_P: u32 = \d+u;/, `const MAX_P: u32 = ${c.params}u;`)
+    .replace(/const MAX_LINKS: u32 = \d+u;/, `const MAX_LINKS: u32 = ${c.links}u;`);
 }
 
+/** fit-adam.wgsl: MAX_JP = the class's parameter count (fit-adam-large.wgsl has no size constant). */
 export function specializeAdamShader(src: string, c: SizeClass): string {
-  return src.replace(/const MAX_JP: u32 = \d+u;/, `const MAX_JP: u32 = ${c.params}u;`);
+  return src.replace(/const MAX_JP: u32 = \d+u;/, `const MAX_JP: u32 = ${c.adamParams}u;`);
+}
+
+/** Longest chain the GPU chain mode takes (workgroup bounding-sphere array, 4 KB). */
+export const CHAIN_MAX_LINKS = 256;
+/** Private gradient entries per link in chain mode (link parameters + the op's k must fit, see LRS in fit-eval.wgsl). */
+export const CHAIN_LINK_PARAMS = 16;
+/** Default: programs with at least this many chain links use chain mode (above the old UI cap of 32, so every budget the interpreter served before keeps that path). */
+export const CHAIN_MIN_LINKS = 33;
+
+export interface ChainLinkLayout {
+  /** The link's own program (local slots / frames / parameter indices from 0) */
+  prog: CompiledProgram;
+  /** First raw parameter of the link in the job's vector, and the count */
+  pStart: number;
+  pCount: number;
+  /** Opcode joining the link to the chain so far (0 for the first link) */
+  op: number;
+  /** Raw index of the op's blend width k (smooth ops), else -1 */
+  kIndex: number;
+}
+
+export interface ChainLayout {
+  links: ChainLinkLayout[];
+  maxSlots: number;
+  maxFrames: number;
+}
+
+const BINARY_OPS: Record<string, number> = {
+  union: Op.UNION, intersect: Op.INTERSECT, subtract: Op.SUBTRACT, smoothUnion: Op.SMOOTH_UNION, smoothSubtract: Op.SMOOTH_SUBTRACT,
+};
+
+/** Raw parameters of a subtree (pre-order layout, see params.ts). */
+function subtreeSize(n: SdfNode): number {
+  let s = nodeLayout(n).reduce((a, e) => a + e.size, 0);
+  for (const c of children(n)) s += subtreeSize(c);
+  return s;
+}
+
+/**
+ * Left-deep chain layout of a parameterization for the GPU chain mode, or
+ * null if the tree is not a left-deep chain of single links (every right
+ * child free of binary ops) or a link has more than CHAIN_LINK_PARAMS - 1
+ * parameters.
+ */
+export function chainLayout(param: Parameterization): ChainLayout | null {
+  const spine: SdfNode[] = [];
+  let n = param.template;
+  while (n.type in BINARY_OPS) {
+    const b = (n as { b: SdfNode }).b;
+    if (b.type in BINARY_OPS) return null;
+    spine.push(n);
+    n = (n as { a: SdfNode }).a;
+  }
+  // pre-order: the spine's own parameters (smooth k) top-down, then link 0, then the right children bottom-up
+  let off = 0;
+  const kOf = new Map<SdfNode, number>();
+  for (const op of spine) {
+    const own = nodeLayout(op).reduce((a, e) => a + e.size, 0);
+    kOf.set(op, own ? off : -1);
+    off += own;
+  }
+  const nodes: { node: SdfNode; op: number; kIndex: number }[] = [{ node: n, op: 0, kIndex: -1 }];
+  for (let i = spine.length - 1; i >= 0; i--) {
+    const op = spine[i] as { type: string; b: SdfNode };
+    nodes.push({ node: op.b, op: BINARY_OPS[op.type], kIndex: kOf.get(spine[i])! });
+  }
+  const links: ChainLinkLayout[] = [];
+  let maxSlots = 1, maxFrames = 1;
+  for (const { node, op, kIndex } of nodes) {
+    const pCount = subtreeSize(node);
+    if (pCount + 1 > CHAIN_LINK_PARAMS) return null;
+    const prog = compileProgram({ template: node, size: pCount, specs: [] });
+    maxSlots = Math.max(maxSlots, prog.slotCount);
+    maxFrames = Math.max(maxFrames, prog.frameCount);
+    links.push({ prog, pStart: off, pCount, op, kIndex });
+    off += pCount;
+  }
+  if (off !== param.size) throw new Error(`chainLayout: parameter count ${off} != ${param.size}`);
+  return { links, maxSlots, maxFrames };
+}
+
+/**
+ * Chain-mode code of one job: the link table (2 vec4u per link, see
+ * fit-eval.wgsl) followed by each link's instructions. `base` is the job's
+ * first instruction index in the batch code buffer (link code offsets are
+ * absolute).
+ */
+export function packChainProgram(ch: ChainLayout, base: number): Uint32Array {
+  const n = ch.links.length;
+  const codeLen = ch.links.reduce((s, l) => s + l.prog.code.length, 0);
+  const out = new Uint32Array((n + codeLen) * INSTRUCTION_WORDS);
+  let at = base + n;
+  ch.links.forEach((l, j) => {
+    const flags = l.op | (l.prog.slotCount << 8) | (l.prog.frameCount << 16);
+    out.set([at, l.prog.code.length, l.prog.root, l.pStart, l.pCount, flags, l.kIndex < 0 ? U32_MAX : l.kIndex, 0], j * INSTRUCTION_WORDS);
+    out.set(packInstructions(l.prog), (at - base) * INSTRUCTION_WORDS);
+    at += l.prog.code.length;
+  });
+  return out;
 }
 
 /** Samples per thread so that the batch launches about `targetThreads` threads (power of two, 1..64). */
@@ -185,6 +309,8 @@ export interface JobLayout {
   outerOff?: number;
   outerSign?: number;
   outerK?: number;
+  /** Chain mode: number of links (code starts with the link table), 0 = interpreter mode */
+  chainCount?: number;
 }
 
 /** One Job struct. */
@@ -206,6 +332,7 @@ export function packJob(l: JobLayout, s: JobSettings, out = new ArrayBuffer(JOB_
   f[JOB.b1] = s.beta1; f[JOB.b2] = s.beta2; f[JOB.eps] = s.eps; f[JOB.tol] = s.tolerance;
   u[JOB.outerMode] = l.outerMode ?? 0; u[JOB.outerOff] = l.outerOff ?? 0;
   f[JOB.outerSign] = l.outerSign ?? 1; f[JOB.outerK] = l.outerK ?? 1;
+  u[JOB.chainCount] = l.chainCount ?? 0;
   return out;
 }
 

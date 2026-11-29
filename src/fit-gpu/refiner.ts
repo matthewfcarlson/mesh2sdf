@@ -15,16 +15,17 @@
 
 import evalShaderSrc from '../shaders/fit-eval.wgsl?raw';
 import adamShaderSrc from '../shaders/fit-adam.wgsl?raw';
+import adamLargeShaderSrc from '../shaders/fit-adam-large.wgsl?raw';
 import { compileProgram, type CompiledProgram, type LossAsymmetry } from '../fit/program';
 import { decode, normalizeRaw, parameterize, type Parameterization } from '../fit/params';
 import { stepScaleFor, type RefineOptions, type RefineResult } from '../fit/optimize';
 import { makeRng, type SampleSet } from '../fit/samples';
 import type { SdfNode } from '../rpn/tree';
 import {
-  FLT_BIG, GPU_WG, INSTRUCTION_WORDS, JOB_WORDS, JSTATE_WORDS, OUTER_MODE, PSTATE_WORDS,
-  packInstructions, packJob, packJobState, packParamInfo, packParamState, packSamples,
+  ADAM_SMALL_MAX_PARAMS, CHAIN_MAX_LINKS, CHAIN_MIN_LINKS, FLT_BIG, GPU_WG, INSTRUCTION_WORDS, JOB_WORDS, JSTATE_WORDS, OUTER_MODE, PSTATE_WORDS,
+  chainLayout, packChainProgram, packInstructions, packJob, packJobState, packParamInfo, packParamState, packSamples,
   samplesPerThread, sizeClassFor, specializeAdamShader, specializeEvalShader, unpackJobState,
-  type JobSettings, type SizeClass,
+  type ChainLayout, type JobSettings, type SizeClass,
 } from './pack';
 
 type SampleData = Pick<SampleSet, 'x' | 'y' | 'z' | 'ref' | 'weight'>;
@@ -97,6 +98,12 @@ export interface GpuBatchOptions extends GpuJobOptions {
   batchAbort?: { iteration: number; decide: (losses: Float64Array) => boolean[] };
   /** Approximate thread count per dispatch used to pick samples per thread; default 65536 */
   targetThreads?: number;
+  /**
+   * Left-deep chain programs with at least this many links run in chain mode
+   * (fit-eval.wgsl: per-link tape, bounding-sphere culling, streaming
+   * backward); default CHAIN_MIN_LINKS; Infinity disables.
+   */
+  chainMinLinks?: number;
 }
 
 export interface GpuJobResult {
@@ -179,11 +186,12 @@ export class GpuRefiner {
   }
 
   private getPipelines(c: SizeClass): Pipelines {
-    const key = `${c.slots}/${c.frames}/${c.params}`;
+    const key = `${c.slots}/${c.frames}/${c.params}/${c.links}/${c.adamParams}`;
     let p = this.pipelines.get(key);
     if (p) return p;
     const evalModule = this.device.createShaderModule({ code: specializeEvalShader(evalShaderSrc, c), label: `fit-eval ${key}` });
-    const adamModule = this.device.createShaderModule({ code: specializeAdamShader(adamShaderSrc, c), label: `fit-adam ${key}` });
+    const adamSrc = c.adamParams > ADAM_SMALL_MAX_PARAMS ? adamLargeShaderSrc : adamShaderSrc;
+    const adamModule = this.device.createShaderModule({ code: specializeAdamShader(adamSrc, c), label: `fit-adam ${key}` });
     p = {
       grad: this.device.createComputePipeline({ layout: 'auto', compute: { module: evalModule, entryPoint: 'grad_main' } }),
       forward: this.device.createComputePipeline({ layout: 'auto', compute: { module: evalModule, entryPoint: 'forward_main' } }),
@@ -215,13 +223,27 @@ export class GpuRefiner {
   private prepare(jobs: GpuJob[], samples: GpuSamples, opts: GpuBatchOptions, normalize: boolean): Batch {
     if (!jobs.length) throw new Error('GpuRefiner: empty batch');
     const progs = jobs.map((j) => compileProgram(j.param));
-    const cls = sizeClassFor(progs);
+    const minLinks = opts.chainMinLinks ?? CHAIN_MIN_LINKS;
+    const chainCache = new Map<Parameterization, ChainLayout | null>();
+    const chains = jobs.map((j) => {
+      if (!Number.isFinite(minLinks)) return null;
+      if (!chainCache.has(j.param)) {
+        const ch = chainLayout(j.param);
+        chainCache.set(j.param, ch && ch.links.length >= minLinks && ch.links.length <= CHAIN_MAX_LINKS ? ch : null);
+      }
+      return chainCache.get(j.param)!;
+    });
+    const cls = sizeClassFor(progs, chains);
     const pipes = this.getPipelines(cls);
     const J = jobs.length;
     const maxSamples = Math.max(...jobs.map((j) => samples.sets[j.samples ?? 0].count));
     const spt = samplesPerThread(maxSamples, J, opts.targetThreads);
 
-    const codeWords = progs.reduce((s, p) => s + p.code.length * INSTRUCTION_WORDS, 0);
+    const codeLenOf = (k: number) => {
+      const ch = chains[k];
+      return ch ? ch.links.length + ch.links.reduce((a, l) => a + l.prog.code.length, 0) : progs[k].code.length;
+    };
+    const codeWords = progs.reduce((s, _p, k) => s + codeLenOf(k) * INSTRUCTION_WORDS, 0);
     const totalParams = progs.reduce((s, p) => s + p.param.size, 0);
     const code = new Uint32Array(Math.max(8, codeWords));
     const jobBuf = new ArrayBuffer(J * JOB_WORDS * 4);
@@ -249,7 +271,8 @@ export class GpuRefiner {
       const raw = Float64Array.from(job.raw);
       if (raw.length !== prog.param.size) throw new Error(`GpuRefiner: job ${k} raw length ${raw.length} != ${prog.param.size}`);
       if (normalize) normalizeRaw(prog.param, raw);
-      code.set(packInstructions(prog), codeOff * INSTRUCTION_WORDS);
+      const ch = chains[k];
+      code.set(ch ? packChainProgram(ch, codeOff) : packInstructions(prog), codeOff * INSTRUCTION_WORDS);
       pstate.set(packParamState(prog.param, raw, stepScaleFor(prog.param, o.lengthScale)), pOff * PSTATE_WORDS);
       pinfo.set(packParamInfo(prog.param, o.mask), pOff);
       const wgCount = Math.max(1, Math.ceil(set.count / (GPU_WG * spt)));
@@ -263,13 +286,14 @@ export class GpuRefiner {
         ? { outerMode: OUTER_MODE.clamp, outerOff: outerOffset(ou.lo, ou.hi, set.count), outerSign: ou.sign }
         : { outerMode: OUTER_MODE[ou.mode], outerOff: outerOffset(ou.base, null, set.count), outerK: ou.k };
       packJob({
-        codeOff, codeLen: prog.code.length, paramOff: pOff, paramCount: prog.param.size, root: prog.root,
-        slotCount: prog.slotCount, frameCount: prog.frameCount, partialOff, wgCount, spt,
+        codeOff, codeLen: ch ? ch.links.length : prog.code.length, paramOff: pOff, paramCount: prog.param.size, root: ch ? 0 : prog.root,
+        slotCount: ch ? ch.maxSlots : prog.slotCount, frameCount: ch ? ch.maxFrames : prog.frameCount, partialOff, wgCount, spt,
         sampleOff: set.offset, sampleCount: set.count, outOff, histOff: hOff, invW: set.invW, ...outerFields,
+        chainCount: ch ? ch.links.length : 0,
       }, settings, jobBuf, k * JOB_WORDS * 4);
       packJobState(jstate, k * JSTATE_WORDS * 4);
       paramOff.push(pOff); histOff.push(hOff); iters.push(o.iterations);
-      codeOff += prog.code.length;
+      codeOff += codeLenOf(k);
       pOff += prog.param.size;
       partialOff += wgCount * (prog.param.size + 1);
       outOff += set.count;
@@ -332,8 +356,8 @@ export class GpuRefiner {
   }
 
   /** Distances of every job at every sample of its set (forward pass only). */
-  async evaluate(jobs: GpuJob[], samples: GpuSamples): Promise<Float32Array[]> {
-    const b = this.prepare(jobs, samples, {}, false);
+  async evaluate(jobs: GpuJob[], samples: GpuSamples, opts: GpuBatchOptions = {}): Promise<Float32Array[]> {
+    const b = this.prepare(jobs, samples, opts, false);
     const counts = jobs.map((j) => samples.sets[j.samples ?? 0].count);
     const total = counts.reduce((s, c) => s + c, 0);
     const dist = this.empty(total * 4);
@@ -373,8 +397,8 @@ export class GpuRefiner {
    * Weighted loss and its gradient w.r.t. the raw vector of every job (same
    * definition as BatchEvaluator.lossAndGrad with the job's asymmetry).
    */
-  async lossAndGrad(jobs: GpuJob[], samples: GpuSamples): Promise<{ loss: number; grad: Float32Array }[]> {
-    const b = this.prepare(jobs, samples, {}, false);
+  async lossAndGrad(jobs: GpuJob[], samples: GpuSamples, opts: GpuBatchOptions = {}): Promise<{ loss: number; grad: Float32Array }[]> {
+    const b = this.prepare(jobs, samples, opts, false);
     try {
       const enc = this.device.createCommandEncoder();
       const pass = enc.beginComputePass();

@@ -49,11 +49,22 @@ export interface GpuFitResult extends FitResult {
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
-/** Sample sets uploaded once and shared by every batch (re-uploaded when a new set appears). */
+/**
+ * Sample sets uploaded once and shared by batches. When a batch needs a set
+ * that is not resident, only the sets of that batch are uploaded (local
+ * refines bring a new subset per job, which must not pile up).
+ */
 class SampleRegistry {
   private sets: SampleSet[] = [];
   private gpu: GpuSamples | null = null;
   constructor(private refiner: GpuRefiner) {}
+  /** Make every set of a batch resident (call before index()). */
+  require(needed: SampleSet[]) {
+    if (needed.every((s) => this.sets.includes(s))) return;
+    this.gpu?.destroy();
+    this.gpu = null;
+    this.sets = [...new Set(needed)];
+  }
   index(s: SampleSet): number {
     let i = this.sets.indexOf(s);
     if (i < 0) {
@@ -85,6 +96,7 @@ async function runBatchGpu(refiner: GpuRefiner, reg: SampleRegistry, req: BatchR
   const flat: { job: FitJob; group: number }[] = [];
   req.forEach((g, gi) => g.jobs.forEach((job) => flat.push({ job, group: gi })));
   if (!flat.length) return { reply: req.map(() => []), jobs: 0 };
+  reg.require(flat.map(({ job }) => job.samples));
   const items = flat.map(({ job }) => {
     const pr = job.kind === 'full' && job.start ? { param: job.start.param, raw: Float64Array.from(job.start.raw) } : parameterize(job.tree);
     return { ...pr, samples: reg.index(job.samples), outer: job.kind === 'frozen' ? job.outer?.() : undefined };

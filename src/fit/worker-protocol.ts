@@ -60,8 +60,12 @@ export interface ResolvedFitSettings {
 }
 
 export const DEFAULT_FIT_SETTINGS = { maxPrimitives: 12, targetVoxels: 0.1, maxFitResolution: 32, symmetry: 'auto', sampling: 'hybrid' } as const;
-/** Upper bound of the primitive budget (left-deep trees keep the stacks at 2 entries at any size). */
-export const MAX_FIT_PRIMITIVES = 32;
+/**
+ * Upper bound of the primitive budget (left-deep trees keep the stacks at 2
+ * entries at any size). Budgets above SCALE_AUTO_BUDGET (24) use the
+ * large-budget extension (FitOptions.scale, src/fit/greedy.ts).
+ */
+export const MAX_FIT_PRIMITIVES = 256;
 
 export function resolveFitSettings(s: FitSettings = {}): ResolvedFitSettings {
   const num = (v: number | undefined, d: number, min: number, max: number) =>

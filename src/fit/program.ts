@@ -210,10 +210,14 @@ export class BatchEvaluator {
     this.ew = new Float64Array(n);
   }
 
-  /** Distances at all points for raw parameters (returned array is reused). */
-  forward(raw: ArrayLike<number>): Float64Array {
+  /**
+   * Distances at all points for raw parameters (returned array is reused).
+   * `count` < n evaluates only the first `count` points (callers that write
+   * gathered points into the arrays they constructed the evaluator with).
+   */
+  forward(raw: ArrayLike<number>, count = this.n): Float64Array {
     const nat = rawToNatural(this.prog.param, raw, this.nat);
-    const N = this.n;
+    const N = count;
     const { fx, fy, fz, vals } = this;
     for (const I of this.prog.code) {
       const p = I.p;
@@ -353,20 +357,21 @@ export class BatchEvaluator {
    * Must directly follow forward(raw) with the same `raw` (it reuses that
    * pass's values).
    */
-  vjp(raw: ArrayLike<number>, seed: ArrayLike<number>, grad: Float64Array): Float64Array {
-    for (const a of this.adj) a.fill(0);
+  vjp(raw: ArrayLike<number>, seed: ArrayLike<number>, grad: Float64Array, count = this.n): Float64Array {
+    const n = count;
+    for (const a of this.adj) a.fill(0, 0, n);
     for (let f = 1; f < this.prog.frameCount; f++) {
-      this.gx[f].fill(0); this.gy[f].fill(0); this.gz[f].fill(0);
+      this.gx[f].fill(0, 0, n); this.gy[f].fill(0, 0, n); this.gz[f].fill(0, 0, n);
     }
     const root = this.adj[this.prog.root];
-    for (let i = 0; i < this.n; i++) root[i] = seed[i];
-    this.backward();
+    for (let i = 0; i < n; i++) root[i] = seed[i];
+    this.backward(n);
     return naturalGradToRaw(this.prog.param, raw, this.nat, this.gNat, grad);
   }
 
   /** Reverse pass; requires forward() and seeded adjoint of the root slot. */
-  private backward(): void {
-    const N = this.n;
+  private backward(count: number): void {
+    const N = count;
     const { fx, fy, fz, gx, gy, gz, vals, adj } = this;
     const nat = this.nat;
     const g = this.gNat.fill(0);

@@ -772,3 +772,175 @@ Checked in real Chrome (Playwright, headless: false,
 - the 3D view renders each fit, and no console errors.
 The main-thread fallback was not exercised (Chrome has WebGPU in workers).
 It shares `runFitRequest`, which the Node unit test covers.
+
+
+### Status: scaling the fit to 100-300 primitives (`FitOptions.scale`, GPU chain mode)
+
+Before: the UI / worker capped the budget at 32, every accepted primitive
+triggered an all-parameter refine of the whole tree (O(n^2) total), the GPU
+backward pass kept a private tape the length of the whole program (about
+1.5k floats per thread at 32 primitives), and the extension stopped at the
+first round where none of its top fits passed.
+
+**What changed** (all behind `maxPrimitives > SCALE_AUTO_BUDGET = 24`, or
+`scale: true | {...}`; budgets <= 24 run exactly the old code, see below):
+
+1. **Culled chain evaluation, CPU** (`src/fit/chain-eval.ts`,
+   `ChainEvaluator`, used by `makeEvaluator` for left-deep chains of >= 12
+   links: objectives, scoring, dense eval, field eval). Each link's bounding
+   sphere (from its natural parameters; exact primitive SDFs are >= |p - c| - r)
+   decides per point whether the link can change the running value P
+   (UNION / SMOOTH_UNION: bound > P + k; SUBTRACT: bound > k - P); only the
+   points that pass are gathered and evaluated, one BatchEvaluator per link
+   shape. Bit-identical to BatchEvaluator (forward, loss, gradient; tested
+   on random chains of 40-120 links incl. smooth ops and intersect).
+   Speed-up on 12k random points: 2.2x at 12 links, 2.5x at 32, 3.5x at 64,
+   4.6x at 128 (hard; smooth 1.6x / 1.8x / 2.5x / 3.5x).
+2. **GPU chain mode** (`src/shaders/fit-eval.wgsl`, jobs with
+   `chainCount > 0`; `src/fit-gpu/pack.ts` `chainLayout` /
+   `packChainProgram`; used for left-deep chains of >= `CHAIN_MIN_LINKS` = 33
+   links, so every budget the old UI allowed keeps the interpreter path). No new opcode: the
+   job's code is a link table plus each link compiled on its own, so the
+   private tape (slots / frames / gradient) is one link long whatever the
+   chain length (MAX_P 16 in this mode). Each workgroup computes all link
+   bounding spheres into workgroup memory (<= 256 links) and skips culled
+   links in the forward. Backward is streaming: pass 1 (the forward) keeps
+   the last link z where dP/dP_prev = 0 and the sum of log a_i after it;
+   pass 2 re-runs the chain from z and gives each link's coefficient
+   b_j prod_{i>j} a_i (a hard chain has one nonzero owner; smooth blends keep
+   at most 16, the largest). Per-link gradients are reduced across the
+   workgroup in rounds over the links any thread touched (deterministic
+   order) into the workgroup's partials row. Adam for jobs above 1024
+   parameters runs `fit-adam-large.wgsl` (group per thread, no size-
+   dependent workgroup arrays).
+3. **Two phases.** A large budget first runs the small-budget extension
+   unchanged (global refine of every accepted fit, `extendGain` 0.003) up
+   to `scale.from` = 24 primitives or its first failure, so it starts from
+   what a budget-24 fit builds; then the local mode below. (Without this,
+   teapot at 128 stopped at 32 primitives with Chamfer 0.143 vox on seed 1,
+   no better than budget 24: local refines do not move the early, large
+   primitives enough.)
+4. **Local joint refinement + batched accepts** (`scaleAccept` in
+   `greedy.ts`). The frozen candidate fits are unchanged (one primitive
+   against per-sample clamp bounds / smooth base: O(samples) per job,
+   independent of n). The best fits are grouped into up to `batch` =
+   round(maxPrimitives / 32) spatially separated regions (bounding-sphere
+   gap > margin = 4 vox); each candidate is then refined together with the
+   `neighbours` nearest existing links (all other parameters masked) on the
+   samples it can affect (`pointsNear`: within |model| + margin of a free
+   link's sphere; `neighbours` 12, `localIterations` 200), re-scored exactly in f64 on all samples, and the best per
+   region is accepted; regions are merged when the merge beats the best
+   single one. A global refine (`polishIterations` 60) runs every
+   `polishEvery` = 16 added primitives and the usual smooth / polish stages
+   run at the end.
+5. **Proposals at scale**: more residual-peak seeds per op
+   (`seeds`, default max(24, 3 batch)); a lower acceptance threshold
+   (`extendGain` of the local mode default min(0.003, 0.0064 / maxPrimitives)); when no
+   region passes, the next-ranked fits are tried (3 rounds), then one global
+   refine and fresh proposals, before the extension stops. Mirror pairs
+   count as two primitives everywhere (room, gain per primitive, budget of a
+   merged accept).
+6. **UI / worker cap**: `MAX_FIT_PRIMITIVES` 256 (index.html input max 256).
+   Progress is one 'extend' event per accepted fit, so the event rate does
+   not grow with n.
+
+**Small budgets are unchanged.** `scale` is off for maxPrimitives <= 24, and
+`scripts/fit-baseline.ts` prints the same fingerprint as HEAD on the same
+host (mac1, Node 20; the last digits differ from the lines above, which were
+made on another machine: HEAD gives the same digits there).
+
+**Results, CPU backend** (the job queue's GPU slot was busy with another
+project for the whole run, see "GPU" below). 32^3 grid, default options
+(farWeight 0.1), 3 sampling seeds, mean (± sd over seeds); Chamfer /
+Hausdorff in 32^3 voxels and the mean normal angle from `evaluateFitDense`
+(128^3 dense evaluation), wRMS32 the full-grid weighted RMS (farWeight 1).
+Wall time on mac1 (M1 Max, shared, often loaded: ±30%).
+
+| mesh | budget | prims used | time s | wRMS32 | Chamfer | Hausdorff | normal deg |
+|---|---|---|---|---|---|---|---|
+| suzanne | 24 (old path) | 24 | 68 | 0.217 | 0.161±0.004 | 1.02±0.05 | 24.3 |
+| suzanne | 32 | 32 | 89 | 0.201 | 0.142±0.008 | 1.07±0.09 | 23.5 |
+| suzanne | 64 | 64 | 190 | 0.168 | 0.117±0.009 | 0.82±0.04 | 22.3 |
+| suzanne | 128 | 117 | 275 | 0.150 | 0.111±0.008 | 0.85±0.04 | 21.8 |
+| suzanne | 256 (1 seed) | 175 | 431 | 0.135 | 0.094 | 0.78 | 20.2 |
+| teapot | 24 (old path) | 15 | 37 | 0.253 | 0.143±0.013 | 0.94±0.13 | 16.0 |
+| teapot | 32 | 27 | 53 | 0.234 | 0.120±0.012 | 0.97±0.14 | 14.3 |
+| teapot | 64 | 40 | 66 | 0.189 | 0.102±0.014 | 0.93±0.12 | 14.0 |
+| teapot | 128 | 63 | 93 | 0.193 | 0.114±0.030 | 0.94±0.16 | 14.5 |
+| bunny | 24 (old path) | 24 | 92 | 0.314 | 0.171±0.009 | 1.63±0.01 | 17.5 |
+| bunny | 32 | 32 | 117 | 0.258 | 0.144±0.004 | 1.63±0.01 | 15.9 |
+| bunny | 64 | 64 | 201 | 0.205 | 0.111±0.002 | 1.64±0.01 | 14.2 |
+| bunny | 128 | 128 | 312 | 0.152 | 0.091±0.002 | 1.64±0.01 | 12.9 |
+| bunny | 256 (1 seed) | 126 | 401 | 0.144 | 0.096 | 1.65 | 13.3 |
+
+(32 = scale mode with `from` 24, i.e. 8 local primitives on top of the
+budget-24 result.) Error falls with the budget on suzanne and bunny
+(Chamfer -31% / -47% from 24 to 128, normal angle -2.5 / -4.6 deg).
+Bunny's Hausdorff is pinned at 1.63 by one thin feature at every budget.
+Teapot runs dry: the extension stops at 40-100 primitives (nothing gains
+the threshold) and 128 is within the seed noise of 64.
+
+**Time vs primitive count** (CPU, seconds per added primitive in the local
+mode, from the progress curve; both extension modes, hard chain and
+smooth, run one after the other on the CPU): 0.5-1.5 s per primitive,
+flat in n (suzanne / bunny 128: 0.5-0.9 s in the hard chain, 0.8-1.6 s in
+smooth mode), against about 2-3 s per accepted primitive of the old path
+at 24 (a full refine each, growing with n). Total time is search (12-30 s) + linear extension +
+final smooth / polish (5-20 s): 24 -> 64 -> 128 is 68 -> 190 -> 275 s on
+suzanne and 92 -> 201 -> 312 s on bunny. The global polish every 16
+primitives is the only O(n) per-step part (O(n^2 / 16) total, a few
+percent at 128).
+
+**Sweeps behind the defaults** (CPU, budget 64, suzanne + bunny (+ teapot),
+3 seeds, Chamfer):
+
+| variant | suzanne | bunny | teapot |
+|---|---|---|---|
+| first version, before the retry (6 seeds, gain 0.0011, 6 neighbours x 100 it., stop at first failed round) | 0.124 | 0.137 (46 prims) | - |
+| + retry next fits / polish before stopping | 0.122 | 0.131 (51) | - |
+| 12 seeds (no retry) | 0.122 | 0.125 (56) | - |
+| 12 seeds, gain 0.0004 (no retry) | 0.116 | 0.121 (64) | - |
+| 24 seeds, gain 0.0004 | 0.116 | 0.111 | 0.107 (32) |
+| 48 seeds, gain 0.0004 | 0.116 | 0.113 | 0.107 (32) |
+| 24 seeds, gain 0.0001 | 0.120 | 0.111 | 0.101 (46) |
+| 24 seeds, gain 0.0004, 12 neighbours x 200 it. | 0.116 | 0.110 | 0.106 (37) |
+| + two phases (from 24), gain 0.0064 / n (final) | 0.117 | 0.111 | 0.102 (40) |
+
+More proposals and a lower threshold mattered most (the extension was
+stopping early, not running out of budget). Not kept / no effect: batch 1
+(no batched accepts; same quality, about the same time on the CPU, where
+the batch does not parallelise), a polish every 8 primitives with 150
+iterations (0.120 vs 0.116 on one seed), more than 24 seeds (the peak list
+is exhausted before), and running only the smooth extension mode (it
+stopped at 45 primitives on suzanne 64 where the hard chain went on).
+
+**GPU.** The GPU chain mode is the previous agent's work and is unit-tested
+for packing only (`tests/fit-gpu-pack.test.ts`). Its parity suite
+(`tests/gpu/fit-chain.gpu.test.ts`: forward / loss / gradient vs
+BatchEvaluator for chains of 16-200 links in every loss shape, chain vs
+interpreter mode, Adam on a 48-link chain, large-job Adam step for step),
+`scripts/bench-chain-gpu.ts` (chain vs interpreter refine time per chain
+length) and the GPU scaling runs of `scripts/fit-scale-bench.ts` (32^3
+budgets 24 / 32 / 64 / 128, 3 seeds; 48^3 budgets 24 / 64 / 128) were
+queued on mac2 but had not started when this was written: mac2's single
+GPU slot was taken by another project's jobs for 4+ hours. Until those
+pass, chain mode only starts at 33 links (`CHAIN_MIN_LINKS`), so every
+budget up to the old cap of 32 runs the GPU code that was tested before.
+The CPU and GPU drivers share the fit generator, so the quality table
+above should carry over (GPU losses are f32 sums, re-scored in f64);
+the GPU time per primitive is not measured yet.
+
+**Limits / not done.**
+- Item 5 (new primitive kinds: ellipsoid, rounded box, capsule): not tried.
+  It needs a new opcode in the tree, encoder, CPU and GPU evaluators,
+  parity tests and the render / codegen side, and should only go in if it
+  beats more spheres / boxes at equal count. Nothing was changed there.
+- Residuals are not maintained incrementally: each round still evaluates
+  the whole tree on the proposal grid and the search samples. With culling
+  this costs O(n) cheap sphere tests per point (a few percent of a round
+  at 128).
+- The frozen candidate fits still run on all search samples (O(samples)
+  per candidate, independent of n); only the local joint refines use
+  local samples.
+- Teapot stops early: the residual is thin (spout, handle, lid seam), and
+  peak proposals there gain less than the threshold.

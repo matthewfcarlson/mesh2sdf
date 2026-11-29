@@ -47,7 +47,7 @@ struct Job {
   neg: f32, pos: f32, clampV: f32, signMis: f32,
   invW: f32, lr0: f32, lrEnd: f32, b1: f32,
   b2: f32, eps: f32, tol: f32, outerMode: u32,
-  outerOff: u32, outerSign: f32, outerK: f32, pad4: f32,
+  outerOff: u32, outerSign: f32, outerK: f32, chainCount: u32,
 }
 
 // Per global parameter (8 x f32)
@@ -81,12 +81,13 @@ fn nat(po: u32, i: u32) -> f32 {
   return pstate[po + i].nat;
 }
 
-fn forward(job: Job, pos: vec3f) -> f32 {
+// Runs instructions [codeOff, codeOff + codeLen) at point pos (parameters at
+// pstate[po + p]) and returns slot `root`; leaves the tape in vals / fp.
+fn forwardCode(codeOff: u32, codeLen: u32, po: u32, root: u32, pos: vec3f) -> f32 {
   fp[0] = pos;
-  let po = job.paramOff;
-  for (var c = 0u; c < job.codeLen; c++) {
-    let i0 = code[2u * (job.codeOff + c)];
-    let i1 = code[2u * (job.codeOff + c) + 1u];
+  for (var c = 0u; c < codeLen; c++) {
+    let i0 = code[2u * (codeOff + c)];
+    let i1 = code[2u * (codeOff + c) + 1u];
     let op = i0.x; let p = i0.y; let f = i0.z; let cf = i0.w;
     let o = i1.x; let ia = i1.y; let ib = i1.z;
     switch op {
@@ -148,7 +149,12 @@ fn forward(job: Job, pos: vec3f) -> f32 {
       default: {}
     }
   }
-  return vals[job.root];
+  return vals[root];
+}
+
+fn forward(job: Job, pos: vec3f) -> f32 {
+  if (job.chainCount > 0u) { return chainForward(job, pos); }
+  return forwardCode(job.codeOff, job.codeLen, job.paramOff, job.root, pos);
 }
 
 // Frozen outer (src/fit/chain.ts frozenObjective / appendedObjective): final
@@ -178,12 +184,11 @@ fn sgn(x: f32) -> f32 {
 
 // Reverse pass; requires forward() for the same point and adj[root] seeded.
 // Accumulates dLoss/d(natural parameter) into g.
-fn backward(job: Job) {
-  let po = job.paramOff;
-  for (var cc = job.codeLen; cc > 0u; cc--) {
+fn backwardCode(codeOff: u32, codeLen: u32, po: u32) {
+  for (var cc = codeLen; cc > 0u; cc--) {
     let c = cc - 1u;
-    let i0 = code[2u * (job.codeOff + c)];
-    let i1 = code[2u * (job.codeOff + c) + 1u];
+    let i0 = code[2u * (codeOff + c)];
+    let i1 = code[2u * (codeOff + c) + 1u];
     let op = i0.x; let p = i0.y; let f = i0.z; let cf = i0.w;
     let o = i1.x; let ia = i1.y; let ib = i1.z;
     switch op {
@@ -350,10 +355,321 @@ fn backward(job: Job) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Chain mode (job.chainCount > 0): the program is a left-deep chain
+// op_n(... op_1(L_0, L_1) ..., L_n) of links L_j (a primitive under its
+// transforms), op in {UNION, INTERSECT, SUBTRACT, SMOOTH_UNION,
+// SMOOTH_SUBTRACT}. code[job.codeOff + j] (2 vec4u) is link j's entry:
+//   e0 = (code offset, code length, root slot, first parameter)
+//   e1 = (parameter count, op | slots << 8 | frames << 16, k parameter or NONE, 0)
+// and each link's code is compiled on its own (local slots, frames and
+// parameter indices), so the private tape is one link long whatever the
+// chain length.
+//
+// Culling (exact): each workgroup first computes every link's bounding sphere
+// (centre, radius) from the current parameters (wSph). An exact primitive SDF
+// is >= |p - c| - r, so a UNION / SMOOTH_UNION link whose bound exceeds the
+// running value P + k cannot change P (and has zero gradient), likewise a
+// SUBTRACT / SMOOTH_SUBTRACT link whose bound exceeds k - P: such links are
+// skipped without evaluating them.
+//
+// Backward (streaming, no tape over links): with a_i = dP_i/dP_{i-1},
+// b_j = dP_j/dv_j and kd_j = dP_j/dk_j, dF/dv_j = b_j * prod_{i>j} a_i.
+// Pass 1 (the forward) records the last link z with a_z = 0 (where the chain
+// value stopped depending on the earlier links) and LS = sum_{i>z} log a_i;
+// pass 2 re-runs the chain from link z and gets each link's coefficient as
+// b_j exp(LS - sum_{z<i<=j} log a_i). A hard chain has a single nonzero
+// coefficient (the owner link); smooth blends a few (at most CMAX are kept,
+// the largest). Gradients are then reduced per link across the workgroup in
+// rounds over the links any thread touched (deterministic order) and added
+// to this workgroup's partials row, which it owns: no per-thread gradient
+// array over all parameters.
+
+const NONE: u32 = 0xffffffffu;
+const MAX_LINKS: u32 = 32u;
+const MASK_WORDS: u32 = MAX_LINKS / 32u;
+const CMAX: u32 = 16u;
+const LRS: u32 = 16u; // red row stride in chain rounds (> parameters per link)
+const BIG: f32 = 3.0e38;
+
+var<workgroup> wSph: array<vec4f, MAX_LINKS>;
+var<workgroup> wMask: array<atomic<u32>, MASK_WORDS>;
+var<workgroup> wNext: u32;
+
+var<private> bo: array<vec3f, MAX_FRAMES>;
+var<private> bq: array<vec4f, MAX_FRAMES>;
+var<private> bs: array<f32, MAX_FRAMES>;
+var<private> cj: array<u32, CMAX>;
+var<private> cv: array<f32, CMAX>;
+var<private> ck: array<f32, CMAX>;
+var<private> cn: u32;
+// pass-1 state: last link z with a_z = 0, chain value / b / kd after it, sum of log a after it
+var<private> zLink: u32;
+var<private> zVal: f32;
+var<private> zB: f32;
+var<private> zK: f32;
+var<private> zLS: f32;
+
+fn qrot(q: vec4f, v: vec3f) -> vec3f {
+  let t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+fn qmul(a: vec4f, b: vec4f) -> vec4f {
+  return vec4f(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// World bounding sphere of link j (radius BIG: unbounded, never culled).
+fn linkBound(job: Job, j: u32) -> vec4f {
+  let e0 = code[2u * (job.codeOff + j)];
+  let po = job.paramOff + e0.w;
+  bo[0] = vec3f(0.0);
+  bq[0] = vec4f(0.0, 0.0, 0.0, 1.0);
+  bs[0] = 1.0;
+  var prims = 0u;
+  var sph = vec4f(0.0, 0.0, 0.0, BIG);
+  for (var c = 0u; c < e0.y; c++) {
+    let i0 = code[2u * (e0.x + c)];
+    let op = i0.x; let p = i0.y; let f = i0.z; let cf = i0.w;
+    switch op {
+      case OP_TRANSLATE: {
+        bo[cf] = bo[f] + bs[f] * qrot(bq[f], vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u)));
+        bq[cf] = bq[f]; bs[cf] = bs[f];
+      }
+      case OP_ROTATE: {
+        bo[cf] = bo[f]; bs[cf] = bs[f];
+        bq[cf] = qmul(bq[f], vec4f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u), nat(po, p + 3u)));
+      }
+      case OP_SCALE: {
+        bo[cf] = bo[f]; bq[cf] = bq[f]; bs[cf] = bs[f] * nat(po, p);
+      }
+      case OP_SPHERE: { prims++; sph = vec4f(bo[f], bs[f] * nat(po, p)); }
+      case OP_BOX: { prims++; sph = vec4f(bo[f], bs[f] * length(vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u)))); }
+      case OP_CYLINDER: { prims++; sph = vec4f(bo[f], bs[f] * length(vec2f(nat(po, p), nat(po, p + 1u)))); }
+      case OP_TORUS: { prims++; sph = vec4f(bo[f], bs[f] * (nat(po, p) + nat(po, p + 1u))); }
+      case OP_PLANE: { prims += 2u; }
+      default: {}
+    }
+  }
+  if (prims != 1u) { return vec4f(0.0, 0.0, 0.0, BIG); }
+  return sph;
+}
+
+// True if the link with bounding sphere sph cannot change the running value P.
+fn culled(op: u32, P: f32, k: f32, pos: vec3f, sph: vec4f) -> bool {
+  let lb = length(pos - sph.xyz) - sph.w;
+  // f32 slack: lb and the link's own value are rounded differently
+  let eps = 1e-5 * (abs(pos.x) + abs(pos.y) + abs(pos.z) + abs(P) + sph.w + 1.0);
+  if (op == OP_UNION || op == OP_SMOOTH_UNION) { return lb > P + k + eps; }
+  if (op == OP_SUBTRACT || op == OP_SMOOTH_SUBTRACT) { return lb > k - P + eps; }
+  return false;
+}
+
+// One chain op on (A = running value, B = link value): (value, dA, dB, dk),
+// same formulas and tie-breaking as BatchEvaluator (src/fit/program.ts).
+fn applyOp(op: u32, A: f32, B: f32, k: f32) -> vec4f {
+  switch op {
+    case OP_UNION: { if (A < B) { return vec4f(A, 1.0, 0.0, 0.0); } return vec4f(B, 0.0, 1.0, 0.0); }
+    case OP_INTERSECT: { if (A > B) { return vec4f(A, 1.0, 0.0, 0.0); } return vec4f(B, 0.0, 1.0, 0.0); }
+    case OP_SUBTRACT: { if (A > -B) { return vec4f(A, 1.0, 0.0, 0.0); } return vec4f(-B, 0.0, -1.0, 0.0); }
+    case OP_SMOOTH_UNION: {
+      let delta = A - B; let ad = abs(delta);
+      let aMin = A < B;
+      let m = select(B, A, aMin);
+      if (ad >= k) { return vec4f(m, select(0.0, 1.0, aMin), select(1.0, 0.0, aMin), 0.0); }
+      let h = 1.0 - ad / k; let s = sgn(delta);
+      let hv = max(k - ad, 0.0) / k;
+      return vec4f(m - hv * hv * k * 0.25, select(0.0, 1.0, aMin) + h * s * 0.5, select(1.0, 0.0, aMin) - h * s * 0.5,
+        -(h * ad) / (2.0 * k) - h * h * 0.25);
+    }
+    case OP_SMOOTH_SUBTRACT: {
+      let sum = A + B; let ad = abs(sum);
+      let aMax = A > -B;
+      let m = select(-B, A, aMax);
+      if (ad >= k) { return vec4f(m, select(0.0, 1.0, aMax), select(-1.0, 0.0, aMax), 0.0); }
+      let h = 1.0 - ad / k; let s = sgn(sum);
+      let hv = max(k - ad, 0.0) / k;
+      return vec4f(m + hv * hv * k * 0.25, select(0.0, 1.0, aMax) - h * s * 0.5, select(-1.0, 0.0, aMax) - h * s * 0.5,
+        (h * ad) / (2.0 * k) + h * h * 0.25);
+    }
+    default: { return vec4f(A, 1.0, 0.0, 0.0); }
+  }
+}
+
+fn linkValue(job: Job, j: u32, pos: vec3f) -> f32 {
+  let e0 = code[2u * (job.codeOff + j)];
+  return forwardCode(e0.x, e0.y, job.paramOff + e0.w, e0.z, pos);
+}
+
+fn linkK(job: Job, e1: vec4u) -> f32 {
+  if (e1.z == NONE) { return 0.0; }
+  return nat(job.paramOff, e1.z);
+}
+
+// Chain value at pos (needs wSph); also records the pass-1 state for chainPass2.
+fn chainForward(job: Job, pos: vec3f) -> f32 {
+  var P = linkValue(job, 0u, pos);
+  zLink = 0u; zVal = P; zB = 1.0; zK = 0.0; zLS = 0.0;
+  for (var j = 1u; j < job.chainCount; j++) {
+    let e1 = code[2u * (job.codeOff + j) + 1u];
+    let op = e1.y & 0xffu;
+    let k = linkK(job, e1);
+    if (culled(op, P, k, pos, wSph[j])) { continue; }
+    let r = applyOp(op, P, linkValue(job, j, pos), k);
+    if (r.y == 0.0) {
+      zLink = j; zVal = r.x; zB = r.z; zK = r.w; zLS = 0.0;
+    } else {
+      zLS += log(r.y);
+    }
+    P = r.x;
+  }
+  return P;
+}
+
+fn addContrib(j: u32, v: f32, kk: f32) {
+  if (v == 0.0 && kk == 0.0) { return; }
+  if (cn < CMAX) {
+    cj[cn] = j; cv[cn] = v; ck[cn] = kk;
+    cn++;
+    return;
+  }
+  var mi = 0u;
+  var mv = abs(cv[0]) + abs(ck[0]);
+  for (var i = 1u; i < CMAX; i++) {
+    let a = abs(cv[i]) + abs(ck[i]);
+    if (a < mv) { mv = a; mi = i; }
+  }
+  if (abs(v) + abs(kk) > mv) { cj[mi] = j; cv[mi] = v; ck[mi] = kk; }
+}
+
+// Pass 2 (after chainForward at the same pos): per-link coefficients times seed into (cj, cv, ck).
+fn chainPass2(job: Job, pos: vec3f, seed: f32) {
+  let LS = zLS;
+  let z = zLink;
+  addContrib(z, seed * zB * exp(LS), seed * zK * exp(LS));
+  var P = zVal;
+  var LSj = 0.0;
+  for (var j = z + 1u; j < job.chainCount; j++) {
+    let e1 = code[2u * (job.codeOff + j) + 1u];
+    let op = e1.y & 0xffu;
+    let k = linkK(job, e1);
+    if (culled(op, P, k, pos, wSph[j])) { continue; }
+    let r = applyOp(op, P, linkValue(job, j, pos), k);
+    LSj += log(r.y);
+    let A = exp(LS - LSj);
+    addContrib(j, seed * r.z * A, seed * r.w * A);
+    P = r.x;
+  }
+}
+
+fn computeBounds(job: Job, lid: u32) {
+  for (var j = lid; j < job.chainCount; j += WG) { wSph[j] = linkBound(job, j); }
+}
+
+// Loss term and backward seed of one sample (shared by both gradient paths).
+fn lossSeed(job: Job, smp: vec4f, w: f32, od: vec2f) -> vec2f {
+  let c = job.clampV;
+  let d = od.x;
+  var di = d;
+  var keep = 1.0;
+  if (di > c) { di = c; keep = 0.0; } else if (di < -c) { di = -c; keep = 0.0; }
+  let r = clamp(smp.w, -c, c);
+  let e = di - r;
+  var ew = w * select(job.pos, job.neg, e < 0.0);
+  if (d * smp.w < 0.0) { ew *= job.signMis; }
+  return vec2f(ew * e * e, 2.0 * ew * e * keep * od.y);
+}
+
+fn chainGrad(job: Job, lid: u32, wx: u32) {
+  let P = job.paramCount;
+  let P1 = P + 1u;
+  let row = job.partialOff + wx * P1;
+  for (var i = lid; i < P1; i += WG) { partials[row + i] = 0.0; }
+  for (var i = lid; i < MASK_WORDS; i += WG) { atomicStore(&wMask[i], 0u); }
+  computeBounds(job, lid);
+  storageBarrier();
+  workgroupBarrier();
+  var lossAcc = 0.0;
+  for (var t = 0u; t < job.spt; t++) {
+    let s = (wx * job.spt + t) * WG + lid;
+    cn = 0u;
+    var pos = vec3f(0.0);
+    if (s < job.sampleCount) {
+      let smp = samples[job.sampleOff + s];
+      pos = smp.xyz;
+      let ls = lossSeed(job, smp, weights[job.sampleOff + s], applyOuter(job, s, chainForward(job, pos)));
+      lossAcc += ls.x;
+      if (ls.y != 0.0) { chainPass2(job, pos, ls.y); }
+      for (var q = 0u; q < cn; q++) { atomicOr(&wMask[cj[q] >> 5u], 1u << (cj[q] & 31u)); }
+    }
+    workgroupBarrier();
+    // one round per link touched by any thread, in increasing link order
+    loop {
+      if (lid == 0u) {
+        var nxt = NONE;
+        for (var w = 0u; w < MASK_WORDS; w++) {
+          let m = atomicLoad(&wMask[w]);
+          if (m != 0u) {
+            let b = firstTrailingBit(m);
+            atomicStore(&wMask[w], m & ~(1u << b));
+            nxt = w * 32u + b;
+            break;
+          }
+        }
+        wNext = nxt;
+      }
+      let j = workgroupUniformLoad(&wNext);
+      if (j == NONE) { break; }
+      let e0 = code[2u * (job.codeOff + j)];
+      let e1 = code[2u * (job.codeOff + j) + 1u];
+      let np = e1.x;
+      for (var i = 0u; i < LRS; i++) { red[lid * LRS + i] = 0.0; }
+      for (var q = 0u; q < cn; q++) {
+        if (cj[q] == j) {
+          let po = job.paramOff + e0.w;
+          let slots = (e1.y >> 8u) & 0xffu;
+          let frames = (e1.y >> 16u) & 0xffu;
+          forwardCode(e0.x, e0.y, po, e0.z, pos);
+          for (var k = 0u; k < slots; k++) { adj[k] = 0.0; }
+          for (var k = 0u; k < frames; k++) { gp[k] = vec3f(0.0); }
+          for (var k = 0u; k < np; k++) { g[k] = 0.0; }
+          adj[e0.z] = cv[q];
+          backwardCode(e0.x, e0.y, po);
+          for (var k = 0u; k < np; k++) { red[lid * LRS + k] = g[k]; }
+          red[lid * LRS + np] = ck[q];
+        }
+      }
+      workgroupBarrier();
+      if (lid <= np) {
+        var acc = 0.0;
+        for (var r = 0u; r < WG; r++) { acc += red[r * LRS + lid]; }
+        if (lid < np) {
+          partials[row + e0.w + lid] += acc;
+        } else if (e1.z != NONE) {
+          partials[row + e1.z] += acc;
+        }
+      }
+      workgroupBarrier();
+    }
+  }
+  red[lid] = lossAcc;
+  workgroupBarrier();
+  if (lid == 0u) {
+    var a = 0.0;
+    for (var r = 0u; r < WG; r++) { a += red[r]; }
+    partials[row + P] = a;
+  }
+}
+
 // Distances of every (job, sample): dist[job.outOff + s].
 @compute @workgroup_size(64)
 fn forward_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3u) {
-  let job = jobs[wid.y];
+  if (lid == 0u) { wJob = jobs[wid.y]; }
+  let job = workgroupUniformLoad(&wJob);
+  if (job.chainCount > 0u) {
+    computeBounds(job, lid);
+    workgroupBarrier();
+  }
   let s = wid.x * WG + lid;
   if (s >= job.sampleCount) { return; }
   let smp = samples[job.sampleOff + s];
@@ -372,32 +688,26 @@ fn grad_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
   let job = workgroupUniformLoad(&wJob);
   let done = workgroupUniformLoad(&wDone);
   if (done != 0u || wid.x >= job.wgCount) { return; }
+  if (job.chainCount > 0u) {
+    chainGrad(job, lid, wid.x);
+    return;
+  }
 
   let P = job.paramCount;
   for (var i = 0u; i < P; i++) { g[i] = 0.0; }
   var lossAcc = 0.0;
-  let c = job.clampV;
   for (var t = 0u; t < job.spt; t++) {
     let s = (wid.x * job.spt + t) * WG + lid;
     if (s < job.sampleCount) {
       let smp = samples[job.sampleOff + s];
-      let w = weights[job.sampleOff + s];
-      let od = applyOuter(job, s, forward(job, smp.xyz));
-      let d = od.x;
-      var di = d;
-      var keep = 1.0;
-      if (di > c) { di = c; keep = 0.0; } else if (di < -c) { di = -c; keep = 0.0; }
-      let r = clamp(smp.w, -c, c);
-      let e = di - r;
-      var ew = w * select(job.pos, job.neg, e < 0.0);
-      if (d * smp.w < 0.0) { ew *= job.signMis; }
-      lossAcc += ew * e * e;
-      let seed = 2.0 * ew * e * keep * od.y;
+      let ls = lossSeed(job, smp, weights[job.sampleOff + s], applyOuter(job, s, forward(job, smp.xyz)));
+      lossAcc += ls.x;
+      let seed = ls.y;
       if (seed != 0.0) {
         for (var k = 0u; k < job.slotCount; k++) { adj[k] = 0.0; }
         for (var k = 0u; k < job.frameCount; k++) { gp[k] = vec3f(0.0); }
         adj[job.root] = seed;
-        backward(job);
+        backwardCode(job.codeOff, job.codeLen, job.paramOff);
       }
     }
   }

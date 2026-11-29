@@ -1,8 +1,9 @@
 /** Adam parameter refinement for a parameterized SDF tree. */
 
+import { makeEvaluator } from './chain-eval';
 import type { SdfNode } from '../rpn/tree';
 import { decode, normalizeRaw, parameterize, type Parameterization } from './params';
-import { BatchEvaluator, compileProgram, finiteDifferenceGrad, type LossAsymmetry } from './program';
+import { compileProgram, finiteDifferenceGrad, type LossAsymmetry } from './program';
 import { makeRng, type SampleSet } from './samples';
 import { NormalObjective, type NormalTermOptions } from './normal-loss';
 
@@ -127,7 +128,7 @@ export function makeObjective(
   normalTerm?: NormalTermOptions
 ) {
   const prog = compileProgram(param);
-  const ev = new BatchEvaluator(prog, samples);
+  const ev = makeEvaluator(param, samples);
   const useNormals = !!normalTerm && (normalTerm.weight > 0 || (normalTerm.eikonalWeight ?? 0) > 0);
   const normal = useNormals ? new NormalObjective(prog, samples, normalTerm!) : null;
   const distanceLoss = (x: Float64Array) => ev.lossAndGrad(x, samples.ref, samples.weight, undefined, asymmetry);

@@ -8,10 +8,12 @@ import {
   FLT_BIG, INSTRUCTION_WORDS, JOB, JOB_WORDS, JSTATE_WORDS, PSTATE_WORDS, U32_MAX,
   packInstructions, packJob, packJobState, packParamInfo, packParamState, packSamples,
   paddedBytesPerRow, samplesPerThread, sizeClassFor, specializeAdamShader, specializeEvalShader,
+  chainLayout, packChainProgram, CHAIN_LINK_PARAMS,
   unpackFieldReadback, unpackJobState, unpackParamInfo,
 } from '../src/fit-gpu';
 import evalSrc from '../src/shaders/fit-eval.wgsl?raw';
 import adamSrc from '../src/shaders/fit-adam.wgsl?raw';
+import adamLargeSrc from '../src/shaders/fit-adam-large.wgsl?raw';
 
 const tree = T.smoothUnion(
   T.translate(T.rotate(T.box(0.3, 0.2, 0.1), 0.1, 0.2, 0.3, 0.9), 0.1, 0.2, 0.3),
@@ -112,15 +114,54 @@ describe('fit-gpu packing', () => {
     expect(c.frames).toBeGreaterThanOrEqual(progs[0].frameCount);
     expect(c.params).toBeGreaterThanOrEqual(progs[0].param.size);
     expect(Math.log2(c.params) % 1).toBe(0);
-    const e = specializeEvalShader(evalSrc, { slots: 128, frames: 64, params: 256 });
+    const e = specializeEvalShader(evalSrc, { slots: 128, frames: 64, params: 256, links: 64, adamParams: 256 });
     expect(e).toContain('const MAX_SLOTS: u32 = 128u;');
     expect(e).toContain('const MAX_FRAMES: u32 = 64u;');
     expect(e).toContain('const MAX_P: u32 = 256u;');
-    expect(specializeAdamShader(adamSrc, c)).toContain(`const MAX_JP: u32 = ${c.params}u;`);
+    expect(e).toContain('const MAX_LINKS: u32 = 64u;');
+    expect(specializeAdamShader(adamSrc, c)).toContain(`const MAX_JP: u32 = ${c.adamParams}u;`);
+    expect(c.adamParams).toBeGreaterThanOrEqual(progs[0].param.size);
+    // the large-job Adam variant has no size-dependent arrays
+    expect(adamLargeSrc).not.toContain('MAX_JP');
+  });
+
+  it('chain layout: links, parameter blocks, smooth k and the size class', () => {
+    const links = [T.translate(T.sphere(0.3), 0.1, 0, 0), T.translate(T.rotate(T.box(0.2, 0.3, 0.1), 0, 0, 0, 1), -0.2, 0, 0),
+      T.translate(T.rotate(T.cylinder(0.1, 0.4), 0.3, 0, 0, 1), 0, 0.2, 0), T.translate(T.torus(0.3, 0.05), 0, 0, 0.3)];
+    const chain = T.smoothSubtract(T.union(T.smoothUnion(links[0], links[1], 0.05), links[2]), links[3], 0.02);
+    const { param, raw } = parameterize(chain);
+    const ch = chainLayout(param)!;
+    expect(ch.links.map((l) => l.op)).toEqual([0, Op.SMOOTH_UNION, Op.UNION, Op.SMOOTH_SUBTRACT]);
+    // pre-order: k of the root op (smoothSubtract), then k of the inner smoothUnion, then links 0..3
+    expect(ch.links[3].kIndex).toBe(0);
+    expect(ch.links[1].kIndex).toBe(1);
+    expect(ch.links[2].kIndex).toBe(-1);
+    expect(raw[0]).toBeCloseTo(Math.log(0.02));
+    expect(raw[1]).toBeCloseTo(Math.log(0.05));
+    let at = 2;
+    ch.links.forEach((l, j) => {
+      expect(l.pStart).toBe(at);
+      const own = parameterize(links[j]);
+      expect(l.pCount).toBe(own.param.size);
+      expect(Array.from(raw.subarray(at, at + l.pCount))).toEqual(Array.from(own.raw));
+      at += l.pCount;
+    });
+    expect(at).toBe(param.size);
+    const prog = compileProgram(param);
+    const c = sizeClassFor([prog], [ch]);
+    expect(c.slots).toBeLessThan(prog.slotCount);
+    expect(c.params).toBe(CHAIN_LINK_PARAMS);
+    expect(c.links).toBe(32);
+    const words = packChainProgram(ch, 10);
+    expect(words[0]).toBe(10 + 4); // link 0's code starts after the 4 table entries
+    expect(words[INSTRUCTION_WORDS * 1 + 6]).toBe(1); // link 1's k index
+    expect(words[INSTRUCTION_WORDS * 2 + 6]).toBe(0xffffffff);
+    // not a chain: a binary op in a right child
+    expect(chainLayout(parameterize(T.union(links[0], T.union(links[1], links[2]))).param)).toBeNull();
   });
 
   it('shader structs match the packed word counts', () => {
-    for (const src of [evalSrc, adamSrc]) {
+    for (const src of [evalSrc, adamSrc, adamLargeSrc]) {
       const job = /struct Job \{([^}]*)\}/.exec(src)![1];
       expect(job.split(',').filter((m) => m.includes(':')).length).toBe(JOB_WORDS);
       for (const [k, i] of Object.entries(JOB)) expect(job.split(',').map((m) => m.split(':')[0].trim())[i]).toBe(k);
