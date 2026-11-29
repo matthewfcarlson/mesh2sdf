@@ -29,6 +29,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     play: byId<HTMLButtonElement>('anim-play'),
     restart: byId<HTMLButtonElement>('anim-restart'),
     seconds: byId<HTMLInputElement>('anim-seconds'),
+    batch: byId<HTMLInputElement>('anim-batch'),
     hold: byId<HTMLInputElement>('anim-hold'),
     finalHold: byId<HTMLInputElement>('anim-final-hold'),
     spin: byId<HTMLInputElement>('anim-spin'),
@@ -44,7 +45,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     progress: byId<HTMLProgressElement>('anim-progress'),
     status: byId('anim-status'),
   };
-  const inputs = [el.seconds, el.hold, el.finalHold, el.spin, el.elevation, el.fps, el.res, el.highlight];
+  const inputs = [el.seconds, el.batch, el.hold, el.finalHold, el.spin, el.elevation, el.fps, el.res, el.highlight];
   // WebCodecs (exact frames) when available; MediaRecorder (real-time capture, may drop frames) otherwise.
   const webCodecs = isVideoEncoderAvailable();
   const videoSupported = webCodecs
@@ -59,12 +60,13 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
   let lastVideo: Blob | null = null;
   // Timing follows the primitive count until the user edits it.
   let timingEdited = false;
-  for (const i of [el.seconds, el.hold]) i.addEventListener('input', () => { timingEdited = true; });
+  for (const i of [el.seconds, el.hold, el.batch]) i.addEventListener('input', () => { timingEdited = true; });
 
   const readSettings = (): AnimationSettings => {
     const r = parseResolution(el.res.value);
     return resolveAnimationSettings({
       secondsPerPrimitive: parseFloat(el.seconds.value),
+      primitivesPerStep: parseInt(el.batch.value, 10),
       holdSeconds: parseFloat(el.hold.value),
       finalHoldSeconds: parseFloat(el.finalHold.value),
       spinDegreesPerSecond: parseFloat(el.spin.value),
@@ -95,7 +97,8 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       const p = planAnimation(s, n);
       el.summary.textContent = p.tooLong
         ? `${p.frameCount} frames: too long, reduce time or fps`
-        : `${p.framesPerStep} frames per primitive, ${p.frameCount} frames, ${formatDuration(p.duration)} at ${s.fps} fps`;
+        : `${p.primitivesPerStep > 1 ? `${p.stepCount} steps of ${p.primitivesPerStep} primitives, ${p.framesPerStep} frames per step` : `${p.framesPerStep} frames per primitive`}, `
+          + `${p.frameCount} frames, ${formatDuration(p.duration)} at ${s.fps} fps`;
     } else {
       el.summary.textContent = 'Run a fit to enable the animation.';
     }
@@ -123,7 +126,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     if (plan.tooLong) { refresh(); return; }
     if (fromStart || elapsed >= plan.duration) elapsed = 0;
     // resuming after a pause re-reads settings; the sequence start azimuth follows the current camera
-    const apply = fv.makePlaybackApplier(s.highlightNewest);
+    const apply = fv.makePlaybackApplier(s.highlightNewest, plan.primitivesPerStep);
     playing = true;
     fv.setBusy(true);
     lastTick = performance.now();
@@ -179,7 +182,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       recView.setProgram(fv.programs[fv.programs.length - 1], fv.bounds);
       recView.setReference(fv.reference);
       recView.setCamera(fv.view.getCamera());
-      const apply = makeFrameApplier(recView, fv.programs, s.highlightNewest);
+      const apply = makeFrameApplier(recView, fv.programs, s.highlightNewest, plan.primitivesPerStep);
       const renderFrame = (i: number) => apply(plan.sequencer.frameAt(i));
       const onProgress = (done: number, total: number) => {
         el.progress.value = done;
@@ -252,6 +255,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
         const t = suggestedTiming(fv.stepCount);
         el.seconds.value = String(t.secondsPerPrimitive);
         el.hold.value = String(t.holdSeconds);
+        el.batch.value = String(t.primitivesPerStep);
       }
       if (!fv) el.status.textContent = '';
       refresh();

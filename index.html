@@ -359,7 +359,8 @@
               <button id="anim-restart" disabled>Restart</button>
             </div>
             <div class="grid2">
-              <div><label for="anim-seconds">Seconds per primitive</label><input type="number" id="anim-seconds" min="0.05" max="30" step="0.1" value="1" /></div>
+              <div><label for="anim-seconds">Seconds per step</label><input type="number" id="anim-seconds" min="0.05" max="30" step="0.05" value="1" /></div>
+              <div><label for="anim-batch">Primitives per step</label><input type="number" id="anim-batch" min="1" max="500" step="1" value="1" /></div>
               <div><label for="anim-hold">Hold after each (s)</label><input type="number" id="anim-hold" min="0" max="30" step="0.1" value="0.3" /></div>
               <div><label for="anim-final-hold">Final hold (s)</label><input type="number" id="anim-final-hold" min="0" max="60" step="0.1" value="1.5" /></div>
               <div><label for="anim-spin">Spin (deg/s)</label><input type="number" id="anim-spin" min="-720" max="720" step="5" value="30" /></div>

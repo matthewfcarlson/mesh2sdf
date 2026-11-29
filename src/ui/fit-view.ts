@@ -13,7 +13,7 @@ import {
   type ReferenceVolume, type RaymarchStyle, type TreeView,
 } from '../viz';
 import type { SequenceFrame } from '../viz/recorder';
-import { clampVisibleCount, formatStepLabel, newestHighlight } from './animation-plan';
+import { clampVisibleCount, formatStepLabel, newestRange, stepPrimitives } from './animation-plan';
 
 const byId = <T extends HTMLElement>(id: string) => {
   const e = document.getElementById(id);
@@ -52,17 +52,22 @@ export function queryFitViewElements(): FitViewElements {
 
 /**
  * Applies SequenceFrames to a view: swaps the prefix program only when the step
- * changes, sets grow-in blend, highlight and camera, and renders.
+ * changes, sets grow-in blend, highlight and camera, and renders. With
+ * `primitivesPerStep` > 1, step k grows primitives k*b .. k*b+b-1 together.
  */
-export function makeFrameApplier(view: RaymarchView, programs: (EncodedRPN | Float32Array)[], highlightNewest: boolean) {
+export function makeFrameApplier(
+  view: RaymarchView, programs: (EncodedRPN | Float32Array)[], highlightNewest: boolean, primitivesPerStep = 1
+) {
   let loaded = -1;
   return (f: SequenceFrame): void => {
-    if (f.stepIndex !== loaded) {
-      view.setProgram(programs[f.stepIndex], undefined, { reframe: false });
-      loaded = f.stepIndex;
+    const r = stepPrimitives(f.stepIndex, primitivesPerStep, programs.length);
+    if (r.last !== loaded) {
+      view.setProgram(programs[r.last], undefined, { reframe: false });
+      loaded = r.last;
     }
-    view.setHighlight(newestHighlight(f, programs.length, highlightNewest));
-    view.setGrow(f.stepIndex, f.blend);
+    const h = newestRange(f, programs.length, highlightNewest, primitivesPerStep);
+    view.setHighlight(h ? h.first : null, h?.last);
+    view.setGrow(r.first, f.blend, r.last);
     view.setCamera({ azimuth: f.azimuth, elevation: f.elevation });
     view.render();
   };
@@ -219,19 +224,19 @@ export class FitView {
   }
 
   /** Playback entry point: frame applier for the on-page view plus tree/stepper sync. */
-  makePlaybackApplier(highlightNewest: boolean): (f: SequenceFrame) => void {
-    const apply = makeFrameApplier(this.view, this.programs, highlightNewest);
+  makePlaybackApplier(highlightNewest: boolean, primitivesPerStep = 1): (f: SequenceFrame) => void {
+    const apply = makeFrameApplier(this.view, this.programs, highlightNewest, primitivesPerStep);
     return (f) => {
       apply(f);
-      const k = f.stepIndex + 1;
+      const k = stepPrimitives(f.stepIndex, primitivesPerStep, this.steps.length).last + 1;
       if (k !== this.visible) {
         this.visible = k;
         this.tree.setVisibleCount(k);
         this.syncStepper();
       }
-      const h = newestHighlight(f, this.steps.length, highlightNewest);
-      this.selected = h;
-      this.tree.setHighlight(h);
+      const h = newestRange(f, this.steps.length, highlightNewest, primitivesPerStep);
+      this.selected = h ? h.first : null;
+      this.tree.setHighlight(h ? h.first : null, h?.last);
       this.setSelectionInfo();
     };
   }

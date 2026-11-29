@@ -1,13 +1,19 @@
 /**
  * SVG diagram of an SdfNode tree. Layout math lives in tree-layout.ts.
  *
+ * Large fits (> 40 primitives by default) are drawn compact and with the
+ * chain folded into segments of 20 primitives (tree-layout.ts): a folded
+ * segment is one dashed box (click to expand); clicking an operator of an
+ * expanded segment folds it again. The segment holding the highlighted
+ * primitive is expanded automatically (selection in the 3D view, playback).
+ *
  * Colours come from CSS variables (--tv-*) with light defaults and dark overrides
  * (prefers-color-scheme, or `[data-theme="dark"]` on any ancestor); override them
  * on the container to restyle.
  */
 
 import type { SdfNode } from '../rpn/tree';
-import { layoutTree, type LayoutNode, type LayoutOptions, type TreeLayout } from './tree-layout';
+import { DEFAULT_FOLD_SEGMENT, foldSegmentOf, layoutTree, type LayoutNode, type LayoutOptions, type TreeLayout } from './tree-layout';
 
 export interface TreeViewOptions {
   onSelect?: (primitiveIndex: number) => void;
@@ -22,8 +28,8 @@ export interface TreeViewOptions {
 
 export interface TreeView {
   setTree(root: SdfNode): void;
-  /** Highlight a primitive (and the operator joining it); null clears. */
-  setHighlight(primitiveIndex: number | null): void;
+  /** Highlight a primitive (and the operator joining it), or primitives index..last; null clears. */
+  setHighlight(primitiveIndex: number | null, last?: number): void;
   /** Only the first k primitives (and operators joining them) count as present; others are dimmed/hidden. */
   setVisibleCount(k: number | null): void;
   onSelect(cb: ((primitiveIndex: number) => void) | null): void;
@@ -62,6 +68,9 @@ overflow:auto;background:var(--tv-bg);font:12px/1.2 system-ui,-apple-system,Sego
 .tree-view .tv-prim:focus{outline:none}
 .tree-view .tv-prim:hover .tv-box,.tree-view .tv-prim:focus-visible .tv-box{stroke:var(--tv-accent)}
 .tree-view .tv-hl .tv-box{stroke:var(--tv-accent);stroke-width:2.5;fill:var(--tv-accent-soft)}
+.tree-view .tv-group .tv-box{fill:var(--tv-op-fill);stroke:var(--tv-op-stroke);stroke-dasharray:5 3}
+.tree-view .tv-group,.tree-view .tv-foldable{cursor:pointer}
+.tree-view .tv-group:hover .tv-box,.tree-view .tv-foldable:hover .tv-box{stroke:var(--tv-accent)}
 .tree-view .tv-dim{opacity:.22}
 .tree-view .tv-hide{opacity:0;pointer-events:none}
 `;
@@ -112,11 +121,32 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
   let svg: SVGSVGElement = el('svg', { role: 'group' });
   let nodeEls = new Map<LayoutNode, SVGGElement>();
   let edgeEls: { path: SVGPathElement; to: LayoutNode }[] = [];
-  let highlight: number | null = null;
+  let highlight: { first: number; last: number } | null = null;
   let visible: number | null = null;
+  let tree = root;
+  // folding: segments the user expanded, plus the one holding the highlight
+  const userExpanded = new Set<number>();
+  let autoSegment: number | null = null;
+  const fold = options.layout?.fold;
+  const segmentSize = typeof fold === 'object' && fold.segment ? fold.segment : DEFAULT_FOLD_SEGMENT;
+  const foldOption = (): LayoutOptions['fold'] => {
+    if (fold === false) return false;
+    const expanded = new Set(userExpanded);
+    if (autoSegment !== null) expanded.add(autoSegment);
+    const base = typeof fold === 'object' ? fold : {};
+    return fold === true ? { ...base, minPrimitives: -1, expanded } : { ...base, expanded };
+  };
+  const toggleSegment = (seg: number, open: boolean) => {
+    if (open) userExpanded.add(seg);
+    else { userExpanded.delete(seg); if (autoSegment === seg) autoSegment = null; }
+    render(tree);
+  };
 
-  const render = (tree: SdfNode) => {
-    layout = layoutTree(tree, options.layout);
+  const render = (t: SdfNode) => {
+    if (t !== tree) { userExpanded.clear(); autoSegment = null; }
+    tree = t;
+    const scrollTop = container.scrollTop, scrollLeft = container.scrollLeft;
+    layout = layoutTree(t, { ...options.layout, fold: foldOption() });
     svg.remove();
     svg = el('svg', {
       viewBox: `0 0 ${layout.width} ${layout.height}`, role: 'group',
@@ -134,10 +164,28 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
     }));
     nodeEls = new Map();
     for (const n of layout.nodes) {
-      const g = el('g', { class: `tv-node ${n.isPrimitive ? 'tv-prim' : `tv-op tv-${n.kind}`}`, transform: `translate(${n.x} ${n.y})` }, svg);
+      const isGroup = n.kind === 'group';
+      const foldable = !isGroup && !n.isPrimitive && layout.segment > 0 && n.segment !== undefined;
+      const cls = n.isPrimitive ? 'tv-prim' : isGroup ? 'tv-group' : `tv-op tv-${n.kind}${foldable ? ' tv-foldable' : ''}`;
+      const g = el('g', { class: `tv-node ${cls}`, transform: `translate(${n.x} ${n.y})` }, svg);
       const desc = [n.title, n.detail, ...n.chips.map((c) => c.text)].filter(Boolean).join(', ');
       const t = el('title', {}, g);
-      t.textContent = n.isPrimitive ? `Primitive ${n.primitiveIndex! + 1}: ${desc}` : `Operator: ${desc}`;
+      const segRange = (seg: number) => `${seg * layout.segment + 1}–${Math.min(layout.primitiveCount, (seg + 1) * layout.segment)}`;
+      t.textContent = n.isPrimitive ? `Primitive ${n.primitiveIndex! + 1}: ${desc}`
+        : isGroup ? `Folded: ${desc} (click to expand)`
+        : `Operator: ${desc}${foldable ? ` (click to fold primitives ${segRange(n.segment!)})` : ''}`;
+      if (isGroup || foldable) {
+        const seg = n.segment!;
+        g.setAttribute('role', 'button');
+        g.setAttribute('tabindex', '0');
+        g.setAttribute('aria-expanded', isGroup ? 'false' : 'true');
+        g.setAttribute('aria-label', isGroup ? `Expand ${n.title}` : `Fold primitives ${segRange(seg)}`);
+        const act = () => toggleSegment(seg, isGroup);
+        g.addEventListener('click', act);
+        g.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); act(); }
+        });
+      }
       if (n.isPrimitive) {
         g.setAttribute('role', 'button');
         g.setAttribute('tabindex', '0');
@@ -160,12 +208,16 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
         const tt = el('text', { class: 'tv-title', x: -n.w / 2 + 30, y: ty }, g);
         tt.textContent = `${n.primitiveIndex! + 1}. ${n.title}`;
         if (n.detail) { const d = el('text', { class: 'tv-detail', x: -n.w / 2 + 30, y: top + 34 }, g); d.textContent = n.detail; }
+      } else if (isGroup) {
+        const tt = el('text', { class: 'tv-title', x: 0, y: ty, 'text-anchor': 'middle' }, g);
+        tt.textContent = `▸ ${n.title}`;
+        if (n.detail) { const d = el('text', { class: 'tv-detail', x: 0, y: top + 34, 'text-anchor': 'middle' }, g); d.textContent = n.detail; }
       } else {
         const tt = el('text', { class: 'tv-title', x: 0, y: ty, 'text-anchor': 'middle' }, g);
         tt.textContent = `${OP_SYMBOL[n.kind] ?? ''} ${n.title}`;
         if (n.detail) { const d = el('text', { class: 'tv-detail', x: 0, y: top + 34, 'text-anchor': 'middle' }, g); d.textContent = n.detail; }
       }
-      n.chips.forEach((c, i) => {
+      if (!layout.compact) n.chips.forEach((c, i) => {
         const cw = c.text.length * 6.0 + 12;
         const cy = top + 46 + i * 20 - 2;
         el('rect', { class: 'tv-chip', x: -cw / 2, y: cy, width: cw, height: 16, rx: 8 }, g);
@@ -175,6 +227,8 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
       nodeEls.set(n, g);
     }
     container.appendChild(svg);
+    container.scrollTop = scrollTop;
+    container.scrollLeft = scrollLeft;
     applyState();
   };
 
@@ -185,7 +239,10 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
       const present = isPresent(n);
       g.classList.toggle('tv-dim', !present && hiddenMode === 'dim');
       g.classList.toggle('tv-hide', !present && hiddenMode === 'hide');
-      const hl = highlight !== null && (n.primitiveIndex === highlight || n.joinsPrimitive === highlight);
+      const h = highlight;
+      const inHl = (i: number | null) => h !== null && i !== null && i >= h.first && i <= h.last;
+      const hl = h !== null && (inHl(n.primitiveIndex) || (!n.range && inHl(n.joinsPrimitive))
+        || (!!n.range && n.range.first <= h.last && n.range.last >= h.first));
       g.classList.toggle('tv-hl', hl);
       if (n.isPrimitive) g.setAttribute('aria-current', hl ? 'true' : 'false');
     }
@@ -200,7 +257,13 @@ export function createTreeView(container: HTMLElement, root: SdfNode, options: T
 
   return {
     setTree: render,
-    setHighlight(i) { highlight = i; applyState(); },
+    setHighlight(i, last = i ?? undefined) {
+      highlight = i === null || i < 0 ? null : { first: i, last: Math.max(i, last ?? i) };
+      // expand the folded segment holding the (first) highlighted primitive
+      const seg = highlight && layout.segment > 0 ? foldSegmentOf(highlight.first, segmentSize) : null;
+      if (seg !== null && seg !== autoSegment && !userExpanded.has(seg)) { autoSegment = seg; render(tree); return; }
+      applyState();
+    },
     setVisibleCount(k) { visible = k; applyState(); },
     onSelect(cb) { select = cb; },
     get svg() { return svg; },

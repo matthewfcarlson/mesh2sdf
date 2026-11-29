@@ -6,12 +6,25 @@
  * are box centres; layout is Reingold-Tilford-like (subtrees packed by per-level
  * contours, parents centred over their two children, levels stacked top to bottom).
  * On the spine of a left-deep chain a parent sits above its left child instead.
+ *
+ * LARGE TREES. Fits of 100-300 primitives are long left-deep chains, which
+ * would become a column hundreds of boxes tall. Two things keep them usable:
+ *   - folding (LayoutOptions.fold): the chain's spine is cut into segments of
+ *     `segment` primitives (segment s = primitives s*segment .. (s+1)*segment-1,
+ *     by the primitive each spine op joins), and every segment that is not
+ *     listed in `expanded` collapses into one 'group' box summarising its
+ *     primitives and ops. Group boxes keep the spine order, so expanding any
+ *     subset of segments gives a valid diagram;
+ *   - a compact style (LayoutOptions.compact): shorter boxes, smaller gaps and
+ *     transform chips left out of the geometry (the view shows them in the
+ *     tooltip only).
+ * Both default to 'auto': on when the tree has more than 40 primitives.
  */
 
 import type { SdfNode } from '../rpn/tree';
 
 export type LayoutKind = 'union' | 'intersect' | 'subtract' | 'smoothUnion' | 'smoothSubtract'
-  | 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
+  | 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'group';
 
 export interface Chip { type: 'translate' | 'rotate' | 'scale'; text: string }
 
@@ -33,6 +46,12 @@ export interface LayoutNode {
   depth: number;
   x: number; y: number; w: number; h: number;
   children: LayoutNode[];
+  /**
+   * Folded layouts: chain segment of spine nodes and group nodes; group nodes
+   * (folded segments) also carry the primitives they cover (inclusive).
+   */
+  segment?: number;
+  range?: { first: number; last: number };
 }
 
 export interface LayoutEdge { from: LayoutNode; to: LayoutNode }
@@ -44,6 +63,19 @@ export interface TreeLayout {
   width: number;
   height: number;
   primitiveCount: number;
+  /** Compact style in effect (chips not drawn) */
+  compact: boolean;
+  /** Fold segment size in effect (0 = not folded) */
+  segment: number;
+}
+
+export interface FoldOptions {
+  /** Primitives per chain segment (default 20) */
+  segment?: number;
+  /** 'auto' folding applies only above this many primitives (default 40) */
+  minPrimitives?: number;
+  /** Segments drawn expanded */
+  expanded?: Iterable<number>;
 }
 
 export interface LayoutOptions {
@@ -56,11 +88,20 @@ export interface LayoutOptions {
   chipRowHeight?: number;
   /** Estimated glyph width for text sizing. */
   charWidth?: number;
+  /** Fold long chains into segments; false = never, true = always, default 'auto' (> fold.minPrimitives) */
+  fold?: boolean | 'auto' | FoldOptions;
+  /** Compact boxes without chip rows; default 'auto' (> AUTO_COMPACT_PRIMITIVES primitives) */
+  compact?: boolean | 'auto';
 }
 
-const DEFAULTS: Required<LayoutOptions> = {
+type GeometryOptions = Required<Omit<LayoutOptions, 'fold' | 'compact'>>;
+
+const DEFAULTS: GeometryOptions = {
   gapX: 18, gapY: 34, padding: 16, opWidth: 112, primWidth: 132, boxHeight: 46, chipRowHeight: 20, charWidth: 6.4,
 };
+const COMPACT: Partial<GeometryOptions> = { gapX: 12, gapY: 16, boxHeight: 34, opWidth: 96, primWidth: 116 };
+export const AUTO_COMPACT_PRIMITIVES = 40;
+export const DEFAULT_FOLD_SEGMENT = 20;
 
 const fmt = (v: number): string => {
   const s = (Math.abs(v) < 1e-9 ? 0 : v).toPrecision(3);
@@ -94,7 +135,7 @@ export function rotationText(q: readonly number[]): string {
 }
 
 /** Build the display tree (before geometry). */
-function build(root: SdfNode, o: Required<LayoutOptions>): { root: LayoutNode; count: number } {
+function build(root: SdfNode, o: GeometryOptions): { root: LayoutNode; count: number } {
   let id = 0;
   let leaf = 0;
   const mk = (kind: LayoutKind, isPrimitive: boolean): LayoutNode => ({
@@ -139,22 +180,100 @@ function firstLeaf(n: LayoutNode): number | null {
   return c.primitiveIndex;
 }
 
-function sizeNode(n: LayoutNode, o: Required<LayoutOptions>): void {
-  const textW = Math.max(n.title.length, n.detail.length) * o.charWidth + 24;
-  const chipsW = n.chips.length ? Math.max(...n.chips.map((c) => c.text.length * o.charWidth + 14)) + 12 : 0;
+function lastLeaf(n: LayoutNode): number {
+  let c = n;
+  while (!c.isPrimitive) {
+    if (c.range) return c.range.last; // folded group
+    c = c.children[c.children.length - 1];
+  }
+  return c.primitiveIndex!;
+}
+
+function sizeNode(n: LayoutNode, o: GeometryOptions, compact: boolean): void {
+  const textW = Math.max(n.title.length, n.detail.length) * o.charWidth + (n.isPrimitive ? 36 : 24);
+  const chips = compact ? 0 : n.chips.length;
+  const chipsW = chips ? Math.max(...n.chips.map((c) => c.text.length * o.charWidth + 14)) + 12 : 0;
   n.w = Math.max(n.w, textW, chipsW);
-  n.h = o.boxHeight + n.chips.length * o.chipRowHeight;
+  n.h = o.boxHeight + chips * o.chipRowHeight;
+}
+
+/** Fold segment of a primitive (for expanding the segment that contains it). */
+export function foldSegmentOf(primitiveIndex: number, segment = DEFAULT_FOLD_SEGMENT): number {
+  return Math.floor(Math.max(0, primitiveIndex) / Math.max(1, segment));
+}
+
+/** Resolved fold settings for a tree of `primitiveCount` primitives (segment 0 = no folding). */
+export function resolveFold(fold: LayoutOptions['fold'], primitiveCount: number): { segment: number; expanded: Set<number> } {
+  if (fold === false) return { segment: 0, expanded: new Set() };
+  const f: FoldOptions = typeof fold === 'object' ? fold : {};
+  const segment = Math.max(1, Math.floor(f.segment ?? DEFAULT_FOLD_SEGMENT));
+  const auto = fold === undefined || fold === 'auto' || typeof fold === 'object';
+  if (auto && primitiveCount <= (f.minPrimitives ?? AUTO_COMPACT_PRIMITIVES)) return { segment: 0, expanded: new Set() };
+  return { segment, expanded: new Set(f.expanded ?? []) };
+}
+
+/**
+ * Collapse the left spine of the display tree into group nodes per segment
+ * (segments in `expanded` keep their nodes). Spine op i belongs to segment
+ * floor(joinsPrimitive / segment); the bottom leaf (primitive 0) to segment 0.
+ */
+function foldSpine(root: LayoutNode, segment: number, expanded: Set<number>, nextId: () => number, o: GeometryOptions): LayoutNode {
+  const spine: LayoutNode[] = [];
+  let c = root;
+  while (!c.isPrimitive) { spine.push(c); c = c.children[0]; }
+  // bottom-up: the leaf, then spine ops from the deepest to the root
+  const items = [c, ...spine.reverse()];
+  const segOf = (n: LayoutNode) => (n.isPrimitive ? 0 : Math.floor(n.joinsPrimitive! / segment));
+  let below: LayoutNode | null = null;
+  for (let i = 0; i < items.length;) {
+    const s = segOf(items[i]);
+    let j = i;
+    while (j + 1 < items.length && segOf(items[j + 1]) === s) j++;
+    if (expanded.has(s) || i === j) {
+      for (let k = i; k <= j; k++) {
+        if (below) items[k].children[0] = below;
+        items[k].segment = s; // spine node of a shown segment (the view folds it on click)
+        below = items[k];
+      }
+    } else {
+      const run = items.slice(i, j + 1);
+      const first = below ? lastLeaf(below) + 1 : 0;
+      const last = lastLeaf(run[run.length - 1]);
+      const ops = new Map<string, number>();
+      for (const n of run) if (!n.isPrimitive) ops.set(n.kind, (ops.get(n.kind) ?? 0) + 1);
+      const g: LayoutNode = {
+        id: nextId(), kind: 'group', isPrimitive: false,
+        title: `primitives ${first + 1}–${last + 1}`,
+        detail: [...ops].map(([k, v]) => `${v} ${OP_TITLE[k] ?? k}`).join(', '),
+        chips: [], primitiveIndex: null, appearsAt: first + 1, joinsPrimitive: first, depth: 0,
+        x: 0, y: 0, w: o.opWidth, h: o.boxHeight, children: below ? [below] : [], segment: s, range: { first, last },
+      };
+      below = g;
+    }
+    i = j + 1;
+  }
+  return below!;
 }
 
 export function layoutTree(root: SdfNode, options: LayoutOptions = {}): TreeLayout {
-  const o = { ...DEFAULTS, ...options };
-  const built = build(root, o);
+  const { fold, compact: compactOpt, ...geom } = options;
+  const pre = build(root, { ...DEFAULTS, ...geom });
+  const compact = compactOpt === true || ((compactOpt === undefined || compactOpt === 'auto') && pre.count > AUTO_COMPACT_PRIMITIVES);
+  const o: GeometryOptions = { ...DEFAULTS, ...(compact ? COMPACT : {}), ...geom };
+  const built = compact ? build(root, o) : pre;
+  const folding = resolveFold(fold, built.count);
+  if (folding.segment > 0) {
+    let id = 0;
+    const count = (n: LayoutNode) => { id = Math.max(id, n.id + 1); n.children.forEach(count); };
+    count(built.root);
+    built.root = foldSpine(built.root, folding.segment, folding.expanded, () => id++, o);
+  }
   const nodes: LayoutNode[] = [];
   const edges: LayoutEdge[] = [];
 
   const collect = (n: LayoutNode, depth: number) => {
     n.depth = depth;
-    sizeNode(n, o);
+    sizeNode(n, o, compact);
     nodes.push(n);
     for (const c of n.children) { edges.push({ from: n, to: c }); collect(c, depth + 1); }
   };
@@ -176,6 +295,12 @@ export function layoutTree(root: SdfNode, options: LayoutOptions = {}): TreeLayo
   const place = (n: LayoutNode): Contour => {
     const own = { l: -n.w / 2, r: n.w / 2 };
     if (n.children.length === 0) return { l: [own.l], r: [own.r] };
+    if (n.children.length === 1) {
+      // folded group: its single child (the rest of the chain) straight below
+      const cc = place(n.children[0]);
+      rel.set(n.children[0], 0);
+      return { l: [own.l, ...cc.l], r: [own.r, ...cc.r] };
+    }
     const [ca, cb] = n.children.map(place);
     let off = 0;
     const shared = Math.min(ca.r.length, cb.l.length);
@@ -209,5 +334,6 @@ export function layoutTree(root: SdfNode, options: LayoutOptions = {}): TreeLayo
   for (const n of nodes) n.x += o.padding - minX;
   return {
     nodes, edges, root: built.root, width: maxX - minX + 2 * o.padding, height, primitiveCount: built.count,
+    compact, segment: folding.segment,
   };
 }

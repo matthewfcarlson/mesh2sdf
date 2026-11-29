@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { sphere, box, cylinder, union, subtract, smoothUnion, translate, scale, rotateAxisAngle } from '../src/rpn';
 import type { SdfNode } from '../src/rpn';
-import { layoutTree, type LayoutNode } from '../src/viz/tree-layout';
+import { DEFAULT_FOLD_SEGMENT, foldSegmentOf, layoutTree, resolveFold, type LayoutNode } from '../src/viz/tree-layout';
 
 function chainOf(n: number): SdfNode {
   let t: SdfNode = sphere(1);
@@ -70,5 +70,100 @@ describe('layoutTree', () => {
     const ops = L24.nodes.filter((n) => !n.isPrimitive);
     const spineX = ops.map((o) => o.x);
     expect(Math.max(...spineX) - Math.min(...spineX)).toBeLessThan(1e-9);
+  });
+
+  describe('large chains (folding, compact)', () => {
+    const checkGeometry = (L: ReturnType<typeof layoutTree>) => {
+      for (let i = 0; i < L.nodes.length; i++)
+        for (let j = i + 1; j < L.nodes.length; j++) expect(overlap(L.nodes[i], L.nodes[j])).toBe(false);
+      for (const n of L.nodes) {
+        for (const c of n.children) expect(c.y).toBeGreaterThan(n.y);
+        expect(n.x - n.w / 2).toBeGreaterThanOrEqual(0);
+        expect(n.x + n.w / 2).toBeLessThanOrEqual(L.width + 1e-9);
+      }
+    };
+    // primitives covered by a laid-out tree: leaves plus group ranges, each exactly once
+    const covered = (L: ReturnType<typeof layoutTree>) => {
+      const seen: number[] = [];
+      for (const n of L.nodes) {
+        if (n.isPrimitive) seen.push(n.primitiveIndex!);
+        else if (n.range) for (let i = n.range.first; i <= n.range.last; i++) seen.push(i);
+      }
+      return seen.sort((a, b) => a - b);
+    };
+
+    it('small trees are unchanged by the auto defaults', () => {
+      const t = chainOf(24);
+      const L = layoutTree(t);
+      expect(L.compact).toBe(false);
+      expect(L.segment).toBe(0);
+      expect(JSON.stringify(L)).toBe(JSON.stringify(layoutTree(t, { fold: false, compact: false })));
+    });
+
+    it('a 300-primitive chain folds into 15 segment boxes, compact, covering every primitive once', () => {
+      const L = layoutTree(chainOf(300));
+      expect(L.primitiveCount).toBe(300);
+      expect(L.compact).toBe(true);
+      expect(L.segment).toBe(DEFAULT_FOLD_SEGMENT);
+      const groups = L.nodes.filter((n) => n.kind === 'group');
+      expect(groups.length).toBe(15);
+      expect(L.nodes.length).toBe(15);
+      expect(covered(L)).toEqual(Array.from({ length: 300 }, (_, i) => i));
+      expect(groups.map((g) => g.range!.first).sort((a, b) => a - b)).toEqual(Array.from({ length: 15 }, (_, i) => 20 * i));
+      for (const g of groups) {
+        expect(g.title).toBe(`primitives ${g.range!.first + 1}–${g.range!.last + 1}`);
+        expect(g.appearsAt).toBe(g.range!.first + 1);
+        expect(g.segment).toBe(foldSegmentOf(g.range!.first));
+      }
+      checkGeometry(L);
+      expect(L.height).toBeLessThan(1500);
+    });
+
+    it('expanding segments shows their nodes in place, others stay folded', () => {
+      const t = chainOf(300);
+      const L = layoutTree(t, { fold: { expanded: [0, 7, 14] } });
+      expect(covered(L)).toEqual(Array.from({ length: 300 }, (_, i) => i));
+      const prims = L.nodes.filter((n) => n.isPrimitive).map((n) => n.primitiveIndex!);
+      expect(prims.length).toBe(60);
+      for (const p of prims) expect([0, 7, 14]).toContain(foldSegmentOf(p));
+      expect(L.nodes.filter((n) => n.kind === 'group').length).toBe(12);
+      checkGeometry(L);
+      // spine order is kept: walking down from the root, first primitives decrease
+      let c = L.root, prev = Infinity;
+      while (c.children.length) {
+        const first = c.range ? c.range.first : c.joinsPrimitive!;
+        expect(first).toBeLessThan(prev);
+        prev = first;
+        c = c.children[0];
+      }
+      expect(c.primitiveIndex ?? c.range?.first).toBe(0);
+    });
+
+    it('everything expanded equals the unfolded compact layout; non-chain b sides stay inside their segment', () => {
+      const t = chainOf(64);
+      const all = layoutTree(t, { fold: { expanded: [0, 1, 2, 3] } });
+      const none = layoutTree(t, { fold: false });
+      expect(all.nodes.length).toBe(none.nodes.length);
+      expect(all.width).toBeCloseTo(none.width, 9);
+      expect(all.height).toBeCloseTo(none.height, 9);
+      // a b side with several leaves (nested op) in a folded chain
+      let nested: SdfNode = sphere(1);
+      for (let i = 1; i < 50; i++) nested = union(nested, i % 10 === 5 ? smoothUnion(sphere(0.2), box(0.1, 0.1, 0.1), 0.05) : sphere(0.3));
+      const L = layoutTree(nested);
+      expect(L.primitiveCount).toBe(55);
+      expect(covered(L)).toEqual(Array.from({ length: 55 }, (_, i) => i));
+      checkGeometry(L);
+    });
+
+    it('compact and fold can be forced on small trees and off on large ones', () => {
+      const small = layoutTree(chainOf(10), { compact: true, fold: true });
+      expect(small.compact).toBe(true);
+      expect(small.nodes.filter((n) => n.kind === 'group').length).toBe(1);
+      const big = layoutTree(chainOf(120), { compact: false, fold: false });
+      expect(big.compact).toBe(false);
+      expect(big.nodes.length).toBe(239);
+      expect(resolveFold('auto', 41).segment).toBe(DEFAULT_FOLD_SEGMENT);
+      expect(resolveFold('auto', 40).segment).toBe(0);
+    });
   });
 });

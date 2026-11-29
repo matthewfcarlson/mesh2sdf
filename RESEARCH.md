@@ -1039,3 +1039,73 @@ Shadertoy, and any GLSL compile: no GLSL compiler is available here (no
 glslang). The GLSL is only checked structurally and by the Node interpreter.
 The WebGL2 page ignores wheel zoom because the Shadertoy camera distance is a
 constant.
+
+## 2026-11-28: render scaling for 100-300 primitive fits (status)
+
+The 3D view (`RaymarchView`, `raymarch.wgsl`) now culls space. `src/viz/raymarch-cull.ts` holds the algorithm, its
+exactness argument and a float64 CPU mirror. `src/shaders/raymarch-grid.wgsl` builds the grid on the GPU in one compute
+dispatch, and does it again whenever the program, grow state or style changes.
+- The program is first flattened: transforms are folded into per-leaf affine maps, and values are kept in world units.
+- A 32^3 grid then covers the clip box. For each cell, interval arithmetic drops the operands that provably lose
+  everywhere in that cell, and the result is stored as an instruction bitmask plus [lo, hi] bounds.
+- The interpreters walk only the masked instructions. These give exactly the same f32 operations as the full program.
+- Distance-only queries in far cells (lo >= 0.5 scene radii) return lo.
+
+The highlight x-ray now interprets a small extracted program instead of tracking `hd` in the main interpreter.
+Highlight and grow accept primitive ranges. Off-screen targets (`{width, height}` + `readPixels()`) make the view usable
+under Node + Dawn. New style options: `culling`, `gridResolution`, `flatProgram`, `farCells` and `debugHits` (hit / owner
+output for parity tests).
+
+**Verified** on Dawn / mac2 (M3 Max), `tests/gpu/raymarch-cull.gpu.test.ts`, 10/10 pass. The full GPU suite also passes,
+111/111.
+- Probe tests: on 8 / 64 / 200-primitive chains, masked evaluation matches plain interpretation to float rounding, with
+  owners at least 99.9% equal, and far cells are lower bounds. The GPU grid matches the CPU mirror's far cells. The
+  highlight-range distance matches the CPU, and unflattenable programs fall back to the raw interpreter.
+- Full rendered frames (192x144, plain and grow + highlight range) at 24 / 128 / 300 primitives:
+  - grid without far cells vs the flat interpreter: identical pixels (byte compare);
+  - flat vs the raw interpreter: hit and owner agreement 1.0;
+  - culled with far cells vs raw: hit agreement >= 0.99978 and owner agreement >= 0.9946. Owners flip only on
+    boundary pixels, because the far bound changes sphere-tracing step sizes and the hit point moves within tolerance;
+  - shaded image mean |diff| <= 0.24/255, and at most 0.18% of pixels differ by more than 24/255.
+- Node: `tests/raymarch-cull.test.ts` checks the CPU mirror. The masked program is bit-exact inside every cell, and
+  intervals bound the value.
+
+**Benchmark** (`scripts/bench-raymarch-cull.ts`). Setup: mac2 M3 Max, 1024x768, full shading (shadows, AO, ground),
+synthetic fit-like chains, GPU frame time over 12 frames.
+
+| prims | raw ms | flat ms | culled ms | speedup | prims kept per surface cell | grid build ms | build-up anim frame raw / culled ms | hit / owner agree |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 24 | 21.3 | 6.2 | 1.48 | 14x | 3.1 | 0.39 | 21.8 / 1.55 | 0.99999 / 0.9999 |
+| 64 | 52.4 | 15.3 | 1.71 | 31x | 4.1 | 0.54 | 51.5 / 1.91 | 1.0 / 0.99999 |
+| 128 | 153.8 | 45.1 | 6.12 | 25x | 10.1 | 0.87 | 171.8 / 6.77 | 0.99999 / 0.9991 |
+| 300 | ~646 | 101.9 | 8.53 | 76x | 14.9 | 1.86 | ~638 / 8.48 | 0.99998 / 0.9989 |
+
+- At 300 primitives, a full-size raw frame hangs the GPU: the Metal watchdog fires and the device is lost. Raw is
+  therefore timed at 512x384 and multiplied by 4 (marked ~).
+- Flattening alone gives about 3.3x.
+- In the build-up animation frames, the grid is rebuilt every frame.
+- Far cells make no measurable difference here (8.53 ms vs 8.34 ms without them). They are kept because they are
+  conservative.
+- The compiled-shader renderer (`compiled-raymarch.ts`, 300 primitives 4-5 ms at 512x512 in a bare compute trace) is not
+  used by the app. A shader compile takes 0.3-0.7 s per structure change, and the animation changes structure every
+  step. The culled interpreter needs no compiles.
+
+**UI scaling (pure logic, Node-tested).**
+- `tree-layout.ts`: above 40 primitives, layout is compact by default (shorter boxes, chips only in tooltips) and the
+  chain spine is folded into segments of 20 primitives. Each folded segment is a 'group' box whose summary lists its
+  primitives and op counts. A 300-primitive chain becomes 15 boxes, and any set of expanded segments lays out without
+  overlaps (`tests/tree-layout.test.ts`).
+- `tree-view.ts`: clicking a group expands it, clicking an op of an expanded segment folds it again, and the segment
+  holding the highlight expands automatically. Highlights can be ranges.
+- `animation-plan.ts`: above 48 primitives, primitives grow in batches (`primitivesPerStep`, about 40 steps). 100
+  primitives build in 34 steps of 3 and 300 in 38 steps of 8, about 12 s instead of 105 s. `makeFrameApplier` grows
+  and highlights the whole batch with one prefix program per step. This is covered by `tests/animation-plan.test.ts`,
+  including a mock-view test of the applier.
+- A "Primitives per step" input was added to the animation card.
+
+**Unverified (browser only).** The following were not checked in a browser (Chrome is never used):
+- the folded and compact tree in the DOM: click, keyboard and scroll behaviour, and how it looks;
+- the new animation input and summary text;
+- on-page frame rates;
+- the canvas path of RaymarchView. Only the offscreen path ran under Dawn, though both share the same pipeline and
+  shader.

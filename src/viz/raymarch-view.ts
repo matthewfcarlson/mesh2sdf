@@ -17,6 +17,10 @@ import { packProgram, referenceChannel } from '../rpn/gpu';
 import { INSTRUCTION_FLOATS } from '../rpn/opcodes';
 import type { V3 } from '../rpn/math';
 import raymarchShader from '../shaders/raymarch.wgsl?raw';
+import gridShader from '../shaders/raymarch-grid.wgsl?raw';
+import {
+  FLAT_FLOATS, cullMargin, extractPrimitives, flattenProgram, gridLayout, leafOrdinals, programLength, type FlatProgram, type GridLayout,
+} from './raymarch-cull';
 import {
   DEFAULT_CAMERA, PRIMITIVE_PALETTE, cameraBasis, clampElevation, countProgramPrimitives, estimateSurfaceBounds,
   evaluateWithOwner, frameBounds, rayDirection, traceRay, type OrbitCamera,
@@ -54,6 +58,26 @@ export interface RaymarchStyle {
   /** Light direction relative to the camera: degrees (default azimuth +40 from camera, elevation 55) */
   lightAzimuthOffset?: number;
   lightElevation?: number;
+  /** Spatial culling grid (raymarch-cull.ts); default true. Off = interpret the whole program everywhere. */
+  culling?: boolean;
+  /** Culling grid cells per axis (default 32; lowered automatically for huge programs) */
+  gridResolution?: number;
+  /**
+   * Interpret the flattened program (transforms folded into the leaves; default true).
+   * False with culling off reproduces the plain raw-program interpreter (benchmarks / parity).
+   * The culling grid needs the flat program, so culling implies it.
+   */
+  flatProgram?: boolean;
+  /**
+   * Distance-only queries in far grid cells return the cell's lower bound (default true; culling only).
+   * Off, culled frames are bit-identical to the flat interpreter (the bound changes sphere-tracing step sizes).
+   */
+  farCells?: boolean;
+  /**
+   * Debug output instead of shading (tests / benchmarks): r = 1 on a hit, g / b = owner
+   * ordinal low / high byte (0xffff = none), straight from the main march.
+   */
+  debugHits?: boolean;
 }
 
 /** Reference distance field for the ghost surface (e.g. a DistanceField). */
@@ -81,11 +105,16 @@ const DEFAULT_STYLE: Required<Omit<RaymarchStyle, 'background' | 'baseColor' | '
   maxSteps: 160,
   lightAzimuthOffset: 40,
   lightElevation: 55,
+  culling: true,
+  gridResolution: 32,
+  flatProgram: true,
+  farCells: true,
+  debugHits: false,
 };
 
-export const RAYMARCH_UNIFORM_BYTES = 480;
+export const RAYMARCH_UNIFORM_BYTES = 528;
 const PALETTE_SLOTS = 16;
-const FLAG = { ground: 1, shadows: 2, ao: 4, edges: 8, ghost: 16, palette: 32, xray: 64, valid: 128 };
+const FLAG = { ground: 1, shadows: 2, ao: 4, edges: 8, ghost: 16, palette: 32, xray: 64, valid: 128, debugHits: 256 };
 
 const srgbToLinear = (c: number) => Math.pow(Math.max(0, Math.min(1, c)), 2.2);
 const lin = (c: readonly number[]): RGB => [srgbToLinear(c[0]), srgbToLinear(c[1]), srgbToLinear(c[2])];
@@ -110,6 +139,17 @@ export interface RaymarchFrameState {
   maxSteps: number;
   /** Linear RGB */
   palette: readonly RGB[];
+  /** Last highlighted / grown ordinal (ranges highlight..hlLast, growPrimitive..growLast); default = first */
+  hlLast?: number;
+  growLast?: number;
+  /** Culling grid (gridRes 0 = off) */
+  gridMin?: V3; gridCell?: number; gridRes?: number; gridWords?: number;
+  /** Distance-only queries return the cell's lower bound when it is >= farThreshold */
+  farThreshold?: number;
+  /** Highlight program location in the program buffer (instructions) */
+  hlOffset?: number; hlCount?: number;
+  /** Flat program instructions (0 = interpret the raw program) */
+  flatCount?: number;
 }
 
 /** Pack the Uniforms struct of raymarch.wgsl (RAYMARCH_UNIFORM_BYTES bytes). Colours are linear. */
@@ -134,21 +174,204 @@ export function packRaymarchUniforms(s: RaymarchFrameState): ArrayBuffer {
   const n = Math.min(PALETTE_SLOTS, s.palette.length);
   u[55] = n;
   for (let k = 0; k < n; k++) { v3(56 + 4 * k, s.palette[k]); f[59 + 4 * k] = 1; }
+  v3(120, s.gridMin ?? [0, 0, 0]); f[123] = s.gridCell ?? 1;
+  u[124] = s.gridRes ?? 0; u[125] = s.gridWords ?? 0; f[126] = s.farThreshold ?? 3e38; i[127] = s.hlLast ?? s.highlight;
+  i[128] = s.growLast ?? s.growPrimitive; u[129] = s.hlOffset ?? 0; u[130] = s.hlCount ?? 0; u[131] = s.flatCount ?? 0;
   return buf;
 }
 
+export const GRID_PARAM_BYTES = 48;
+
+/** Pack raymarch-grid.wgsl's GridParams. */
+export function packGridParams(layout: GridLayout, length: number, words: number, grow: { first: number; last: number; amount: number } | null): ArrayBuffer {
+  const buf = new ArrayBuffer(GRID_PARAM_BYTES);
+  const f = new Float32Array(buf), u = new Uint32Array(buf), i = new Int32Array(buf);
+  f[0] = layout.min[0]; f[1] = layout.min[1]; f[2] = layout.min[2]; f[3] = layout.cell;
+  u[4] = layout.res; u[5] = words; u[6] = length;
+  i[7] = grow ? grow.first : -1; i[8] = grow ? grow.last : -2; f[9] = grow ? grow.amount : 1;
+  f[10] = cullMargin(layout);
+  return buf;
+}
+
+/** Largest grid resolution <= wanted whose masks fit in maxBytes. */
+export function fitGridResolution(wanted: number, words: number, maxBytes: number): number {
+  let r = Math.max(1, Math.floor(wanted));
+  while (r > 4 && r ** 3 * words * 4 > maxBytes) r--;
+  return r;
+}
+
+/**
+ * GPU-side program state shared by RaymarchView and probeRaymarchSdf: the
+ * program buffer (main program, then the highlight program), per-instruction
+ * primitive ordinals, and the culling grid (cells + masks) with its builder.
+ */
+class ProgramResources {
+  programBuffer: GPUBuffer;
+  ordBuffer: GPUBuffer;
+  cellBuffer: GPUBuffer;
+  maskBuffer: GPUBuffer;
+  flatBuffer: GPUBuffer;
+  private readonly paramBuffer: GPUBuffer;
+  private readonly gridPipeline: GPUComputePipeline;
+  private gridBindGroup: GPUBindGroup | null = null;
+  /** Bumped whenever a buffer is reallocated (bind groups must be rebuilt) */
+  generation = 0;
+
+  main: Float32Array = new Float32Array(INSTRUCTION_FLOATS);
+  length = 0;
+  ords: Uint32Array = new Uint32Array(1);
+  hlOffset = 0;
+  hlCount = 0;
+  layout: GridLayout | null = null;
+  /** Flattened program (null: unsupported opcodes / malformed; no culling) */
+  flat: FlatProgram | null = null;
+  words = 1;
+
+  constructor(readonly device: GPUDevice) {
+    const mk = (label: string, size: number) => device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.programBuffer = mk('raymarch-program', INSTRUCTION_FLOATS * 4 * 8);
+    this.ordBuffer = mk('raymarch-ordinals', 4 * 8);
+    this.cellBuffer = mk('raymarch-cells', 16);
+    this.maskBuffer = mk('raymarch-masks', 16);
+    this.flatBuffer = mk('raymarch-flat', FLAT_FLOATS * 4 * 8);
+    this.paramBuffer = device.createBuffer({ label: 'raymarch-grid-params', size: GRID_PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const module = device.createShaderModule({ label: 'raymarch-grid', code: gridShader });
+    this.gridPipeline = device.createComputePipeline({ label: 'raymarch-grid', layout: 'auto', compute: { module, entryPoint: 'build' } });
+  }
+
+  /** Grow a buffer to at least `bytes` (contents are lost); true when reallocated. */
+  private ensure(name: 'programBuffer' | 'ordBuffer' | 'cellBuffer' | 'maskBuffer' | 'flatBuffer', bytes: number): boolean {
+    const b = this[name];
+    if (bytes <= b.size) return false;
+    const label = b.label;
+    b.destroy();
+    this[name] = this.device.createBuffer({ label, size: Math.max(bytes, b.size * 2), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.generation++;
+    this.gridBindGroup = null;
+    return true;
+  }
+
+  /** Upload the main program (clears the highlight program). */
+  setProgram(packed: Float32Array): void {
+    this.main = packed;
+    this.length = programLength(packed);
+    this.ords = leafOrdinals(packed, this.length);
+    this.flat = this.length ? flattenProgram(packed) : null;
+    this.words = Math.max(1, Math.ceil((this.flat?.count ?? 0) / 32));
+    this.hlOffset = this.length;
+    this.hlCount = 0;
+    const bytes = Math.max(1, this.length) * INSTRUCTION_FLOATS * 4;
+    this.ensure('programBuffer', bytes);
+    this.ensure('ordBuffer', Math.max(1, this.length) * 4);
+    if (this.length) {
+      this.device.queue.writeBuffer(this.programBuffer, 0, packed.buffer, packed.byteOffset, bytes);
+      this.device.queue.writeBuffer(this.ordBuffer, 0, this.ords as Uint32Array<ArrayBuffer>);
+    }
+    if (this.flat) {
+      this.ensure('flatBuffer', this.flat.data.byteLength);
+      this.device.queue.writeBuffer(this.flatBuffer, 0, this.flat.data as Float32Array<ArrayBuffer>);
+    }
+  }
+
+  /** Highlight program for primitives first..last (null clears). */
+  setHighlight(range: { first: number; last: number } | null): void {
+    if (!range) { this.hlCount = 0; return; }
+    const ex = extractPrimitives(this.main, range.first, range.last);
+    this.hlOffset = this.length;
+    this.hlCount = ex.ordinals.length;
+    if (!this.hlCount) return;
+    const grownP = this.ensure('programBuffer', (this.length + this.hlCount) * INSTRUCTION_FLOATS * 4);
+    const grownO = this.ensure('ordBuffer', (this.length + this.hlCount) * 4);
+    if ((grownP || grownO) && this.length) {
+      // reallocation dropped the main program: upload it again (and rebuild the grid from it)
+      this.device.queue.writeBuffer(this.programBuffer, 0, this.main.buffer, this.main.byteOffset, this.length * INSTRUCTION_FLOATS * 4);
+      this.device.queue.writeBuffer(this.ordBuffer, 0, this.ords as Uint32Array<ArrayBuffer>);
+    }
+    this.device.queue.writeBuffer(this.programBuffer, this.length * INSTRUCTION_FLOATS * 4, ex.code as Float32Array<ArrayBuffer>);
+    this.device.queue.writeBuffer(this.ordBuffer, this.length * 4, ex.ordinals as Uint32Array<ArrayBuffer>);
+  }
+
+  /** Lay out the grid (allocating cell / mask storage); returns false when culling is impossible. */
+  setGrid(layout: GridLayout | null): boolean {
+    this.layout = null;
+    if (!layout || !this.flat) return false;
+    const maxBytes = Math.min(this.device.limits.maxStorageBufferBindingSize, 96 * 1024 * 1024);
+    const res = fitGridResolution(layout.res, this.words, maxBytes);
+    const l = res === layout.res ? layout : { ...layout, cell: (layout.cell * layout.res) / res, res };
+    this.ensure('cellBuffer', res ** 3 * 8);
+    this.ensure('maskBuffer', res ** 3 * this.words * 4);
+    this.layout = l;
+    return true;
+  }
+
+  /** Encode the grid build (call after setGrid; grow as drawn this frame). */
+  encodeBuild(enc: GPUCommandEncoder, grow: { first: number; last: number; amount: number } | null): void {
+    const l = this.layout;
+    if (!l) return;
+    this.device.queue.writeBuffer(this.paramBuffer, 0, packGridParams(l, this.flat!.count, this.words, grow));
+    this.gridBindGroup ??= this.device.createBindGroup({
+      label: 'raymarch-grid',
+      layout: this.gridPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.paramBuffer } },
+        { binding: 1, resource: { buffer: this.flatBuffer } },
+        { binding: 2, resource: { buffer: this.cellBuffer } },
+        { binding: 3, resource: { buffer: this.maskBuffer } },
+      ],
+    });
+    const pass = enc.beginComputePass({ label: 'raymarch-grid' });
+    pass.setPipeline(this.gridPipeline);
+    pass.setBindGroup(0, this.gridBindGroup);
+    pass.dispatchWorkgroups(Math.ceil(l.res ** 3 / 64));
+    pass.end();
+  }
+
+  /** Uniform fields describing this state. */
+  uniformFields(farThreshold: number): Pick<RaymarchFrameState, 'instructionCount' | 'gridMin' | 'gridCell' | 'gridRes' | 'gridWords' | 'farThreshold' | 'hlOffset' | 'hlCount' | 'flatCount'> {
+    const l = this.layout;
+    return {
+      instructionCount: this.length,
+      gridMin: l ? l.min : [0, 0, 0], gridCell: l ? l.cell : 1, gridRes: l ? l.res : 0, gridWords: this.words,
+      farThreshold, hlOffset: this.hlOffset, hlCount: this.hlCount, flatCount: this.flat?.count ?? 0,
+    };
+  }
+
+  destroy(): void {
+    for (const b of [this.programBuffer, this.ordBuffer, this.cellBuffer, this.maskBuffer, this.flatBuffer, this.paramBuffer]) b.destroy();
+  }
+}
+
+/** Grid margin and far threshold for a scene radius (see raymarch-cull.ts). */
+export function cullingParams(bounds: BoundingBox, sceneRadius: number, res: number): { layout: GridLayout; farThreshold: number } {
+  return { layout: gridLayout(bounds, res, 0.25 * sceneRadius), farThreshold: 0.5 * sceneRadius };
+}
+
+/** Render target without a canvas (RaymarchView renders into a texture). */
+export interface OffscreenTarget {
+  width: number;
+  height: number;
+  /** Default rgba8unorm */
+  format?: GPUTextureFormat;
+}
+
+function isOffscreen(c: HTMLCanvasElement | OffscreenTarget): c is OffscreenTarget {
+  return typeof (c as HTMLCanvasElement).getContext !== 'function';
+}
+
 export class RaymarchView {
-  readonly context: GPUCanvasContext;
+  /** Null for an offscreen target */
+  readonly context: GPUCanvasContext | null;
   readonly format: GPUTextureFormat;
+  private offscreen: GPUTexture | null = null;
   private readonly pipeline: GPURenderPipeline;
   private readonly layout: GPUBindGroupLayout;
   private readonly uniformBuffer: GPUBuffer;
-  private programBuffer: GPUBuffer;
+  private readonly res: ProgramResources;
   private readonly dummyRef: GPUTexture;
   private bindGroup: GPUBindGroup | null = null;
+  private boundGeneration = -1;
 
   private program: Float32Array | null = null;
-  private instructionCount = 0;
   private valid = false;
   private bounds: BoundingBox | null = null;
   private target: V3 = [0, 0, 0];
@@ -156,26 +379,43 @@ export class RaymarchView {
   private groundY = 0;
   private primitiveCount = 0;
   private camera: OrbitCamera = { ...DEFAULT_CAMERA };
-  private highlight: number | null = null;
-  private grow: { primitive: number; amount: number } | null = null;
+  private highlight: { first: number; last: number } | null = null;
+  private grow: { first: number; last: number; amount: number } | null = null;
   private style: RaymarchStyle = {};
   private reference: ReferenceVolume | null = null;
   private destroyed = false;
+  /** Grid / highlight program must be rebuilt before the next frame */
+  private gridDirty = true;
+  private highlightDirty = true;
+  /** Grid state of the last built grid (to skip identical rebuilds) */
+  private builtKey = '';
 
-  constructor(readonly device: GPUDevice, readonly canvas: HTMLCanvasElement) {
-    const ctx = canvas.getContext('webgpu');
-    if (!ctx) throw new Error('RaymarchView: failed to get a WebGPU canvas context');
-    this.context = ctx;
-    this.format = navigator.gpu.getPreferredCanvasFormat();
-    ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
+  /**
+   * `canvas` is an HTML canvas (drawn through its WebGPU context) or an
+   * OffscreenTarget (rendered into an rgba8unorm texture, e.g. for tests or
+   * benchmarks without a browser; read back with readPixels()).
+   */
+  constructor(readonly device: GPUDevice, readonly canvas: HTMLCanvasElement | OffscreenTarget) {
+    if (isOffscreen(canvas)) {
+      this.context = null;
+      this.format = canvas.format ?? 'rgba8unorm';
+    } else {
+      const ctx = canvas.getContext('webgpu');
+      if (!ctx) throw new Error('RaymarchView: failed to get a WebGPU canvas context');
+      this.context = ctx;
+      this.format = navigator.gpu.getPreferredCanvasFormat();
+      ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
+    }
 
     const module = device.createShaderModule({ label: 'raymarch', code: raymarchShader });
+    const ro = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } });
     this.layout = device.createBindGroupLayout({
       label: 'raymarch',
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        ro(1),
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float', viewDimension: '3d' } },
+        ro(5), ro(6), ro(7), ro(8),
       ],
     });
     this.pipeline = device.createRenderPipeline({
@@ -188,27 +428,27 @@ export class RaymarchView {
     this.uniformBuffer = device.createBuffer({
       label: 'raymarch-uniforms', size: RAYMARCH_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    this.programBuffer = this.makeProgramBuffer(INSTRUCTION_FLOATS * 4 * 8);
+    this.res = new ProgramResources(device);
     this.dummyRef = device.createTexture({
       size: [1, 1, 1], dimension: '3d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.rebind();
   }
 
-  private makeProgramBuffer(size: number): GPUBuffer {
-    return this.device.createBuffer({
-      label: 'raymarch-program', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-  }
-
   private rebind(): void {
+    const r = this.res;
+    this.boundGeneration = r.generation;
     this.bindGroup = this.device.createBindGroup({
       label: 'raymarch',
       layout: this.layout,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: this.programBuffer } },
+        { binding: 1, resource: { buffer: r.programBuffer } },
         { binding: 2, resource: (this.reference?.texture ?? this.dummyRef).createView({ dimension: '3d' }) },
+        { binding: 5, resource: { buffer: r.ordBuffer } },
+        { binding: 6, resource: { buffer: r.cellBuffer } },
+        { binding: 7, resource: { buffer: r.maskBuffer } },
+        { binding: 8, resource: { buffer: r.flatBuffer } },
       ],
     });
   }
@@ -223,12 +463,11 @@ export class RaymarchView {
    */
   setProgram(program: EncodedRPN | Float32Array | null, bounds?: BoundingBox, options: { reframe?: boolean } = {}): void {
     if (!program) {
-      this.program = null; this.valid = false; this.instructionCount = 0; this.primitiveCount = 0;
+      this.program = null; this.valid = false; this.primitiveCount = 0;
       return;
     }
     const packed = packProgram(program);
     this.program = packed;
-    this.instructionCount = packed.length / INSTRUCTION_FLOATS;
     this.primitiveCount = countProgramPrimitives(packed);
     if (bounds) this.bounds = bounds;
     const b = this.bounds;
@@ -242,12 +481,10 @@ export class RaymarchView {
       this.radius = fr.radius;
       this.groundY = (tight ?? b).min.y;
     }
-    if (packed.byteLength > this.programBuffer.size) {
-      this.programBuffer.destroy();
-      this.programBuffer = this.makeProgramBuffer(Math.max(packed.byteLength, this.programBuffer.size * 2));
-      this.rebind();
-    }
-    this.device.queue.writeBuffer(this.programBuffer, 0, packed as Float32Array<ArrayBuffer>);
+    this.res.setProgram(packed);
+    this.gridDirty = true;
+    this.highlightDirty = true;
+    this.builtKey = '';
   }
 
   /** Reference distance field drawn as a translucent ghost (not owned). Null to remove. */
@@ -277,22 +514,37 @@ export class RaymarchView {
     return this.primitiveCount;
   }
 
-  /** Primitive ordinal (program order) to emphasize, or null. */
-  setHighlight(index: number | null): void {
-    this.highlight = index == null || index < 0 ? null : index;
+  /** Primitive ordinal (program order) to emphasize, or null; `last` highlights index..last together. */
+  setHighlight(index: number | null, last = index): void {
+    const next = index == null || index < 0 ? null : { first: index, last: Math.max(index, last ?? index) };
+    const cur = this.highlight;
+    if (cur?.first === next?.first && cur?.last === next?.last) return;
+    this.highlight = next;
+    this.highlightDirty = true;
+  }
+
+  /** Highlighted primitive range, or null. */
+  getHighlight(): { first: number; last: number } | null {
+    return this.highlight ? { ...this.highlight } : null;
   }
 
   /**
-   * Grow-in effect for build-up animations: primitive `index` is drawn
-   * scaled by `amount` about its local origin (its centre for fitted
-   * primitives), so 0 hides it and 1 shows it fully; unions grow in,
-   * subtractions cut in. Null clears.
+   * Grow-in effect for build-up animations: primitive `index` (or the range
+   * index..last) is drawn scaled by `amount` about its local origin (its
+   * centre for fitted primitives), so 0 hides it and 1 shows it fully;
+   * unions grow in, subtractions cut in. Null clears. The culling grid is
+   * rebuilt on the GPU for every new amount (one compute dispatch).
    */
-  setGrow(index: number | null, amount = 1): void {
-    this.grow = index == null ? null : { primitive: index, amount: Math.max(0, Math.min(1, amount)) };
+  setGrow(index: number | null, amount = 1, last = index): void {
+    const next = index == null ? null : { first: index, last: Math.max(index, last ?? index), amount: Math.max(0, Math.min(1, amount)) };
+    const cur = this.grow;
+    if (cur?.first === next?.first && cur?.last === next?.last && cur?.amount === next?.amount) return;
+    this.grow = next;
+    this.gridDirty = true;
   }
 
   setStyle(style: Partial<RaymarchStyle>): void {
+    if ('culling' in style || 'gridResolution' in style) this.gridDirty = true;
     this.style = { ...this.style, ...style };
   }
 
@@ -306,14 +558,16 @@ export class RaymarchView {
    */
   resize(width?: number, height?: number, maxPixelRatio = 2): void {
     const dpr = Math.min(maxPixelRatio, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
-    const w = Math.max(1, Math.round(width ?? this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.round(height ?? this.canvas.clientHeight * dpr));
+    const c = this.canvas;
+    const w = Math.max(1, Math.round(width ?? (isOffscreen(c) ? c.width : c.clientWidth * dpr)));
+    const h = Math.max(1, Math.round(height ?? (isOffscreen(c) ? c.height : c.clientHeight * dpr)));
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== h) this.canvas.height = h;
   }
 
   private frameState(): RaymarchFrameState {
     const st = { ...DEFAULT_STYLE, ...this.style };
+    const cull = this.res.uniformFields(0.5 * this.radius);
     const theme = THEMES[st.theme];
     const bg = st.background ?? theme;
     const cam = { ...DEFAULT_CAMERA, ...this.camera };
@@ -334,11 +588,16 @@ export class RaymarchView {
     if (st.colorByPrimitive) flags |= FLAG.palette;
     if (st.xray) flags |= FLAG.xray;
     if (this.valid && this.program) flags |= FLAG.valid;
+    if (st.debugHits) flags |= FLAG.debugHits;
+    if (!st.culling && !st.flatProgram) cull.flatCount = 0;
+    if (!st.farCells) cull.farThreshold = 3e38;
     return {
       ...basis,
       aspect: w / h, width: w, height: h,
-      instructionCount: this.program ? this.instructionCount : 0,
-      highlight: this.highlight ?? -1,
+      ...cull,
+      instructionCount: this.program ? cull.instructionCount : 0,
+      highlight: this.highlight ? this.highlight.first : -1,
+      hlLast: this.highlight ? this.highlight.last : -2,
       boxMin: [b.min.x - pad, b.min.y - pad, b.min.z - pad],
       boxMax: [b.max.x + pad, b.max.y + pad, b.max.z + pad],
       groundY: this.groundY,
@@ -350,7 +609,8 @@ export class RaymarchView {
       refVoxel: ref ? (ref.bounds.max.x - ref.bounds.min.x) / ref.resolution : 1,
       refRes: ref ? ref.resolution : 1,
       refChannel: ref ? referenceChannel(ref.texture.format) : 0,
-      growPrimitive: this.grow ? this.grow.primitive : -1,
+      growPrimitive: this.grow ? this.grow.first : -1,
+      growLast: this.grow ? this.grow.last : -2,
       growAmount: this.grow ? this.grow.amount : 1,
       ghostColor: lin(st.ghostColor ?? theme.ghost),
       ghostOpacity: st.ghostOpacity ?? theme.ghostOpacity,
@@ -361,15 +621,42 @@ export class RaymarchView {
     };
   }
 
+  /** Bring the highlight program and culling grid up to date (encodes the grid build into `enc`). */
+  private prepare(enc: GPUCommandEncoder): void {
+    const r = this.res;
+    if (this.highlightDirty) {
+      r.setHighlight(this.program && this.highlight ? this.highlight : null);
+      this.highlightDirty = false;
+    }
+    if (this.gridDirty) {
+      const st = { ...DEFAULT_STYLE, ...this.style };
+      const on = !!(st.culling && this.program && this.valid && this.bounds);
+      const key = on ? JSON.stringify([st.gridResolution, this.radius, this.bounds, this.grow]) : 'off';
+      if (key !== this.builtKey) {
+        if (on && r.setGrid(cullingParams(this.bounds!, this.radius, st.gridResolution).layout)) r.encodeBuild(enc, this.grow);
+        else r.setGrid(null);
+        this.builtKey = key;
+      }
+      this.gridDirty = false;
+    }
+    if (r.generation !== this.boundGeneration) this.rebind();
+  }
+
+  /** Culling grid currently in use (null = interpreting the full program). */
+  getCullingGrid(): GridLayout | null {
+    return this.res.layout ? { ...this.res.layout } : null;
+  }
+
   /** Draw one frame into the canvas (call again after any change). */
   render(): void {
     if (this.destroyed || !this.bindGroup) return;
     const { device } = this;
-    device.queue.writeBuffer(this.uniformBuffer, 0, packRaymarchUniforms(this.frameState()));
     const enc = device.createCommandEncoder({ label: 'raymarch' });
+    this.prepare(enc);
+    device.queue.writeBuffer(this.uniformBuffer, 0, packRaymarchUniforms(this.frameState()));
     const pass = enc.beginRenderPass({
       colorAttachments: [{
-        view: this.context.getCurrentTexture().createView(),
+        view: this.targetTexture().createView(),
         loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 },
       }],
     });
@@ -380,13 +667,45 @@ export class RaymarchView {
     device.queue.submit([enc.finish()]);
   }
 
+  private targetTexture(): GPUTexture {
+    if (this.context) return this.context.getCurrentTexture();
+    const { width, height } = this.canvas;
+    if (!this.offscreen || this.offscreen.width !== width || this.offscreen.height !== height) {
+      this.offscreen?.destroy();
+      this.offscreen = this.device.createTexture({
+        label: 'raymarch-offscreen', size: [width, height], format: this.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+    }
+    return this.offscreen;
+  }
+
+  /** Offscreen targets: RGBA8 pixels of the last frame (rows top to bottom). */
+  async readPixels(): Promise<Uint8Array> {
+    if (!this.offscreen) throw new Error('RaymarchView.readPixels: offscreen target only (render first)');
+    const { width, height } = this.offscreen;
+    const bpr = Math.ceil((width * 4) / 256) * 256;
+    const buf = this.device.createBuffer({ size: bpr * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: this.offscreen }, { buffer: buf, bytesPerRow: bpr }, [width, height]);
+    this.device.queue.submit([enc.finish()]);
+    await buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(buf.getMappedRange());
+    const out = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) out.set(src.subarray(y * bpr, y * bpr + width * 4), y * width * 4);
+    buf.unmap();
+    buf.destroy();
+    return out;
+  }
+
   /**
    * Primitive under a canvas position (CSS pixels relative to the canvas),
    * or null. CPU sphere trace using the same camera and owner rules.
    */
   pick(x: number, y: number): number | null {
     if (!this.program || !this.valid || !this.bounds) return null;
-    const rect = this.canvas.getBoundingClientRect();
+    const c = this.canvas;
+    const rect = isOffscreen(c) ? { width: c.width, height: c.height } : c.getBoundingClientRect();
     const w = rect.width || this.canvas.width, h = rect.height || this.canvas.height;
     const cam = { ...DEFAULT_CAMERA, ...this.camera };
     const basis = cameraBasis(cam, cam.target ?? this.target, this.radius);
@@ -399,9 +718,10 @@ export class RaymarchView {
     if (this.destroyed) return;
     this.destroyed = true;
     this.uniformBuffer.destroy();
-    this.programBuffer.destroy();
+    this.res.destroy();
     this.dummyRef.destroy();
-    this.context.unconfigure();
+    this.offscreen?.destroy();
+    this.context?.unconfigure();
   }
 }
 
@@ -485,24 +805,50 @@ export function attachOrbitControls(canvas: HTMLCanvasElement, view: RaymarchVie
 
 /**
  * Evaluate raymarch.wgsl's sdf() at points on the GPU (testing / parity).
- * Returns 4 floats per point: distance, owner (-1 invalid), highlight distance, 0.
+ * Returns 4 floats per point: distance, owner (-1 invalid), highlight distance
+ * (distance to the highlighted primitives alone, 1e9 if none), sdf_d().
+ * With `cull`, the culling grid is built first (as in RaymarchView) and the
+ * masked interpreters / far-cell bounds are exercised.
  */
 export async function probeRaymarchSdf(
   device: GPUDevice,
   program: EncodedRPN | Float32Array,
   points: Float32Array,
-  options: { highlight?: number; growPrimitive?: number; growAmount?: number } = {}
+  options: {
+    highlight?: number; highlightLast?: number; growPrimitive?: number; growLast?: number; growAmount?: number;
+    cull?: { bounds: BoundingBox; sceneRadius: number; resolution?: number };
+    /** false: force the raw interpreter (default: flat when the program flattens) */
+    flat?: boolean;
+  } = {}
 ): Promise<Float32Array> {
   const packed = packProgram(program);
   const n = Math.floor(points.length / 3);
+  const res = new ProgramResources(device);
+  res.setProgram(packed);
+  const hl = options.highlight ?? -1;
+  if (hl >= 0) res.setHighlight({ first: hl, last: options.highlightLast ?? hl });
+  const gp = options.growPrimitive ?? -1;
+  const grow = gp >= 0 ? { first: gp, last: options.growLast ?? gp, amount: Math.max(0, Math.min(1, options.growAmount ?? 1)) } : null;
+  let far = 3e38;
+  const enc = device.createCommandEncoder();
+  if (options.cull) {
+    const c = cullingParams(options.cull.bounds, options.cull.sceneRadius, options.cull.resolution ?? DEFAULT_STYLE.gridResolution);
+    if (res.setGrid(c.layout)) { res.encodeBuild(enc, grow); far = c.farThreshold; }
+  }
   const module = device.createShaderModule({ label: 'raymarch-probe', code: raymarchShader });
   const pipeline = device.createComputePipeline({ label: 'raymarch-probe', layout: 'auto', compute: { module, entryPoint: 'probe' } });
   const uni = new ArrayBuffer(RAYMARCH_UNIFORM_BYTES);
   const u = new Uint32Array(uni), i = new Int32Array(uni), f = new Float32Array(uni);
-  u[11] = packed.length / INSTRUCTION_FLOATS;
-  i[15] = options.highlight ?? -1;
-  i[42] = options.growPrimitive ?? -1;
-  f[43] = options.growAmount ?? 1;
+  const fields = res.uniformFields(far);
+  u[11] = fields.instructionCount;
+  i[15] = hl;
+  i[127] = hl >= 0 ? options.highlightLast ?? hl : -2;
+  i[42] = grow ? grow.first : -1;
+  i[128] = grow ? grow.last : -2;
+  f[43] = grow ? grow.amount : 1;
+  const l = res.layout;
+  if (l) { f[120] = l.min[0]; f[121] = l.min[1]; f[122] = l.min[2]; f[123] = l.cell; u[124] = l.res; }
+  u[125] = fields.gridWords!; f[126] = far; u[129] = fields.hlOffset!; u[130] = fields.hlCount!; u[131] = options.flat === false ? 0 : fields.flatCount!;
   const mk = (data: ArrayBuffer | Float32Array, usage: GPUBufferUsageFlags) => {
     const b = device.createBuffer({ size: Math.max(16, data.byteLength), usage, mappedAtCreation: true });
     new Uint8Array(b.getMappedRange()).set(new Uint8Array(data instanceof Float32Array ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) : data));
@@ -512,7 +858,6 @@ export async function probeRaymarchSdf(
   const pts = new Float32Array(Math.max(1, n) * 4);
   for (let k = 0; k < n; k++) pts.set(points.subarray(3 * k, 3 * k + 3), 4 * k);
   const ub = mk(uni, GPUBufferUsage.UNIFORM);
-  const pb = mk(packed, GPUBufferUsage.STORAGE);
   const ib = mk(pts.subarray(0, n * 4), GPUBufferUsage.STORAGE);
   const ob = device.createBuffer({ size: Math.max(16, n * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const rb = device.createBuffer({ size: Math.max(16, n * 16), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -520,12 +865,15 @@ export async function probeRaymarchSdf(
     layout: pipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: ub } },
-      { binding: 1, resource: { buffer: pb } },
+      { binding: 1, resource: { buffer: res.programBuffer } },
       { binding: 3, resource: { buffer: ib } },
       { binding: 4, resource: { buffer: ob } },
+      { binding: 5, resource: { buffer: res.ordBuffer } },
+      { binding: 6, resource: { buffer: res.cellBuffer } },
+      { binding: 7, resource: { buffer: res.maskBuffer } },
+      { binding: 8, resource: { buffer: res.flatBuffer } },
     ],
   });
-  const enc = device.createCommandEncoder();
   const pass = enc.beginComputePass();
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bg);
@@ -536,6 +884,7 @@ export async function probeRaymarchSdf(
   await rb.mapAsync(GPUMapMode.READ);
   const out = new Float32Array(rb.getMappedRange().slice(0, n * 16));
   rb.unmap();
-  for (const b of [ub, pb, ib, ob, rb]) b.destroy();
+  for (const b of [ub, ib, ob, rb]) b.destroy();
+  res.destroy();
   return out;
 }

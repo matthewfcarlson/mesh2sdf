@@ -3,8 +3,10 @@
 import { FrameSequencer, type SequenceFrame } from '../viz/recorder';
 
 export interface AnimationSettings {
-  /** Seconds each primitive takes to grow in */
+  /** Seconds each step (primitivesPerStep primitives) takes to grow in */
   secondsPerPrimitive: number;
+  /** Primitives that grow in together per step (large fits: batches keep the build short) */
+  primitivesPerStep: number;
   /** Hold after each primitive, seconds */
   holdSeconds: number;
   /** Extra hold at the end, seconds */
@@ -21,6 +23,7 @@ export interface AnimationSettings {
 
 export const DEFAULT_ANIMATION_SETTINGS: AnimationSettings = {
   secondsPerPrimitive: 1,
+  primitivesPerStep: 1,
   holdSeconds: 0.3,
   finalHoldSeconds: 1.5,
   spinDegreesPerSecond: 30,
@@ -35,6 +38,7 @@ export const FPS_OPTIONS = [24, 30, 60] as const;
 export const RESOLUTION_PRESETS = ['640x360', '1280x720', '1920x1080'] as const;
 /** Hard cap so a typo cannot queue an unbounded recording. */
 export const MAX_FRAMES = 20000;
+export const MAX_PRIMITIVES_PER_STEP = 500;
 
 export function parseResolution(s: string): { width: number; height: number } | null {
   const m = /^\s*(\d{2,5})\s*[x×]\s*(\d{2,5})\s*$/i.exec(s);
@@ -52,6 +56,7 @@ export function resolveAnimationSettings(s: Partial<AnimationSettings> = {}): An
   const fps = (FPS_OPTIONS as readonly number[]).includes(s.fps as number) ? (s.fps as number) : D.fps;
   return {
     secondsPerPrimitive: clampNum(s.secondsPerPrimitive, D.secondsPerPrimitive, 0.05, 30),
+    primitivesPerStep: Math.round(clampNum(s.primitivesPerStep, D.primitivesPerStep, 1, MAX_PRIMITIVES_PER_STEP)),
     holdSeconds: clampNum(s.holdSeconds, D.holdSeconds, 0, 30),
     finalHoldSeconds: clampNum(s.finalHoldSeconds, D.finalHoldSeconds, 0, 60),
     spinDegreesPerSecond: clampNum(s.spinDegreesPerSecond, D.spinDegreesPerSecond, -720, 720),
@@ -65,6 +70,11 @@ export function resolveAnimationSettings(s: Partial<AnimationSettings> = {}): An
 
 export interface AnimationPlan {
   sequencer: FrameSequencer;
+  /** Primitives in the build and per animation step (the last step may hold fewer) */
+  primitiveCount: number;
+  primitivesPerStep: number;
+  /** Animation steps = ceil(primitiveCount / primitivesPerStep) */
+  stepCount: number;
   framesPerStep: number;
   frameCount: number;
   duration: number;
@@ -72,8 +82,18 @@ export interface AnimationPlan {
   tooLong: boolean;
 }
 
-export function planAnimation(settings: AnimationSettings, stepCount: number, startAzimuth = 35): AnimationPlan {
+/** Primitives grown in at animation step `step` (inclusive range). */
+export function stepPrimitives(step: number, primitivesPerStep: number, primitiveCount: number): { first: number; last: number } {
+  const b = Math.max(1, Math.floor(primitivesPerStep));
+  const first = Math.max(0, Math.min(primitiveCount - 1, step * b));
+  return { first, last: Math.max(first, Math.min(primitiveCount - 1, first + b - 1)) };
+}
+
+/** Plan the build-up of `primitiveCount` primitives (settings.primitivesPerStep per step). */
+export function planAnimation(settings: AnimationSettings, primitiveCount: number, startAzimuth = 35): AnimationPlan {
   const framesPerStep = Math.max(1, Math.round(settings.secondsPerPrimitive * settings.fps));
+  const primitivesPerStep = Math.max(1, Math.round(settings.primitivesPerStep ?? 1));
+  const stepCount = Math.ceil(Math.max(0, primitiveCount) / primitivesPerStep);
   const sequencer = new FrameSequencer({
     steps: stepCount,
     framesPerStep,
@@ -86,29 +106,50 @@ export function planAnimation(settings: AnimationSettings, stepCount: number, st
     easing: 'easeOut',
   });
   return {
-    sequencer, framesPerStep, frameCount: sequencer.frameCount, duration: sequencer.duration,
+    sequencer, primitiveCount, primitivesPerStep, stepCount, framesPerStep, frameCount: sequencer.frameCount, duration: sequencer.duration,
     tooLong: sequencer.frameCount > MAX_FRAMES,
   };
 }
 
+/** Steps above which primitives are batched (a 0.35 s step per primitive would exceed ~17 s). */
+export const MAX_SINGLE_STEPS = 48;
+/** Target number of animation steps for batched builds. */
+export const BATCHED_STEPS = 40;
+
 /**
- * Per-primitive timing for a build of `stepCount` primitives: the defaults
- * up to 8 primitives, then shorter steps so the build-up stays around
- * 12 s (24 primitives: 0.4 s grow + 0.1 s hold each).
+ * Timing for a build of `primitiveCount` primitives: the defaults up to 8
+ * primitives, then shorter steps so the build-up stays around 12 s
+ * (24 primitives: 0.4 s grow + 0.1 s hold each). Above MAX_SINGLE_STEPS
+ * primitives they grow in batches (about BATCHED_STEPS steps of 0.35 s:
+ * 100 primitives -> 34 steps of 3, 300 -> 38 steps of 8), keeping the
+ * build-up near 13 s instead of 0.35 s per primitive (105 s for 300).
  */
-export function suggestedTiming(stepCount: number): Pick<AnimationSettings, 'secondsPerPrimitive' | 'holdSeconds'> {
+export function suggestedTiming(primitiveCount: number): Pick<AnimationSettings, 'secondsPerPrimitive' | 'holdSeconds' | 'primitivesPerStep'> {
   const D = DEFAULT_ANIMATION_SETTINGS;
-  if (stepCount <= 8) return { secondsPerPrimitive: D.secondsPerPrimitive, holdSeconds: D.holdSeconds };
-  const perStep = Math.max(0.35, 12 / stepCount);
+  if (primitiveCount <= 8) return { secondsPerPrimitive: D.secondsPerPrimitive, holdSeconds: D.holdSeconds, primitivesPerStep: 1 };
+  const primitivesPerStep = primitiveCount > MAX_SINGLE_STEPS ? Math.ceil(primitiveCount / BATCHED_STEPS) : 1;
+  const steps = Math.ceil(primitiveCount / primitivesPerStep);
+  const perStep = Math.max(0.35, 12 / steps);
   const hold = Math.round(0.2 * perStep * 20) / 20;
-  return { secondsPerPrimitive: Math.round((perStep - hold) * 20) / 20, holdSeconds: hold };
+  return { secondsPerPrimitive: Math.round((perStep - hold) * 20) / 20, holdSeconds: hold, primitivesPerStep };
+}
+
+/**
+ * Primitives to highlight for a frame: the step's newest primitives, except in
+ * the final hold (fully built). `primitivesPerStep` = 1 gives { first: last: stepIndex }.
+ */
+export function newestRange(
+  frame: SequenceFrame, primitiveCount: number, enabled: boolean, primitivesPerStep = 1
+): { first: number; last: number } | null {
+  if (!enabled || primitiveCount <= 0) return null;
+  const steps = Math.ceil(primitiveCount / Math.max(1, Math.floor(primitivesPerStep)));
+  if (frame.stepIndex >= steps - 1 && frame.blend >= 1) return null;
+  return stepPrimitives(frame.stepIndex, primitivesPerStep, primitiveCount);
 }
 
 /** Primitive to highlight for a frame: the newest one, except in the final hold (fully built). */
 export function newestHighlight(frame: SequenceFrame, stepCount: number, enabled: boolean): number | null {
-  if (!enabled || stepCount <= 0) return null;
-  if (frame.stepIndex === stepCount - 1 && frame.blend >= 1) return null;
-  return frame.stepIndex;
+  return newestRange(frame, stepCount, enabled, 1)?.first ?? null;
 }
 
 /** 'Show first k of N primitives' with k clamped into [1, N]. */

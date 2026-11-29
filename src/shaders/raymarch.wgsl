@@ -10,6 +10,14 @@
 //   transforms                  preserve the owner
 // Keep in sync with sdf-eval.wgsl and src/viz/raymarch-cpu.ts
 // (evaluateWithOwner, the CPU mirror used for tests and picking).
+//
+// Spatial culling: raymarch-grid.wgsl builds a uniform grid over the clip
+// box whose cells hold the bitmask of instructions that can affect the value
+// inside the cell (dominated operands dropped) plus [lo, hi] bounds; the
+// interpreters walk only the masked instructions (exact, see
+// src/viz/raymarch-cull.ts) and distance-only queries in far cells
+// (lo >= far_t) return lo. Primitive ordinals come from leaf_ord (the masked
+// walk skips leaves, so they cannot be counted on the fly).
 
 struct Uniforms {
     cam_pos: vec3f,
@@ -19,7 +27,7 @@ struct Uniforms {
     cam_up: vec3f,
     instruction_count: u32,
     cam_fwd: vec3f,
-    highlight: i32,          // primitive ordinal, -1 = none
+    highlight: i32,          // first highlighted primitive ordinal, -1 = none
     box_min: vec3f,
     ground_y: f32,
     box_max: vec3f,
@@ -40,6 +48,16 @@ struct Uniforms {
     max_steps: u32,
     palette_size: u32,
     palette: array<vec4f, 16>,
+    grid_min: vec3f,         // culling grid (raymarch-grid.wgsl); grid_res 0 = off
+    grid_cell: f32,
+    grid_res: u32,
+    grid_words: u32,         // mask words per cell
+    far_t: f32,              // distance-only queries return the cell bound when lo >= far_t
+    hl_last: i32,            // highlighted primitives: highlight..hl_last
+    grow_last: i32,          // grown primitives: grow_prim..grow_last
+    hl_offset: u32,          // highlight program: instructions hl_offset .. hl_offset + hl_count
+    hl_count: u32,
+    flat_count: u32,         // flat program instructions (0 = use the raw program)
 }
 
 const FLAG_GROUND: u32 = 1u;
@@ -50,9 +68,14 @@ const FLAG_GHOST: u32 = 16u;
 const FLAG_PALETTE: u32 = 32u;
 const FLAG_XRAY: u32 = 64u;      // show the full highlighted primitive as an x-ray overlay
 const FLAG_VALID: u32 = 128u;    // program present and structurally valid
+const FLAG_DEBUG_HITS: u32 = 256u; // output hit / owner instead of shading (tests, benchmarks)
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> program: array<vec4f>;
+@group(0) @binding(5) var<storage, read> leaf_ord: array<u32>;   // primitive ordinal per instruction
+@group(0) @binding(6) var<storage, read> cells: array<vec2f>;    // culling grid: [lo, hi] per cell
+@group(0) @binding(7) var<storage, read> masks: array<u32>;      // culling grid: flat-instruction bitmask per cell
+@group(0) @binding(8) var<storage, read> flat: array<vec4f>;     // flat program (raymarch-cull.ts), 5 vec4 per instruction
 
 const MAX_DEPTH: u32 = 16u;
 const NO_OWNER: u32 = 0xffffffffu;
@@ -96,8 +119,6 @@ struct Sample {
     // Colour blend inside SMOOTH_* fillets: secondary owner and its weight (0..0.5).
     owner2: u32,
     blend: f32,
-    // World distance to the highlighted primitive alone (1e9 if none).
-    hd: f32,
 }
 
 // Primitive distance in its local frame (same formulas as sdf-eval.wgsl).
@@ -116,28 +137,90 @@ fn prim_dist(op: u32, p: vec3f, r0: vec4f, r1: vec4f) -> f32 {
     return dot(p, vec3f(r0.y, r0.z, r0.w)) - r1.x;
 }
 
-// Distance only: the same interpreter without owner / highlight tracking
-// (fewer live arrays, used for marching, normals, shadows and AO).
-// Must stay equivalent to sdf().d; the probe entry checks both.
-fn sdf_d(p_world: vec3f) -> f32 {
+// ---------------------------------------------------------------- instruction sources
+// The interpreters walk an instruction source: a contiguous range (the whole
+// program, or the highlight program appended after it) or a culling-grid
+// cell's bitmask (raymarch-grid.wgsl; see src/viz/raymarch-cull.ts for why
+// interpreting only the kept instructions is exact inside the cell).
+const DONE: u32 = 0xffffffffu;
+
+struct Iter {
+    idx: u32,
+    end: u32,
+    base: u32,
+    word: u32,
+    bits: u32,
+    masked: bool,
+}
+
+fn iter_range(a: u32, b: u32) -> Iter {
+    return Iter(a, b, 0u, 0u, 0u, false);
+}
+
+fn iter_cell(ci: u32) -> Iter {
+    let base = ci * u.grid_words;
+    return Iter(0u, u.grid_words, base, 0u, masks[base], true);
+}
+
+fn iter_next(it: ptr<function, Iter>) -> u32 {
+    if (!(*it).masked) {
+        let i = (*it).idx;
+        if (i >= (*it).end) { return DONE; }
+        (*it).idx = i + 1u;
+        return i;
+    }
+    loop {
+        let b = (*it).bits;
+        if (b != 0u) {
+            (*it).bits = b & (b - 1u);
+            return (*it).word * 32u + countTrailingZeros(b);
+        }
+        (*it).word = (*it).word + 1u;
+        if ((*it).word >= (*it).end) { return DONE; }
+        (*it).bits = masks[(*it).base + (*it).word];
+    }
+}
+
+// Culling-grid cell containing p, or -1 (outside the grid / culling off).
+fn cell_of(p: vec3f) -> i32 {
+    if (u.grid_res == 0u) { return -1; }
+    let g = (p - u.grid_min) / u.grid_cell;
+    let r = f32(u.grid_res);
+    if (any(g < vec3f(0.0)) || any(g >= vec3f(r))) { return -1; }
+    let c = vec3u(g);
+    return i32(c.x + u.grid_res * (c.y + u.grid_res * c.z));
+}
+
+fn grow_scale(leaf: u32) -> f32 {
+    if (u.grow_prim >= 0 && leaf >= u32(u.grow_prim) && i32(leaf) <= u.grow_last) { return max(u.grow_amount, 1e-3); }
+    return 1.0;
+}
+
+fn in_highlight(owner: u32) -> bool {
+    return u.highlight >= 0 && owner != NO_OWNER && owner >= u32(u.highlight) && i32(owner) <= u.hl_last;
+}
+
+// Distance only: the interpreter without owner tracking (fewer live arrays;
+// used for marching, normals, shadows and AO). Must stay equivalent to
+// run_s().d; the probe entry checks both.
+fn run_d(p_world: vec3f, it: ptr<function, Iter>) -> f32 {
     var p = p_world;
     var vs: array<f32, 16>;
     var vsp: u32 = 0u;
     var xp: array<vec3f, 16>;
     var xf: array<f32, 16>;
     var xsp: u32 = 0u;
-    var leaf: i32 = 0;
-    for (var i: u32 = 0u; i < u.instruction_count; i++) {
+    loop {
+        let i = iter_next(it);
+        if (i == DONE) { break; }
         let r0 = program[2u * i];
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
         if (op >= OP_SPHERE && op <= OP_PLANE) {
             if (vsp >= MAX_DEPTH) { return nan_f32(); }
-            var gs = 1.0;
-            if (leaf == u.grow_prim) { gs = max(u.grow_amount, 1e-3); }
+            let gs = grow_scale(leaf_ord[i]);
             vs[vsp] = prim_dist(op, p / gs, r0, program[2u * i + 1u]) * gs;
             vsp++;
-            leaf++;
         } else if (op >= OP_UNION && op <= OP_SMOOTH_SUBTRACT) {
             if (vsp < 2u) { return nan_f32(); }
             let b = vs[vsp - 1u];
@@ -177,7 +260,121 @@ fn sdf_d(p_world: vec3f) -> f32 {
     return vs[0];
 }
 
-fn sdf(p_world: vec3f) -> Sample {
+// ---------------------------------------------------------------- flat programs
+// Transforms folded into the leaves (affine rows in v2..v4, scale in v1.y),
+// values in world units, smooth widths pre-scaled; see raymarch-cull.ts.
+fn flat_leaf(i: u32, p: vec3f) -> f32 {
+    let r0 = flat[5u * i];
+    let r1 = flat[5u * i + 1u];
+    let a = flat[5u * i + 2u];
+    let b = flat[5u * i + 3u];
+    let c = flat[5u * i + 4u];
+    let q = vec3f(dot(a.xyz, p) + a.w, dot(b.xyz, p) + b.w, dot(c.xyz, p) + c.w);
+    let gs = grow_scale(u32(r1.z));
+    return prim_dist(u32(r0.x + 0.5), q / gs, r0, r1) * gs * r1.y;
+}
+
+fn run_fd(p: vec3f, it: ptr<function, Iter>) -> f32 {
+    var vs: array<f32, 16>;
+    var vsp: u32 = 0u;
+    loop {
+        let i = iter_next(it);
+        if (i == DONE) { break; }
+        let r0 = flat[5u * i];
+        let op = u32(r0.x + 0.5);
+        if (op <= OP_PLANE) {
+            vs[min(vsp, MAX_DEPTH - 1u)] = flat_leaf(i, p);
+            vsp++;
+        } else {
+            let b = vs[vsp - 1u];
+            let a = vs[vsp - 2u];
+            vsp--;
+            var v = 0.0;
+            if (op == OP_UNION) { v = min(a, b); }
+            else if (op == OP_INTERSECT) { v = max(a, b); }
+            else if (op == OP_SUBTRACT) { v = max(a, -b); }
+            else if (op == OP_SMOOTH_UNION) { v = smooth_min(a, b, r0.y); }
+            else { v = -smooth_min(-a, b, r0.y); }
+            vs[vsp - 1u] = v;
+        }
+    }
+    return vs[0];
+}
+
+fn run_fs(p: vec3f, it: ptr<function, Iter>) -> Sample {
+    var vs: array<f32, 16>;
+    var os: array<u32, 16>;
+    var os2: array<u32, 16>;
+    var ow: array<f32, 16>;
+    var vsp: u32 = 0u;
+    loop {
+        let i = iter_next(it);
+        if (i == DONE) { break; }
+        let r0 = flat[5u * i];
+        let op = u32(r0.x + 0.5);
+        if (op <= OP_PLANE) {
+            let j = min(vsp, MAX_DEPTH - 1u);
+            let leaf = u32(flat[5u * i + 1u].z);
+            vs[j] = flat_leaf(i, p);
+            os[j] = leaf;
+            os2[j] = leaf;
+            ow[j] = 0.0;
+            vsp++;
+        } else {
+            let b = vs[vsp - 1u];
+            let a = vs[vsp - 2u];
+            vsp--;
+            var v = 0.0;
+            var take_b = false;
+            var gap = 1e30;
+            if (op == OP_UNION) { v = min(a, b); take_b = b < a; }
+            else if (op == OP_INTERSECT) { v = max(a, b); take_b = b > a; }
+            else if (op == OP_SUBTRACT) { v = max(a, -b); take_b = -b > a; }
+            else if (op == OP_SMOOTH_UNION) { v = smooth_min(a, b, r0.y); take_b = b < a; gap = abs(a - b); }
+            else { v = -smooth_min(-a, b, r0.y); take_b = -b > a; gap = abs(a + b); }
+            let wi = select(vsp - 1u, vsp, take_b);
+            let li = select(vsp, vsp - 1u, take_b);
+            var o2 = os2[wi];
+            var w = ow[wi];
+            if (gap < 1e30 && r0.y > 0.0) {
+                let h = max(r0.y - gap, 0.0) / r0.y;
+                if (h > 0.0) { o2 = os[li]; w = 0.5 * smoothstep(0.5, 1.0, h); }
+            }
+            vs[vsp - 1u] = v;
+            os[vsp - 1u] = os[wi];
+            os2[vsp - 1u] = o2;
+            ow[vsp - 1u] = w;
+        }
+    }
+    var s: Sample;
+    s.d = vs[0];
+    s.owner = os[0];
+    s.owner2 = os2[0];
+    s.blend = ow[0];
+    return s;
+}
+
+// Program distance. Flat programs (validated on the CPU) use the culling
+// grid when present; in far cells (lo >= far_t) the cell's lower bound is
+// returned. Other programs run the raw interpreter over the whole program.
+fn sdf_d(p: vec3f) -> f32 {
+    var it: Iter;
+    if (u.flat_count > 0u) {
+        let ci = cell_of(p);
+        if (ci >= 0) {
+            let b = cells[ci];
+            if (b.x >= u.far_t) { return b.x; }
+            it = iter_cell(u32(ci));
+        } else {
+            it = iter_range(0u, u.flat_count);
+        }
+        return run_fd(p, &it);
+    }
+    it = iter_range(0u, u.instruction_count);
+    return run_d(p, &it);
+}
+
+fn run_s(p_world: vec3f, it: ptr<function, Iter>) -> Sample {
     var p = p_world;
     var vs: array<f32, 16>;
     var os: array<u32, 16>;
@@ -187,12 +384,11 @@ fn sdf(p_world: vec3f) -> Sample {
     var xp: array<vec3f, 16>;
     var xf: array<f32, 16>;
     var xsp: u32 = 0u;
-    var scale_acc = 1.0;
-    var leaf: i32 = 0;
-    var hd = 1e9;
     var bad = false;
 
-    for (var i: u32 = 0u; i < u.instruction_count; i++) {
+    loop {
+        let i = iter_next(it);
+        if (i == DONE) { break; }
         let r0 = program[2u * i];
         let r1 = program[2u * i + 1u];
         let op = u32(r0.x + 0.5);
@@ -201,22 +397,17 @@ fn sdf(p_world: vec3f) -> Sample {
         if (op >= OP_SPHERE && op <= OP_PLANE) {
             if (vsp >= MAX_DEPTH) { bad = true; break; }
             // Grow-in animation: scale this primitive about its local origin.
-            var gs = 1.0;
-            if (leaf == u.grow_prim) { gs = max(u.grow_amount, 1e-3); }
-            let v = prim_dist(op, p / gs, r0, r1) * gs;
-            if (leaf == u.highlight) { hd = v * scale_acc; }
-            vs[vsp] = v;
-            os[vsp] = u32(leaf);
-            os2[vsp] = u32(leaf);
+            let leaf = leaf_ord[i];
+            let gs = grow_scale(leaf);
+            vs[vsp] = prim_dist(op, p / gs, r0, r1) * gs;
+            os[vsp] = leaf;
+            os2[vsp] = leaf;
             ow[vsp] = 0.0;
             vsp++;
-            leaf++;
         } else if (op >= OP_UNION && op <= OP_SMOOTH_SUBTRACT) {
             if (vsp < 2u) { bad = true; break; }
             let b = vs[vsp - 1u];
             let a = vs[vsp - 2u];
-            let ob = os[vsp - 1u];
-            let oa = os[vsp - 2u];
             vsp--;
             var v = 0.0;
             var take_b = false;
@@ -250,7 +441,6 @@ fn sdf(p_world: vec3f) -> Sample {
             } else {
                 xf[xsp] = r0.y;
                 p = p / r0.y;
-                scale_acc = scale_acc * r0.y;
             }
             xsp++;
         } else if (op == OP_POP_XFORM) {
@@ -258,7 +448,6 @@ fn sdf(p_world: vec3f) -> Sample {
             xsp--;
             p = xp[xsp];
             vs[vsp - 1u] = vs[vsp - 1u] * xf[xsp];
-            scale_acc = scale_acc / xf[xsp];
         } else {
             bad = true;
             break;
@@ -267,7 +456,6 @@ fn sdf(p_world: vec3f) -> Sample {
 
     if (vsp != 1u || xsp != 0u) { bad = true; }
     var s: Sample;
-    s.hd = hd;
     if (bad) {
         s.d = nan_f32();
         s.owner = NO_OWNER;
@@ -282,6 +470,32 @@ fn sdf(p_world: vec3f) -> Sample {
     return s;
 }
 
+// Program value with owner tracking (exact: culled cells use their mask, never the far bound).
+fn sdf(p: vec3f) -> Sample {
+    var it: Iter;
+    if (u.flat_count > 0u) {
+        let ci = cell_of(p);
+        if (ci >= 0) { it = iter_cell(u32(ci)); } else { it = iter_range(0u, u.flat_count); }
+        return run_fs(p, &it);
+    }
+    it = iter_range(0u, u.instruction_count);
+    return run_s(p, &it);
+}
+
+// The highlighted primitive(s) alone (highlight program appended after the main program).
+fn hl_sdf(p: vec3f) -> Sample {
+    if (u.hl_count == 0u) {
+        var s: Sample;
+        s.d = 1e9;
+        s.owner = NO_OWNER;
+        s.owner2 = NO_OWNER;
+        s.blend = 0.0;
+        return s;
+    }
+    var it = iter_range(u.hl_offset, u.hl_offset + u.hl_count);
+    return run_s(p, &it);
+}
+
 // ---------------------------------------------------------------- probe
 // Compute entry used by tests: evaluates sdf() (and sdf_d in w) at arbitrary points.
 @group(0) @binding(3) var<storage, read> probe_in: array<vec4f>;
@@ -290,10 +504,11 @@ fn sdf(p_world: vec3f) -> Sample {
 @compute @workgroup_size(64)
 fn probe(@builtin(global_invocation_id) gid: vec3u) {
     if (gid.x >= arrayLength(&probe_in)) { return; }
-    let s = sdf(probe_in[gid.x].xyz);
+    let q = probe_in[gid.x].xyz;
+    let s = sdf(q);
     var owner = -1.0;
     if (s.owner != NO_OWNER) { owner = f32(s.owner); }
-    probe_out[gid.x] = vec4f(s.d, owner, s.hd, sdf_d(probe_in[gid.x].xyz));
+    probe_out[gid.x] = vec4f(s.d, owner, hl_sdf(q).d, sdf_d(q));
 }
 
 // ---------------------------------------------------------------- reference field
@@ -365,7 +580,7 @@ fn pixel_size() -> f32 {
 // mode 0: program, 1: highlighted primitive alone, 2: reference field.
 fn scene(p: vec3f, mode: u32) -> f32 {
     if (mode == 2u) { return ref_sdf(p); }
-    if (mode == 1u) { return sdf(p).hd; }
+    if (mode == 1u) { return hl_sdf(p).d; }
     return sdf_d(p);
 }
 
@@ -398,7 +613,7 @@ fn march(ro: vec3f, rd: vec3f, range: vec2f, mode: u32) -> March {
         m.owner2 = s.owner2;
         m.blend = s.blend;
     } else if (m.hit && mode == 1u) {
-        m.owner = u32(max(u.highlight, 0));
+        m.owner = hl_sdf(ro + rd * m.t).owner;
     }
     return m;
 }
@@ -452,7 +667,7 @@ fn primitive_color(owner: u32) -> vec3f {
 }
 
 fn owner_dim(owner: u32) -> f32 {
-    if (u.highlight >= 0 && owner != u32(u.highlight)) { return u.base_color.a; }
+    if (u.highlight >= 0 && !in_highlight(owner)) { return u.base_color.a; }
     return 0.0;
 }
 
@@ -500,6 +715,11 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     m.owner2 = NO_OWNER;
     m.blend = 0.0;
     if (valid) { m = march(ro, rd, range, 0u); }
+    if ((u.flags & FLAG_DEBUG_HITS) != 0u) {
+        var o = 0xffffu;
+        if (m.hit && m.owner != NO_OWNER) { o = min(m.owner, 0xfffeu); }
+        return vec4f(select(0.0, 1.0, m.hit), f32(o & 255u) / 255.0, f32(o >> 8u) / 255.0, 1.0);
+    }
 
     var n = vec3f(0.0, 1.0, 0.0);
     if (m.hit) {
@@ -544,11 +764,11 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     // X-ray of the highlighted primitive's full shape (also where hidden or subtracted).
     if (valid && u.highlight >= 0 && (u.flags & FLAG_XRAY) != 0u) {
         let hm = march(ro, rd, range, 1u);
-        if (hm.hit && (!m.hit || hm.t < m.t - u.scene_radius * 0.002 || m.owner != u32(u.highlight))) {
+        if (hm.hit && (!m.hit || hm.t < m.t - u.scene_radius * 0.002 || !in_highlight(m.owner))) {
             let hp = ro + rd * hm.t;
             let hn = normal_at(hp, u.scene_radius * 5e-4, 1u);
             let rim = pow(1.0 - clamp(abs(dot(hn, rd)), 0.0, 1.0), 2.0);
-            let hc = primitive_color(u32(u.highlight));
+            let hc = primitive_color(hm.owner);
             var a = 0.18 + 0.6 * rim;
             if (m.hit && hm.t > m.t) { a = a * 0.6; } // behind the visible surface
             col = mix(col, hc * 1.15, clamp(a, 0.0, 0.85));
