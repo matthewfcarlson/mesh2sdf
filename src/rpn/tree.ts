@@ -6,6 +6,9 @@ export type SdfNode =
   | { type: 'cylinder'; r: number; halfHeight: number }
   | { type: 'torus'; major: number; minor: number }
   | { type: 'plane'; n: [number, number, number]; offset: number }
+  | { type: 'roundBox'; h: [number, number, number]; r: number }
+  | { type: 'capsule'; r: number; halfHeight: number }
+  | { type: 'ellipsoid'; r: [number, number, number] }
   | { type: 'union' | 'intersect' | 'subtract'; a: SdfNode; b: SdfNode }
   | { type: 'smoothUnion'; a: SdfNode; b: SdfNode; k: number }
   | { type: 'smoothSubtract'; a: SdfNode; b: SdfNode; k: number }
@@ -17,6 +20,12 @@ export const sphere = (r: number): SdfNode => ({ type: 'sphere', r });
 export const box = (hx: number, hy: number, hz: number): SdfNode => ({ type: 'box', h: [hx, hy, hz] });
 export const cylinder = (r: number, halfHeight: number): SdfNode => ({ type: 'cylinder', r, halfHeight });
 export const torus = (major: number, minor: number): SdfNode => ({ type: 'torus', major, minor });
+/** Box of half extents h rounded by r (outer half extents h + r). */
+export const roundBox = (hx: number, hy: number, hz: number, r: number): SdfNode => ({ type: 'roundBox', h: [hx, hy, hz], r });
+/** Capsule along Y: segment [-halfHeight, halfHeight], radius r (total half length halfHeight + r). */
+export const capsule = (r: number, halfHeight: number): SdfNode => ({ type: 'capsule', r, halfHeight });
+/** Ellipsoid with radii (rx, ry, rz); approximate distance, see opcodes.ts. */
+export const ellipsoid = (rx: number, ry: number, rz: number): SdfNode => ({ type: 'ellipsoid', r: [rx, ry, rz] });
 /** Plane with (not necessarily unit) normal; d = dot(n,p) - offset. */
 export function plane(nx: number, ny: number, nz: number, offset: number): SdfNode {
   const l = Math.hypot(nx, ny, nz);

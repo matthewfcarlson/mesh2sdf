@@ -67,6 +67,9 @@ const OP_BOX: u32 = 2u;
 const OP_CYLINDER: u32 = 3u;
 const OP_TORUS: u32 = 4u;
 const OP_PLANE: u32 = 5u;
+const OP_ROUND_BOX: u32 = 6u;
+const OP_CAPSULE: u32 = 7u;
+const OP_ELLIPSOID: u32 = 8u;
 const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
@@ -116,6 +119,20 @@ fn prim_dist(op: u32, p: vec3f, r0: vec4f, r1: vec4f) -> f32 {
         return min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0)));
     } else if (op == OP_TORUS) {
         return length(vec2f(length(p.xz) - r0.y, p.y)) - r0.z;
+    } else if (op == OP_ROUND_BOX) {
+        let q = abs(p) - vec3f(r0.y, r0.z, r0.w);
+        return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - r1.x;
+    } else if (op == OP_CAPSULE) {
+        return length(vec3f(p.x, max(abs(p.y) - r0.z, 0.0), p.z)) - r0.y;
+    } else if (op == OP_ELLIPSOID) {
+        // k0 (k0 - 1) / k1 clamped to >= -min(r) (src/rpn/math.ts primEllipsoid)
+        let r = vec3f(r0.y, r0.z, r0.w);
+        let u = p / r;
+        let k0 = length(u);
+        let k1 = length(u / r);
+        let m = -min(r.x, min(r.y, r.z));
+        if (!(k1 > 0.0)) { return m; }
+        return max(k0 * (k0 - 1.0) / k1, m);
     }
     return dot(p, vec3f(r0.y, r0.z, r0.w)) - r1.x;
 }
@@ -135,7 +152,7 @@ fn sdf_d(p_world: vec3f) -> f32 {
         let r0 = program[2u * i];
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
-        if (op >= OP_SPHERE && op <= OP_PLANE) {
+        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
             if (vsp >= MAX_DEPTH) { return nan_f32(); }
             var gs = 1.0;
             if (leaf == u.grow_prim) { gs = max(u.grow_amount, 1e-3); }
@@ -202,7 +219,7 @@ fn sdf(p_world: vec3f) -> Sample {
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
 
-        if (op >= OP_SPHERE && op <= OP_PLANE) {
+        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
             if (vsp >= MAX_DEPTH) { bad = true; break; }
             // Grow-in animation: scale this primitive about its local origin.
             var gs = 1.0;

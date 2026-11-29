@@ -18,6 +18,7 @@ import { parseOBJ } from '../src/mesh/obj-loader';
 import { computeDistanceFieldCPU } from '../src/sdf/cpu-distance-field';
 import { evaluateFitDense, fitMesh, makeObjective, parameterize, selectSamples, voxelSizeOf, type FitOptions, type FitProgressEvent, type SampleMode } from '../src/fit';
 import { fitMeshGpu, GpuRefiner } from '../src/fit-gpu';
+import { buildSteps } from '../src/rpn/prefix';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -92,6 +93,8 @@ for (const name of meshes) {
           variant: arg('label', ''), name, res, budget, mode, backend, seed, prims: r.primitiveCount, time: +time.toFixed(1),
           gpuBatchS: +(batchMs / 1000).toFixed(1), batches: (r as { batches?: number }).batches, jobs: (r as { jobs?: number }).jobs,
           wrms32: r4(wrms32), lossVox: r4(Math.sqrt(r.loss) / vs), stages, curve,
+          // primitive kinds in the result
+          kinds: buildSteps(r.tree).reduce<Record<string, number>>((m, st) => ({ ...m, [st.primitive.kind]: (m[st.primitive.kind] ?? 0) + 1 }), {}),
         };
         if (dense) {
           const td = performance.now();

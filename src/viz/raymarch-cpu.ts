@@ -6,10 +6,9 @@
 
 import type { BoundingBox } from '../mesh/types';
 import type { EncodedRPN } from '../rpn/encode';
-import { INSTRUCTION_FLOATS, MAX_STACK_DEPTH, Op } from '../rpn/opcodes';
-import {
-  primBox, primCylinder, primPlane, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
-} from '../rpn/math';
+import { INSTRUCTION_FLOATS, LAST_LEAF_OP, MAX_STACK_DEPTH, Op } from '../rpn/opcodes';
+import { evaluateLeafOp } from '../rpn/evaluate';
+import { rotateInv, smoothMin, smoothSubtract, type V3 } from '../rpn/math';
 
 /**
  * Categorical palette for primitives (sRGB, 0..1), indexed by primitive
@@ -49,7 +48,7 @@ export function countProgramPrimitives(program: EncodedRPN | Float32Array): numb
   for (let i = 0; i < n; i++) {
     const op = code[i * INSTRUCTION_FLOATS];
     if (op === Op.END) break;
-    if (op >= Op.SPHERE && op <= Op.PLANE) c++;
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) c++;
   }
   return c;
 }
@@ -88,16 +87,11 @@ export function evaluateWithOwner(program: EncodedRPN | Float32Array, point: V3,
     const op = code[o];
     const a = code[o + 1], b = code[o + 2], c = code[o + 3], d = code[o + 4];
     if (op === Op.END) break;
-    if (op >= Op.SPHERE && op <= Op.PLANE) {
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) {
       if (vs.length >= MAX_STACK_DEPTH) return { ...bad, hd };
       const gs = leaf === gp ? ga : 1;
       const lp: V3 = gs === 1 ? p : [p[0] / gs, p[1] / gs, p[2] / gs];
-      let v: number;
-      if (op === Op.SPHERE) v = primSphere(lp, a);
-      else if (op === Op.BOX) v = primBox(lp, [a, b, c]);
-      else if (op === Op.CYLINDER) v = primCylinder(lp, a, b);
-      else if (op === Op.TORUS) v = primTorus(lp, a, b);
-      else v = primPlane(lp, [a, b, c], d);
+      let v = evaluateLeafOp(op, lp, a, b, c, d);
       v *= gs;
       if (leaf === hl) hd = v * scaleAcc;
       vs.push(v); os.push(leaf++);

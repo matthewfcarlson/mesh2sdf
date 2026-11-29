@@ -15,6 +15,14 @@
  *     CYLINDER      radius, halfHeight    (axis = Y, centred at origin)
  *     TORUS         majorR, minorR        (axis = Y)
  *     PLANE         nx, ny, nz, offset    (unit normal; d = dot(n,p) - offset)
+ *     ROUND_BOX     hx, hy, hz, r         (box of half extents h, rounded by r: box(p, h) - r;
+ *                                          outer half extents h + r)
+ *     CAPSULE       radius, halfHeight    (segment from -halfHeight to +halfHeight on Y, radius r)
+ *     ELLIPSOID     rx, ry, rz            (radii; NOT an exact distance: the first-order estimate
+ *                                          k0 (k0 - 1) / k1, k0 = |p / r|, k1 = |p / r^2|, clamped
+ *                                          to >= -min(r) inside; exact zero set, <= the true
+ *                                          distance outside, not 1-Lipschitz, so the culling
+ *                                          bounds treat it as unbounded)
  *     UNION/INTERSECT/SUBTRACT            (pop b, pop a, push combined; SUBTRACT = a minus b)
  *     SMOOTH_UNION  k                     (polynomial smooth min, blend width k)
  *     SMOOTH_SUBTRACT k                   (a minus b with the same polynomial blend: -smin(-a, b, k))
@@ -59,6 +67,9 @@ export const Op = {
   CYLINDER: 0x03,
   TORUS: 0x04,
   PLANE: 0x05,
+  ROUND_BOX: 0x06,
+  CAPSULE: 0x07,
+  ELLIPSOID: 0x08,
   UNION: 0x10,
   INTERSECT: 0x11,
   SUBTRACT: 0x12,
@@ -69,5 +80,8 @@ export const Op = {
   SCALE: 0x22,
   POP_XFORM: 0x2f,
 } as const;
+
+/** Last primitive (leaf) opcode: leaves are SPHERE..LAST_LEAF_OP. */
+export const LAST_LEAF_OP = 0x08;
 
 export type OpCode = (typeof Op)[keyof typeof Op];

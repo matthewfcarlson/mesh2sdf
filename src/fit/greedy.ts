@@ -63,8 +63,9 @@ import { computeDistanceFieldCPU } from '../sdf/cpu-distance-field';
 import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, type SurfaceSampleSet } from './surface-samples';
 import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from './point-proposals';
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
+import { DEFAULT_KINDS, generatorKinds, hasExtraKinds, PEAK_KINDS, withKindVariants, type PrimitiveKind } from './kinds';
 
-export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
+export type { PrimitiveKind } from './kinds';
 
 /** Progress events reported by fitMesh's `onProgress` callback. */
 export type FitProgressEvent =
@@ -113,7 +114,12 @@ export type FitProgressEvent =
 export interface FitOptions {
   /** Max primitives in the final tree; default 4 */
   maxPrimitives?: number;
-  /** Primitive kinds to propose; default all ('plane' is used only by the planeCut generator) */
+  /**
+   * Primitive kinds to propose; default DEFAULT_KINDS (sphere, box, cylinder,
+   * torus, plane; 'plane' is used only by the planeCut generator). The extra
+   * kinds 'roundBox', 'ellipsoid' (seeded from box proposals) and 'capsule'
+   * (from cylinder proposals) are opt-in, see kinds.ts.
+   */
   primitives?: PrimitiveKind[];
   /** Allow SUBTRACT candidates; default true */
   allowSubtract?: boolean;
@@ -609,7 +615,7 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
   const extent = field.bounds.max.x - field.bounds.min.x;
   const maxPrims = options.maxPrimitives ?? 4;
   const searchPrims = Math.max(1, Math.min(maxPrims, options.searchPrimitives ?? (maxPrims > 8 ? 3 : maxPrims)));
-  const kinds = options.primitives ?? ['sphere', 'box', 'cylinder', 'torus', 'plane'];
+  const kinds = options.primitives ?? DEFAULT_KINDS;
   const generators = options.generators ?? ALL_GENERATORS;
   const refNormals = generators.length && !meshMode ? referenceNormals(field) : null;
   const emit = options.onProgress ?? (() => {});
@@ -650,7 +656,7 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
     regions: ((model: Float64Array | null, op: 'union' | 'subtract', o: ProposalOptions) => Proposal[]) | null;
     peaks(model: Float64Array, op: 'union' | 'subtract', o: PeakOptions): Proposal[];
   }
-  const proposer: Proposer = (() => {
+  const baseProposer: Proposer = (() => {
     if (!meshMode) {
       return {
         model: (t) => evaluateTreeOnField(t, field, points),
@@ -667,6 +673,13 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
       peaks: (m, op, o) => pointPeaks(space, m, op, o),
     };
   })();
+  // Extra kinds (kinds.ts): generate their base kinds, then add the variants.
+  const proposer: Proposer = !hasExtraKinds(kinds) ? baseProposer : {
+    model: baseProposer.model,
+    axis: (m, op, k) => withKindVariants(baseProposer.axis(m, op, generatorKinds(k)), k),
+    regions: baseProposer.regions && ((m, op, o) => withKindVariants(baseProposer.regions!(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds)),
+    peaks: (m, op, o) => withKindVariants(baseProposer.peaks(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds),
+  };
   const nw = options.normalWeight ?? 0, ew = options.eikonalWeight ?? 0;
   let normalTerm: NormalTermOptions | undefined;
   if (nw > 0 || ew > 0) {
@@ -1124,7 +1137,7 @@ export function* fitMeshCore(field: ReferenceField, options0: FitOptions, backen
     const width = Math.max(1, options.extendWidth ?? 3);
     const pairBias = options.pairBias ?? 1.3;
     const regionOpts = { generators, kinds, maxComponents: Math.max(6, options.maxComponents ?? 3), minComponentSize: 4 };
-    const peakKinds = kinds.filter((k) => k === 'sphere' || k === 'box' || k === 'cylinder');
+    const peakKinds = kinds.filter((k) => PEAK_KINDS.includes(k));
     // GPU: mirrored pairs run untied on the search samples plus their reflections (see mirroredJob)
     const ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
     let sincePolish = 0;

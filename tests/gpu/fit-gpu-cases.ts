@@ -27,6 +27,11 @@ export const OPCODE_CASES: Record<string, SdfNode> = {
   scale: T.scale(rotA(at(T.box(0.4, 0.3, 0.2), 0.1, 0.1, 0), [0, 0, 1], 0.4), 1.4),
   nested: at(T.scale(rotA(T.smoothSubtract(at(rotA(T.torus(0.6, 0.2), [0, 1, 1], 0.6), 0.1, 0, 0),
     at(T.box(0.2, 0.2, 0.2), 0.3, 0.3, 0), 0.3), [0.3, 1, 0.2], 1.1), 0.9), 0.1, -0.2, 0.15),
+  round_box: at(rotA(T.roundBox(0.4, 0.25, 0.3, 0.12), [1, 2, 0.5], 0.6), 0.05, -0.1, 0.1),
+  capsule: at(rotA(T.capsule(0.25, 0.4), [1, 0, 0.4], 0.7), -0.1, 0.05, 0),
+  ellipsoid: at(rotA(T.ellipsoid(0.6, 0.3, 0.4), [0.2, 1, 0.5], 0.8), 0.05, 0.1, -0.05),
+  extra_mixed: T.smoothUnion(T.subtract(T.roundBox(0.5, 0.3, 0.4, 0.1), at(T.capsule(0.15, 0.5), 0.2, 0, 0)),
+    T.scale(at(T.ellipsoid(0.3, 0.2, 0.25), 0.5, 0.2, 0), 1.2), 0.2),
   mixed: T.smoothUnion(
     T.smoothSubtract(T.union(T.sphere(0.5), at(T.box(0.3, 0.3, 0.3), 0.5, 0, 0)), at(T.sphere(0.3), 0.3, 0.3, 0), 0.25),
     T.subtract(at(T.cylinder(0.2, 0.6), -0.5, 0, 0), T.intersect(T.sphere(0.3), T.plane(0, 1, 0, 0.1))), 0.3),

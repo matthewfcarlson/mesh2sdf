@@ -28,6 +28,9 @@ const OP_BOX: u32 = 0x02u;
 const OP_CYLINDER: u32 = 0x03u;
 const OP_TORUS: u32 = 0x04u;
 const OP_PLANE: u32 = 0x05u;
+const OP_ROUND_BOX: u32 = 0x06u;
+const OP_CAPSULE: u32 = 0x07u;
+const OP_ELLIPSOID: u32 = 0x08u;
 const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
@@ -113,6 +116,27 @@ fn forwardCode(codeOff: u32, codeLen: u32, po: u32, root: u32, pos: vec3f) -> f3
       case OP_PLANE: {
         let n = vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
         vals[o] = dot(fp[f], n) - nat(po, p + 3u);
+      }
+      case OP_ROUND_BOX: {
+        let q = abs(fp[f]) - vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
+        let inner = max(q.x, max(q.y, q.z));
+        vals[o] = length(max(q, vec3f(0.0))) + min(inner, 0.0) - nat(po, p + 3u);
+      }
+      case OP_CAPSULE: {
+        let P = fp[f];
+        let my = max(abs(P.y) - nat(po, p + 1u), 0.0);
+        vals[o] = sqrt(P.x * P.x + my * my + P.z * P.z) - nat(po, p);
+      }
+      case OP_ELLIPSOID: {
+        let r = vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
+        let u = fp[f] / r;
+        let v = u / r;
+        let k0 = sqrt(dot(u, u));
+        let k1 = sqrt(dot(v, v));
+        let m = -min(r.x, min(r.y, r.z));
+        var d = m;
+        if (k1 > 0.0) { d = max(k0 * (k0 - 1.0) / k1, m); }
+        vals[o] = d;
       }
       case OP_UNION: { vals[o] = min(vals[ia], vals[ib]); }
       case OP_INTERSECT: { vals[o] = max(vals[ia], vals[ib]); }
@@ -201,10 +225,11 @@ fn backwardCode(codeOff: u32, codeLen: u32, po: u32) {
           if (L > 0.0) { gp[f] += (a / L) * P; }
         }
       }
-      case OP_BOX: {
+      case OP_BOX, OP_ROUND_BOX: {
         let a = adj[o];
         if (a != 0.0) {
           let P = fp[f];
+          if (op == OP_ROUND_BOX) { g[p + 3u] -= a; }
           let q = abs(P) - vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
           let m = max(q, vec3f(0.0));
           let L = length(m);
@@ -268,6 +293,43 @@ fn backwardCode(codeOff: u32, codeLen: u32, po: u32) {
           let P = fp[f];
           g[p] += a * P.x; g[p + 1u] += a * P.y; g[p + 2u] += a * P.z; g[p + 3u] -= a;
           gp[f] += a * vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
+        }
+      }
+      case OP_CAPSULE: {
+        let a = adj[o];
+        if (a != 0.0) {
+          g[p] -= a;
+          let P = fp[f];
+          let my = max(abs(P.y) - nat(po, p + 1u), 0.0);
+          let L = sqrt(P.x * P.x + my * my + P.z * P.z);
+          if (L > 0.0) {
+            let s = a / L;
+            g[p + 1u] -= s * my;
+            gp[f] += vec3f(s * P.x, s * my * sgn(P.y), s * P.z);
+          }
+        }
+      }
+      case OP_ELLIPSOID: {
+        let a = adj[o];
+        if (a != 0.0) {
+          let r = vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u));
+          let u = fp[f] / r;
+          let v = u / r;
+          let k0 = sqrt(dot(u, u));
+          let k1 = sqrt(dot(v, v));
+          let m = -min(r.x, min(r.y, r.z));
+          var d = m;
+          if (k1 > 0.0) { d = k0 * (k0 - 1.0) / k1; }
+          if (!(k1 > 0.0) || !(d > m)) {
+            // clamped: d = -min(r) (first minimal radius, as src/fit/program.ts)
+            if (r.x <= r.y && r.x <= r.z) { g[p] -= a; } else if (r.y <= r.z) { g[p + 1u] -= a; } else { g[p + 2u] -= a; }
+          } else {
+            let a0 = a * (2.0 * k0 - 1.0) / (k1 * k0);
+            let a1 = -a * d / (k1 * k1);
+            let gr = -(a0 * u * u + 2.0 * a1 * v * v) / r;
+            g[p] += gr.x; g[p + 1u] += gr.y; g[p + 2u] += gr.z;
+            gp[f] += (a0 * u + a1 * v / r) / r;
+          }
         }
       }
       case OP_UNION: {
@@ -447,6 +509,10 @@ fn linkBound(job: Job, j: u32) -> vec4f {
       case OP_BOX: { prims++; sph = vec4f(bo[f], bs[f] * length(vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u)))); }
       case OP_CYLINDER: { prims++; sph = vec4f(bo[f], bs[f] * length(vec2f(nat(po, p), nat(po, p + 1u)))); }
       case OP_TORUS: { prims++; sph = vec4f(bo[f], bs[f] * (nat(po, p) + nat(po, p + 1u))); }
+      case OP_ROUND_BOX: { prims++; sph = vec4f(bo[f], bs[f] * (length(vec3f(nat(po, p), nat(po, p + 1u), nat(po, p + 2u))) + nat(po, p + 3u))); }
+      case OP_CAPSULE: { prims++; sph = vec4f(bo[f], bs[f] * (nat(po, p) + nat(po, p + 1u))); }
+      // ellipsoid: not an exact distance (below |p - c| - r far away): never culled
+      case OP_ELLIPSOID: { prims += 2u; }
       case OP_PLANE: { prims += 2u; }
       default: {}
     }

@@ -20,7 +20,7 @@ import { encodeRPN, type EncodedRPN } from './encode';
 import { listPrimitives } from '../fit/describe';
 
 export type BuildOp = 'base' | 'union' | 'subtract' | 'smoothUnion' | 'smoothSubtract' | 'intersect';
-type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
+type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid';
 
 export interface PrimitiveSummary {
   kind: LeafKind;

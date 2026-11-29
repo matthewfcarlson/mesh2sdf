@@ -1,8 +1,8 @@
 /** Random SDF programs shared by the codegen tests (Node and Dawn). */
 
 import {
-  box, cylinder, intersect, plane, rotate, scale, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union,
-  type SdfNode,
+  box, capsule, cylinder, ellipsoid, intersect, plane, rotate, roundBox, scale, smoothSubtract, smoothUnion, sphere, subtract,
+  torus, translate, union, type SdfNode,
 } from '../src/rpn';
 
 /** Deterministic PRNG (mulberry32). */
@@ -20,9 +20,14 @@ export function rng(seed: number): () => number {
 const pick = <T>(r: () => number, xs: readonly T[]): T => xs[Math.floor(r() * xs.length)];
 const range = (r: () => number, lo: number, hi: number) => lo + (hi - lo) * r();
 
-export function randomLeaf(r: () => number, allowPlane = true): SdfNode {
-  const kind = pick(r, allowPlane ? ['sphere', 'box', 'cylinder', 'torus', 'plane'] as const : ['sphere', 'box', 'cylinder', 'torus'] as const);
+/** `extra`: draw from the newer kinds too (roundBox, capsule, ellipsoid); default off (keeps the old streams). */
+export function randomLeaf(r: () => number, allowPlane = true, extra = false): SdfNode {
+  const base = allowPlane ? ['sphere', 'box', 'cylinder', 'torus', 'plane'] : ['sphere', 'box', 'cylinder', 'torus'];
+  const kind = pick(r, extra ? [...base, 'roundBox', 'capsule', 'ellipsoid'] : base);
   switch (kind) {
+    case 'roundBox': return roundBox(range(r, 0.03, 0.3), range(r, 0.03, 0.3), range(r, 0.03, 0.3), range(r, 0.02, 0.15));
+    case 'capsule': return capsule(range(r, 0.05, 0.3), range(r, 0.05, 0.4));
+    case 'ellipsoid': return ellipsoid(range(r, 0.05, 0.5), range(r, 0.05, 0.5), range(r, 0.05, 0.5));
     case 'sphere': return sphere(range(r, 0.1, 0.5));
     case 'box': return box(range(r, 0.05, 0.4), range(r, 0.05, 0.4), range(r, 0.05, 0.4));
     case 'cylinder': return cylinder(range(r, 0.05, 0.3), range(r, 0.1, 0.5));
@@ -58,9 +63,9 @@ const ALL_OPS = ['union', 'intersect', 'subtract', 'smoothUnion', 'smoothSubtrac
  * Random tree (all opcodes, nested transforms, any shape). Value-stack depth
  * stays <= 1 + maxDepth, so the interpreter can evaluate it.
  */
-export function randomTree(r: () => number, maxDepth = 4): SdfNode {
+export function randomTree(r: () => number, maxDepth = 4, extra = false): SdfNode {
   const build = (depth: number): SdfNode => {
-    if (depth >= maxDepth || r() < 0.25) return randomXform(r, randomLeaf(r), Math.floor(r() * 3));
+    if (depth >= maxDepth || r() < 0.25) return randomXform(r, randomLeaf(r, true, extra), Math.floor(r() * 3));
     const n = op(r, build(depth + 1), build(depth + 1), ALL_OPS);
     return r() < 0.4 ? randomXform(r, n, 1 + Math.floor(r() * 2)) : n;
   };
@@ -72,9 +77,9 @@ export function randomTree(r: () => number, maxDepth = 4): SdfNode {
  * operands, mostly unions with some subtractions / smooth ops, the odd
  * intersect with a large box and occasional nested scale scopes.
  */
-export function randomChain(r: () => number, n: number, spread = 1.2): SdfNode {
+export function randomChain(r: () => number, n: number, spread = 1.2, extra = false): SdfNode {
   const operand = () => {
-    let leaf = randomLeaf(r, false);
+    let leaf = randomLeaf(r, false, extra);
     if (r() < 0.15) leaf = scale(leaf, range(r, 0.7, 1.4));
     const t = translate(rotate(leaf, range(r, -1, 1), range(r, -1, 1), range(r, -1, 1), range(r, -1, 1) + 0.05),
       range(r, -spread, spread), range(r, -spread, spread), range(r, -spread, spread));

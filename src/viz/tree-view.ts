@@ -98,6 +98,9 @@ function icon(kind: string, g: SVGGElement, cx: number, cy: number): void {
     case 'cylinder': el('ellipse', { cy: -4, rx: 5, ry: 2 }, t); el('path', { d: 'M-5 -4 V4 A5 2 0 0 0 5 4 V-4' }, t); break;
     case 'torus': el('ellipse', { rx: 7, ry: 4 }, t); el('ellipse', { rx: 2.5, ry: 1.2 }, t); break;
     case 'plane': el('path', { d: 'M-7 3 L-3 -4 L7 -4 L3 3 Z' }, t); break;
+    case 'roundBox': el('rect', { x: -6, y: -5, width: 12, height: 10, rx: 3 }, t); break;
+    case 'capsule': el('rect', { x: -4, y: -7, width: 8, height: 14, rx: 4 }, t); break;
+    case 'ellipsoid': el('ellipse', { rx: 7, ry: 4.5 }, t); el('ellipse', { rx: 7, ry: 1.6 }, t); break;
   }
 }
 

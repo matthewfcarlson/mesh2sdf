@@ -48,6 +48,9 @@ export interface CompiledProgram {
 
 // Opcodes as module constants (hot loops; avoids repeated namespace property reads).
 const OP_BOX = Op.BOX;
+const OP_CAPSULE = Op.CAPSULE;
+const OP_ELLIPSOID = Op.ELLIPSOID;
+const OP_ROUND_BOX = Op.ROUND_BOX;
 const OP_CYLINDER = Op.CYLINDER;
 const OP_INTERSECT = Op.INTERSECT;
 const OP_PLANE = Op.PLANE;
@@ -82,6 +85,9 @@ export function compileProgram(param: Parameterization): CompiledProgram {
       case 'cylinder': return prim(OP_CYLINDER);
       case 'torus': return prim(OP_TORUS);
       case 'plane': return prim(OP_PLANE);
+      case 'roundBox': return prim(OP_ROUND_BOX);
+      case 'capsule': return prim(OP_CAPSULE);
+      case 'ellipsoid': return prim(OP_ELLIPSOID);
       case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': {
         const [ca, cb] = children(n);
         const a = walk(ca, frame);
@@ -235,6 +241,40 @@ export class BatchEvaluator {
             const mx = qx > 0 ? qx : 0, my = qy > 0 ? qy : 0, mz = qz > 0 ? qz : 0;
             const inner = Math.max(qx, qy, qz);
             o[i] = Math.sqrt(mx * mx + my * my + mz * mz) + (inner < 0 ? inner : 0);
+          }
+          break;
+        }
+        case OP_ROUND_BOX: {
+          const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
+          const hx = nat[p], hy = nat[p + 1], hz = nat[p + 2], rr = nat[p + 3];
+          for (let i = 0; i < N; i++) {
+            const qx = Math.abs(X[i]) - hx, qy = Math.abs(Y[i]) - hy, qz = Math.abs(Z[i]) - hz;
+            const mx = qx > 0 ? qx : 0, my = qy > 0 ? qy : 0, mz = qz > 0 ? qz : 0;
+            const inner = Math.max(qx, qy, qz);
+            o[i] = Math.sqrt(mx * mx + my * my + mz * mz) + (inner < 0 ? inner : 0) - rr;
+          }
+          break;
+        }
+        case OP_CAPSULE: {
+          const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
+          const r = nat[p], hh = nat[p + 1];
+          for (let i = 0; i < N; i++) {
+            const dy = Math.abs(Y[i]) - hh, my = dy > 0 ? dy : 0;
+            o[i] = Math.sqrt(X[i] * X[i] + my * my + Z[i] * Z[i]) - r;
+          }
+          break;
+        }
+        case OP_ELLIPSOID: {
+          const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
+          const rx = nat[p], ry = nat[p + 1], rz = nat[p + 2];
+          const m = -Math.min(rx, ry, rz);
+          for (let i = 0; i < N; i++) {
+            const ux = X[i] / rx, uy = Y[i] / ry, uz = Z[i] / rz;
+            const vx = ux / rx, vy = uy / ry, vz = uz / rz;
+            const k0 = Math.sqrt(ux * ux + uy * uy + uz * uz), k1 = Math.sqrt(vx * vx + vy * vy + vz * vz);
+            if (!(k1 > 0)) { o[i] = m; continue; }
+            const d = (k0 * (k0 - 1)) / k1;
+            o[i] = d > m ? d : m;
           }
           break;
         }
@@ -401,10 +441,10 @@ export class BatchEvaluator {
           g[p] += gr;
           break;
         }
-        case OP_BOX: {
+        case OP_BOX: case OP_ROUND_BOX: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const hx = nat[p], hy = nat[p + 1], hz = nat[p + 2];
-          let g0 = 0, g1 = 0, g2 = 0;
+          let g0 = 0, g1 = 0, g2 = 0, g3 = 0;
           for (let i = 0; i < N; i++) {
             const a = A[i];
             if (a === 0) continue;
@@ -420,11 +460,64 @@ export class BatchEvaluator {
               else if (qy >= qz) dy = 1;
               else dz = 1;
             }
-            g0 -= a * dx; g1 -= a * dy; g2 -= a * dz;
+            g0 -= a * dx; g1 -= a * dy; g2 -= a * dz; g3 -= a;
             if (wantP) {
               GX[i] += a * dx * Math.sign(X[i]);
               GY[i] += a * dy * Math.sign(Y[i]);
               GZ[i] += a * dz * Math.sign(Z[i]);
+            }
+          }
+          g[p] += g0; g[p + 1] += g1; g[p + 2] += g2;
+          if (I.op === OP_ROUND_BOX) g[p + 3] += g3;
+          break;
+        }
+        case OP_CAPSULE: {
+          const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
+          const hh = nat[p + 1];
+          let gr = 0, gh = 0;
+          for (let i = 0; i < N; i++) {
+            const a = A[i];
+            if (a === 0) continue;
+            gr -= a;
+            const dy = Math.abs(Y[i]) - hh, my = dy > 0 ? dy : 0;
+            const L = Math.sqrt(X[i] * X[i] + my * my + Z[i] * Z[i]);
+            if (!(L > 0)) continue;
+            const s = a / L;
+            gh -= s * my;
+            if (wantP) {
+              GX[i] += s * X[i]; GY[i] += s * my * Math.sign(Y[i]); GZ[i] += s * Z[i];
+            }
+          }
+          g[p] += gr; g[p + 1] += gh;
+          break;
+        }
+        case OP_ELLIPSOID: {
+          // d = k0 (k0 - 1) / k1 (k0 = |u|, u = p / r; k1 = |v|, v = u / r), clamped to >= -min(r)
+          const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
+          const rx = nat[p], ry = nat[p + 1], rz = nat[p + 2];
+          const m = -Math.min(rx, ry, rz);
+          const am = rx <= ry && rx <= rz ? 0 : ry <= rz ? 1 : 2;
+          let g0 = 0, g1 = 0, g2 = 0;
+          for (let i = 0; i < N; i++) {
+            const a = A[i];
+            if (a === 0) continue;
+            const ux = X[i] / rx, uy = Y[i] / ry, uz = Z[i] / rz;
+            const vx = ux / rx, vy = uy / ry, vz = uz / rz;
+            const k0 = Math.sqrt(ux * ux + uy * uy + uz * uz), k1 = Math.sqrt(vx * vx + vy * vy + vz * vz);
+            const d = k1 > 0 ? (k0 * (k0 - 1)) / k1 : m;
+            if (!(k1 > 0) || !(d > m)) {
+              if (am === 0) g0 -= a; else if (am === 1) g1 -= a; else g2 -= a;
+              continue;
+            }
+            // dd/dk0 / k0 and dd/dk1 / k1 (k0 > 0 whenever k1 > 0)
+            const a0 = (a * (2 * k0 - 1)) / (k1 * k0), a1 = (-a * d) / (k1 * k1);
+            g0 -= (a0 * ux * ux + 2 * a1 * vx * vx) / rx;
+            g1 -= (a0 * uy * uy + 2 * a1 * vy * vy) / ry;
+            g2 -= (a0 * uz * uz + 2 * a1 * vz * vz) / rz;
+            if (wantP) {
+              GX[i] += (a0 * ux + a1 * vx / rx) / rx;
+              GY[i] += (a0 * uy + a1 * vy / ry) / ry;
+              GZ[i] += (a0 * uz + a1 * vz / rz) / rz;
             }
           }
           g[p] += g0; g[p + 1] += g1; g[p + 2] += g2;

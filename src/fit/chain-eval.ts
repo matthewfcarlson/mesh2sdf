@@ -86,9 +86,12 @@ export function chainStructure(template: SdfNode): ChainLinkInfo[] | null {
 /**
  * World bounding sphere [cx, cy, cz, r] of a single-primitive link from its
  * natural parameter values (link-local pre-order layout), or null when the
- * link is unbounded (a plane, several primitives).
+ * link is unbounded (a plane, several primitives). An ellipsoid's value is
+ * not an exact distance and can fall below |p - c| - r far away, so it is
+ * unbounded for culling; `geometric` gives its enclosing sphere instead (for
+ * the large-budget heuristics, which re-score exactly).
  */
-export function linkSphere(node: SdfNode, nat: ArrayLike<number>): [number, number, number, number] | null {
+export function linkSphere(node: SdfNode, nat: ArrayLike<number>, geometric = false): [number, number, number, number] | null {
   let i = 0, prims = 0;
   let res: [number, number, number, number] | null = null;
   const walk = (n: SdfNode, o: [number, number, number], q: [number, number, number, number], s: number) => {
@@ -124,6 +127,12 @@ export function linkSphere(node: SdfNode, nat: ArrayLike<number>): [number, numb
       case 'box': prims++; res = [...o, s * Math.hypot(nat[i], nat[i + 1], nat[i + 2])]; i += 3; return;
       case 'cylinder': prims++; res = [...o, s * Math.hypot(nat[i], nat[i + 1])]; i += 2; return;
       case 'torus': prims++; res = [...o, s * (nat[i] + nat[i + 1])]; i += 2; return;
+      case 'roundBox': prims++; res = [...o, s * (Math.hypot(nat[i], nat[i + 1], nat[i + 2]) + nat[i + 3])]; i += 4; return;
+      case 'capsule': prims++; res = [...o, s * (nat[i] + nat[i + 1])]; i += 2; return;
+      case 'ellipsoid':
+        if (geometric) { prims++; res = [...o, s * Math.max(nat[i], nat[i + 1], nat[i + 2])]; } else prims += 2;
+        i += 3;
+        return;
       default: prims += 2; return;
     }
   };
@@ -357,6 +366,8 @@ export interface RandomChainOptions {
   intersect?: number;
   /** Primitive centres in [-extent, extent]^3; default 0.9 */
   extent?: number;
+  /** Also draw roundBox / capsule / ellipsoid links; default false */
+  extraKinds?: boolean;
 }
 
 /** A random left-deep chain of n translated / rotated primitives (tests and benchmarks). */
@@ -365,10 +376,12 @@ export function randomChain(n: number, o: RandomChainOptions = {}): SdfNode {
   const ext = o.extent ?? 0.9;
   const u = (a: number, b: number) => a + (b - a) * rng();
   const link = (): SdfNode => {
-    const kind = Math.floor(rng() * 4);
+    const kind = Math.floor(rng() * (o.extraKinds ? 7 : 4));
     const s = u(0.6, 1.4) * (0.5 / Math.cbrt(n));
     const prim = kind === 0 ? T.sphere(s) : kind === 1 ? T.box(s * u(0.4, 1.2), s * u(0.4, 1.2), s * u(0.4, 1.2))
-      : kind === 2 ? T.cylinder(s * u(0.3, 0.8), s * u(0.5, 1.5)) : T.torus(s, s * u(0.2, 0.4));
+      : kind === 2 ? T.cylinder(s * u(0.3, 0.8), s * u(0.5, 1.5)) : kind === 3 ? T.torus(s, s * u(0.2, 0.4))
+        : kind === 4 ? T.roundBox(s * u(0.3, 0.9), s * u(0.3, 0.9), s * u(0.3, 0.9), s * u(0.1, 0.3))
+          : kind === 5 ? T.capsule(s * u(0.3, 0.7), s * u(0.3, 1.2)) : T.ellipsoid(s * u(0.4, 1.2), s * u(0.4, 1.2), s * u(0.4, 1.2));
     const rot = rng() < 0.8 ? T.rotate(prim, u(-1, 1), u(-1, 1), u(-1, 1), u(-1, 1)) : prim;
     return T.translate(rot, u(-ext, ext), u(-ext, ext), u(-ext, ext));
   };
@@ -383,10 +396,10 @@ export function randomChain(n: number, o: RandomChainOptions = {}): SdfNode {
   return t;
 }
 
-/** Bounding sphere of a concrete single-primitive node (see linkSphere), or null. */
+/** Enclosing sphere of a concrete single-primitive node (see linkSphere, geometric), or null. */
 export function nodeSphere(node: SdfNode): [number, number, number, number] | null {
   const { param, raw } = parameterize(node);
-  return linkSphere(node, rawToNatural(param, raw));
+  return linkSphere(node, rawToNatural(param, raw), true);
 }
 
 /** Gap between two spheres (negative when they overlap); Infinity-safe for null (unbounded: -Infinity). */

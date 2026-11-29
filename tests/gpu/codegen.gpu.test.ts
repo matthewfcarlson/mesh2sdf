@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { SdfEvaluator, encodeRPN, prefixTree, type SdfNode } from '../../src/rpn';
 import { compileToWGSL, packParams, type ParamMode } from '../../src/rpn/codegen';
-import { INSTRUCTION_FLOATS } from '../../src/rpn/opcodes';
+import { INSTRUCTION_FLOATS, LAST_LEAF_OP } from '../../src/rpn/opcodes';
 import { COMPILED_UNIFORM_BYTES, probeCompiledSdf, viewCodegen, assembleCompiledShader } from '../../src/viz/compiled-raymarch';
 import { exportFraming, exportShader } from '../../src/rpn/export-shader';
 import { randomChain, randomPoints, randomTree, rng } from '../codegen-cases';
@@ -144,6 +144,19 @@ describe.skipIf(!gpu)('compiled shader vs interpreter (random programs)', () => 
       expectParity(res);
     });
   }
+
+  it('roundBox / capsule / ellipsoid trees and chains (inline + buffer)', async () => {
+    const r = rng(77);
+    for (const mode of ['inline', 'buffer'] as const) {
+      for (let k = 0; k < 8; k++) {
+        const tree = k % 2 ? randomTree(r, 4, true) : randomChain(r, 8 + Math.floor(r() * 56), 1, true);
+        const pts = randomPoints(r, N, 1.3);
+        const leaves = encodeRPN(tree).data.filter((_, i) => i % INSTRUCTION_FLOATS === 0).filter((op) => op >= 1 && op <= LAST_LEAF_OP).length;
+        const res = await parity(tree, pts, mode, { highlight: Math.floor(r() * leaves), growPrimitive: Math.floor(r() * leaves), growAmount: 0.3 + 0.7 * r() });
+        expectParity(res);
+      }
+    }
+  });
 
   it('map() matches sdf-eval.wgsl (SdfEvaluator) on a grid', async () => {
     const { device } = gpu!;

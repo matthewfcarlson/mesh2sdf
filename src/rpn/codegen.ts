@@ -35,6 +35,8 @@
  *                     f = -dist(p, boundary) >= |p-c|-r. Grow-in (scale g <= 1
  *                     about the local origin = c) keeps the shape inside.
  *     plane           unbounded (r = inf, never culled)
+ *     ellipsoid       unbounded too: its estimate is not an exact distance and
+ *                     falls below |p-c|-r far from the shape (src/rpn/opcodes.ts)
  *     union           min(fa, fb) >= min(lb_a, lb_b) >= lb of the enclosing sphere
  *     smoothUnion     smin = min - h^2 k/4 >= min - k/4: enclosing sphere, r + k/4
  *     intersect       max(fa, fb) >= fa: a's sphere (b's would also hold for the full
@@ -61,7 +63,7 @@
  */
 
 import type { SdfNode } from './tree';
-import { rotateInv, type V3 } from './math';
+import { primCapsule, primEllipsoid, primRoundBox, rotateInv, type V3 } from './math';
 
 export class CodegenError extends Error {
   constructor(message: string) {
@@ -72,7 +74,7 @@ export class CodegenError extends Error {
 
 export type ShaderLanguage = 'wgsl' | 'glsl';
 export type ParamMode = 'inline' | 'buffer';
-export type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane';
+export type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid';
 export type BoolOp = 'union' | 'intersect' | 'subtract' | 'smoothUnion' | 'smoothSubtract';
 
 export interface CodegenOptions {
@@ -170,7 +172,7 @@ export interface IRLeaf {
   c: V3;
   /** Scale-multiplied parameters (plane: unit normal xyz, S * offset) */
   prm: [number, number, number, number];
-  /** Bounding radius about c (Infinity for planes) */
+  /** Bounding radius about c (Infinity for planes and ellipsoids) */
   radius: number;
 }
 export interface IROp {
@@ -249,6 +251,9 @@ export function lowerTree(root: SdfNode): { ir: IR; leaves: IRLeaf[] } {
           case 'cylinder': kind = 'cylinder'; prm = [S * n.r, S * n.halfHeight, 0, 0]; radius = Math.hypot(prm[0], prm[1]); break;
           case 'torus': kind = 'torus'; prm = [S * n.major, S * n.minor, 0, 0]; radius = Math.abs(prm[0]) + Math.abs(prm[1]); break;
           case 'plane': kind = 'plane'; prm = [n.n[0], n.n[1], n.n[2], S * n.offset]; radius = Infinity; break;
+          case 'roundBox': kind = 'roundBox'; prm = [S * n.h[0], S * n.h[1], S * n.h[2], S * n.r]; radius = Math.hypot(prm[0], prm[1], prm[2]) + Math.abs(prm[3]); break;
+          case 'capsule': kind = 'capsule'; prm = [S * n.r, S * n.halfHeight, 0, 0]; radius = Math.abs(prm[0]) + Math.abs(prm[1]); break;
+          case 'ellipsoid': kind = 'ellipsoid'; prm = [S * n.r[0], S * n.r[1], S * n.r[2], 0]; radius = Infinity; break;
           default: throw new CodegenError(`unknown node type ${(n as { type: string }).type}`);
         }
         prm.forEach((v) => finite(v, `${kind} parameter`));
@@ -290,7 +295,7 @@ export function encloseSpheres(a: Sphere, b: Sphere): Sphere {
 
 /** Lower-bound sphere of a subtree's computed value (rules in the file header). */
 export function boundOf(n: IR): Sphere {
-  if (n.t === 'leaf') return n.kind === 'plane' ? UNBOUNDED : { c: n.c, r: n.radius };
+  if (n.t === 'leaf') return Number.isFinite(n.radius) ? { c: n.c, r: n.radius } : UNBOUNDED;
   const a = boundOf(n.a);
   // intersect / subtract / smoothSubtract: a's sphere (for intersect b's would sometimes be
   // tighter, but a's stays valid for every prefix that hides b, see PREFIX VISIBILITY)
@@ -419,7 +424,7 @@ export function countLeaves(n: IR): number {
 
 export const LEAF_VEC4 = 5;
 const OP_CODE: Record<BoolOp, number> = { union: 0x10, intersect: 0x11, subtract: 0x12, smoothUnion: 0x13, smoothSubtract: 0x14 };
-const KIND_CODE: Record<LeafKind, number> = { sphere: 1, box: 2, cylinder: 3, torus: 4, plane: 5 };
+const KIND_CODE: Record<LeafKind, number> = { sphere: 1, box: 2, cylinder: 3, torus: 4, plane: 5, roundBox: 6, capsule: 7, ellipsoid: 8 };
 /** Cull radius stored for unbounded leaves (never culled). */
 const NO_CULL_RADIUS = 1e30;
 
@@ -527,6 +532,9 @@ export function structureSignature(n: SdfNode): string {
     case 'subtract': return `S(${structureSignature(n.a)},${structureSignature(n.b)})`;
     case 'smoothUnion': return `SU(${structureSignature(n.a)},${structureSignature(n.b)})`;
     case 'smoothSubtract': return `SS(${structureSignature(n.a)},${structureSignature(n.b)})`;
+    case 'roundBox': return 'rb';
+    case 'capsule': return 'ca';
+    case 'ellipsoid': return 'el';
     default: return n.type[0] + (n.type === 'cylinder' ? 'y' : '');
   }
 }
@@ -564,7 +572,7 @@ const GLSL: Dialect = {
   struct: ['struct MapResult {', '    float d;', '    uint owner;', '    uint owner2;', '    float w;', '};'],
 };
 
-function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['grow']; buffer: boolean; boundTests: boolean; tables: boolean; P: string }): string[] {
+function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['grow']; buffer: boolean; boundTests: boolean; tables: boolean; P: string; kinds: Set<LeafKind> }): string[] {
   const { F, V2, V3, V4 } = D;
   const L: string[] = [];
   const fn = (name: string, params: [string, string][], ret: string, body: string[]) => {
@@ -587,6 +595,23 @@ function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['gro
   fn('m2s_torus', [['q', V3], ['R', F], ['r', F]], F, [
     `return length(${V2}(length(q.xz) - R, q.y)) - r;`,
   ]);
+  // helpers of the newer leaf kinds only when used (keeps older shaders byte-identical)
+  if (o.kinds.has('capsule')) {
+    fn('m2s_capsule', [['q', V3], ['r', F], ['hh', F]], F, [
+      `return length(${V3}(q.x, max(abs(q.y) - hh, 0.0), q.z)) - r;`,
+    ]);
+  }
+  if (o.kinds.has('ellipsoid')) {
+    // k0 (k0 - 1) / k1 clamped to >= -min(r) (src/rpn/math.ts primEllipsoid)
+    fn('m2s_ellipsoid', [['q', V3], ['r', V3]], F, [
+      D.let('u', V3, 'q / r'),
+      D.let('k0', F, 'length(u)'),
+      D.let('k1', F, 'length(u / r)'),
+      D.let('m', F, '-min(r.x, min(r.y, r.z))'),
+      'if (!(k1 > 0.0)) { return m; }',
+      'return max(k0 * (k0 - 1.0) / k1, m);',
+    ]);
+  }
   if (o.buffer || o.tables) {
     fn('m2s_xf', [['p', V3], ['a', V4], ['b', V4], ['c', V4]], V3, [
       D.let('d', V3, `p - ${V3}(a.w, b.w, c.w)`),
@@ -609,6 +634,9 @@ function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['gro
       [3, 'return m2s_cyl(q, k.x * g, k.y * g);'],
       [4, 'return m2s_torus(q, k.x * g, k.y * g);'],
     ];
+    if (o.kinds.has('roundBox')) cases.push([6, 'return m2s_box(q, k.xyz * g) - k.w * g;']);
+    if (o.kinds.has('capsule')) cases.push([7, 'return m2s_capsule(q, k.x * g, k.y * g);']);
+    if (o.kinds.has('ellipsoid')) cases.push([8, 'return m2s_ellipsoid(q, k.xyz * g);']);
     const sw = D.lang === 'wgsl'
       ? [`switch (${toU(`${P}[o + 4u].z`)}) {`, ...cases.map(([c, r]) => `    case ${c}u: { ${r} }`), '    default: { return dot(q, k.xyz) - k.w * g; }', '}']
       : [`switch (${toU(`${P}[o + 4u].z`)}) {`, ...cases.map(([c, r]) => `    case ${c}u: ${r}`), '    default: return dot(q, k.xyz) - k.w * g;', '}', 'return 1e9;'];
@@ -708,6 +736,9 @@ export function compileSdf(tree: SdfNode, options: CodegenOptions = {}): Compile
       case 'cylinder': e = `m2s_cyl(${q}, ${sc(num(0))}, ${sc(num(1))})`; break;
       case 'torus': e = `m2s_torus(${q}, ${sc(num(0))}, ${sc(num(1))})`; break;
       case 'plane': e = `dot(${q}, ${pr ? `${pr}.xyz` : `${V3}(${num(0)}, ${num(1)}, ${num(2)})`}) - ${sc(num(3))}`; break;
+      case 'roundBox': e = `m2s_box(${q}, ${sc(pr ? `${pr}.xyz` : `${V3}(${num(0)}, ${num(1)}, ${num(2)})`)}) - ${sc(num(3))}`; break;
+      case 'capsule': e = `m2s_capsule(${q}, ${sc(num(0))}, ${sc(num(1))})`; break;
+      case 'ellipsoid': e = `m2s_ellipsoid(${q}, ${sc(pr ? `${pr}.xyz` : `${V3}(${num(0)}, ${num(1)}, ${num(2)})`)})`; break;
     }
     const d = `d${i}`;
     out.push(ind + D.let(d, F, e));
@@ -881,7 +912,7 @@ export function compileSdf(tree: SdfNode, options: CodegenOptions = {}): Compile
       ? `@group(${dp.group}) @binding(${dp.binding}) var<storage, read> ${P}: array<vec4f>;`
       : `uniform vec4 ${P}[${layout.vec4Count}];`);
   }
-  const helpers = helperSource(D, { owner, grow, buffer, boundTests, tables, P });
+  const helpers = helperSource(D, { owner, grow, buffer, boundTests, tables, P, kinds: new Set(leaves.map((l) => l.kind)) });
   const source = [...header, ...helpers, '', fns.join('\n\n'), ''].join('\n');
   const optKey = JSON.stringify({ language, mode, P, owner, withPrim, grow, vis, NAME, tables, cull: plan.cull, cs: plan.chunkSize, cl: plan.clusterSize, dp: options.declareParams ?? false });
   const key = buffer ? hashString(optKey + '|' + structureSignature(tree)) : hashString(source);
@@ -958,6 +989,9 @@ export function evaluateLeaf(leaf: IRLeaf, p: V3, g = 1): number {
     }
     case 'torus': return Math.hypot(Math.hypot(q[0], q[2]) - a * g, q[1]) - b * g;
     case 'plane': return q[0] * a + q[1] * b + q[2] * c - e * g;
+    case 'roundBox': return primRoundBox(q, [a * g, b * g, c * g], e * g);
+    case 'capsule': return primCapsule(q, a * g, b * g);
+    case 'ellipsoid': return primEllipsoid(q, [a * g, b * g, c * g]);
   }
 }
 

@@ -23,11 +23,12 @@
 
 import { encodeRPN } from '../rpn/encode';
 import {
-  box, cylinder, rotate, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
+  box, capsule, cylinder, ellipsoid, rotate, roundBox, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
 import { decode, nodeLayout, parameterize, children } from './params';
 import { refine, stepScaleFor, type RefineResult } from './optimize';
 import { proposeFromPeaks, type PeakOptions } from './proposals';
+import { PEAK_KINDS } from './kinds';
 import { mirrorNode, offsetFromPlane, type MirrorPlane } from './symmetry';
 import { makeRng, voxelSizeOf, type ReferenceField, type SampleSet } from './samples';
 import { runJobs, type FitGen, type FitJob, type JobOptions } from './jobs';
@@ -195,6 +196,9 @@ function primSize(p: SdfNode): number {
     case 'box': return (p.h[0] + p.h[1] + p.h[2]) / 3;
     case 'cylinder': return (p.r + p.halfHeight) / 2;
     case 'torus': return p.major + p.minor;
+    case 'roundBox': return (p.h[0] + p.h[1] + p.h[2]) / 3 + p.r;
+    case 'capsule': return (p.r + p.halfHeight + p.r) / 2;
+    case 'ellipsoid': return (p.r[0] + p.r[1] + p.r[2]) / 3;
     default: return 0;
   }
 }
@@ -204,6 +208,9 @@ function primOfKind(kind: string, s: number, like?: SdfNode): SdfNode {
     case 'sphere': return sphere(s);
     case 'box': return like?.type === 'cylinder' ? box(like.r, like.halfHeight, like.r) : box(s, s, s);
     case 'cylinder': return like?.type === 'box' ? cylinder((like.h[0] + like.h[2]) / 2, like.h[1]) : cylinder(s, s);
+    case 'roundBox': return like?.type === 'box' ? roundBox(0.75 * like.h[0], 0.75 * like.h[1], 0.75 * like.h[2], 0.25 * Math.min(...like.h)) : roundBox(0.75 * s, 0.75 * s, 0.75 * s, 0.25 * s);
+    case 'capsule': return like?.type === 'cylinder' ? capsule(like.r, Math.max(like.halfHeight - like.r, 0.25 * like.r)) : capsule(0.5 * s, 0.5 * s);
+    case 'ellipsoid': return like?.type === 'box' ? ellipsoid(...like.h) : ellipsoid(s, s, s);
     default: return torus(0.7 * s, 0.3 * s);
   }
 }
@@ -296,6 +303,9 @@ export function proposeMove(links: Link[], move: AnnealMove, ctx: MoveContext, r
           case 'box': return box(p.h[0] + g, p.h[1] + g, p.h[2] + g);
           case 'cylinder': return cylinder(p.r + g / 2, p.halfHeight + g);
           case 'torus': return torus(p.major + g / 2, p.minor);
+          case 'roundBox': return roundBox(p.h[0] + g, p.h[1] + g, p.h[2] + g, p.r);
+          case 'capsule': return capsule(p.r + g / 2, p.halfHeight + g);
+          case 'ellipsoid': return ellipsoid(p.r[0] + g, p.r[1] + g, p.r[2] + g);
           default: return p;
         }
       };
@@ -381,7 +391,9 @@ export function proposeMove(links: Link[], move: AnnealMove, ctx: MoveContext, r
         const t = [...tr.t] as [number, number, number];
         t[m.axis] = m.center + s / 2;
         const shrink = (p: SdfNode): SdfNode => p.type === 'sphere' ? sphere(p.r * 0.7) : p.type === 'box' ? box(p.h[0] * 0.7, p.h[1] * 0.7, p.h[2] * 0.7)
-          : p.type === 'cylinder' ? cylinder(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'torus' ? torus(p.major * 0.7, p.minor * 0.7) : p;
+          : p.type === 'cylinder' ? cylinder(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'torus' ? torus(p.major * 0.7, p.minor * 0.7)
+            : p.type === 'roundBox' ? roundBox(p.h[0] * 0.7, p.h[1] * 0.7, p.h[2] * 0.7, p.r * 0.7)
+              : p.type === 'capsule' ? capsule(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'ellipsoid' ? ellipsoid(p.r[0] * 0.7, p.r[1] * 0.7, p.r[2] * 0.7) : p;
         const half = translate(rotate(shrink(tr.prim), ...tr.q), ...t);
         L.splice(i, 1, { ...links[i], node: half }, { op: i === 0 ? 'union' : links[i].op, k: i === 0 ? kDefault : links[i].k, node: mirrorNode(half, m) });
         out = { move, links: L, prefit: [i, i + 1] };
@@ -418,7 +430,7 @@ export function* annealStructure(start: RefineResult, ctx: AnnealContext, opts: 
   const reheatAfter = opts.reheatAfter ?? 6, swapEvery = opts.swapEvery ?? 2;
   const refineIters = opts.refineIterations ?? 40, prefitIters = opts.prefitIterations ?? 30;
   const kinds = ctx.kinds.filter((k) => k !== 'plane');
-  const peakKinds = kinds.filter((k) => k === 'sphere' || k === 'box' || k === 'cylinder');
+  const peakKinds = kinds.filter((k) => (PEAK_KINDS as string[]).includes(k));
   const half = ctx.mirror ? { axis: ctx.mirror.axis, center: ctx.mirror.center } : undefined;
 
   const chains: ChainState[] = Array.from({ length: K }, () => ({ links: links0, res: start, energy: startEnergy }));

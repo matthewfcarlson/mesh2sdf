@@ -1165,3 +1165,139 @@ Frame time in flight includes the program upload and the culling grid rebuilt ev
 - on-page playback and pause/resume;
 - recording through the canvas path;
 - frame rates on the page.
+
+## 2026-11-29: new primitive kinds (rounded box, capsule, ellipsoid) (status)
+
+Item 5 of the fit-scaling list. Question: at an equal primitive budget, do
+extra primitive kinds improve the fit? **Answer: yes at budget 24, mixed at
+budget 64; they stay opt-in** (`FitOptions.primitives`), because the budget-24
+path must keep its exact fingerprint and at 64 they do not win everywhere.
+
+**What was added** (end to end, default behaviour unchanged):
+- Opcodes `ROUND_BOX` 0x06 (hx, hy, hz, r: `box(p, h) - r`), `CAPSULE` 0x07
+  (r, halfHeight on Y), `ELLIPSOID` 0x08 (rx, ry, rz); `LAST_LEAF_OP`. Tree
+  builders, encoder, `evaluateRPN` / `evaluateTree` / `evaluateLeafOp`,
+  `prefix.ts`, describe / tree view / fly-in physics.
+- Ellipsoid: there is no cheap exact distance. It uses iq's first-order
+  estimate `k0 (k0 - 1) / k1` (k0 = |p/r|, k1 = |p/r^2|), clamped to
+  `>= -min(r)` inside (continuous at the centre). Measured: exact zero set,
+  never above the true distance outside (safe for sphere tracing), 2-4 %
+  relative RMS error in the near band, but **not 1-Lipschitz** (gradient up
+  to 5x at 5:1 eccentricity) and below `|p - c| - r` far away. So it is
+  treated as unbounded wherever exact bounds are needed: chain culling
+  (`linkSphere`, fit-eval.wgsl `linkBound`: never culled; `nodeSphere` gives
+  the geometric sphere for the large-budget heuristics, which re-score
+  exactly), codegen culling (radius Infinity), and the render cull grid
+  (`flattenProgram` returns null -> raw interpreter fallback). Rounded box and
+  capsule are exact and get normal bounding spheres (|h| + r, hh + r).
+- Fitter: `nodeLayout` (all log parameters), `BatchEvaluator` forward and
+  analytic adjoints (round box = box + dr; capsule; ellipsoid incl. the
+  clamped branch), GPU `fit-eval.wgsl` forward / backward / bounds,
+  `sdf-eval.wgsl`, `raymarch.wgsl`, `raymarch-grid.wgsl`, the test
+  reference `interp-ref.wgsl`, codegen (WGSL / GLSL, inline / buffer /
+  tables; helpers only emitted when the kind is present, so older shaders and
+  the snapshots are byte-identical).
+- Seeding (`src/fit/kinds.ts`): extra kinds are derived from the existing
+  proposals, which already estimate pose and extents: every box proposal also
+  yields a rounded box (same outer extents, r = 0.25 min h) and an ellipsoid
+  (radii = half extents), every cylinder proposal a capsule (same radius and
+  length). The greedy proposer is wrapped only when an extra kind is listed;
+  anneal's change-kind / grow / shrink moves know the new kinds.
+- Checks: `tests/extra-kinds.test.ts` (formulas vs brute force / exact
+  ellipsoid distance; RPN == tree; analytic gradient == central finite
+  differences at 30 random poses and in a kitchen-sink tree; ChainEvaluator
+  bit-identical to BatchEvaluator on 60-link chains with the new kinds;
+  codegen plan (culled) and the generated WGSL / GLSL text (Node shader
+  interpreter) == evaluateRPN; cull grid exact with round boxes / capsules,
+  ellipsoid falls back; proposal variants; a capsule target is fitted with a
+  capsule at < half the loss). GPU parity cases were added to
+  `rpn.gpu.test.ts`, `fit-gpu-cases.ts`, `fit-chain.gpu.test.ts`,
+  `codegen.gpu.test.ts` (see "unverified" below).
+- `scripts/fit-baseline.ts` prints the same fingerprint as HEAD (same host,
+  checked before / after). `npm test` and `npm run typecheck` pass.
+
+**Benchmark** (`scripts/fit-scale-bench.ts`, grid 32^3, default options,
+3 seeds; **CPU backend on the laptop**: the queue's GPU slot on mac2 was
+taken by higher-priority hulk jobs for the whole session, the GPU job never
+started). Variants: default kinds, default + one extra kind, default + all
+three. Chamfer / Hausdorff in 32^3 voxels, normal = mean angle (deg) from
+`evaluateFitDense`, wRMS32 the full-grid weighted RMS. Default rows
+reproduce the CPU table of the fit-scaling section.
+
+| mesh | budget | kinds | prims | time s | wRMS32 | Chamfer | Hausdorff | Haus99 | normal deg |
+|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 24 | default | 24 | 28 | 0.217 | 0.161±0.004 | 1.02 | 0.65 | 24.3 |
+| suzanne | 24 | +roundBox | 24 | 33 | 0.226 | 0.156±0.008 | 1.12 | 0.61 | 24.2 |
+| suzanne | 24 | +capsule | 24 | 34 | 0.211 | 0.149±0.003 | 0.96 | 0.60 | 24.1 |
+| suzanne | 24 | +ellipsoid | 24 | 34 | 0.232 | 0.153±0.005 | 1.01 | 0.60 | 24.0 |
+| suzanne | 24 | +all | 24 | 40 | 0.230 | 0.153±0.006 | 0.99 | 0.61 | 23.8 |
+| suzanne | 64 | default | 64 | 66 | 0.165 | 0.110±0.002 | 0.82 | 0.48 | 21.7 |
+| suzanne | 64 | +roundBox | 63.7 | 72 | 0.173 | 0.114±0.008 | 0.90 | 0.48 | 21.8 |
+| suzanne | 64 | +capsule | 64 | 72 | 0.172 | 0.119±0.005 | 0.91 | 0.51 | 22.1 |
+| suzanne | 64 | +ellipsoid | 64 | 81 | 0.186 | 0.122±0.004 | 0.82 | 0.49 | 22.0 |
+| suzanne | 64 | +all | 64 | 95 | 0.180 | 0.115±0.006 | 0.95 | 0.50 | 21.9 |
+| teapot | 24 | default | 15.3 | 14 | 0.253 | 0.143±0.013 | 0.94 | 0.62 | 16.0 |
+| teapot | 24 | +roundBox | 18.7 | 20 | 0.190 | 0.110±0.024 | 0.96 | 0.49 | 14.5 |
+| teapot | 24 | +capsule | 22.0 | 26 | 0.200 | 0.100±0.008 | 0.94 | 0.49 | 13.9 |
+| teapot | 24 | +ellipsoid | 23.0 | 24 | 0.211 | 0.109±0.017 | 1.29 | 0.48 | 13.8 |
+| teapot | 24 | +all | 17.3 | 27 | 0.161 | 0.099±0.018 | 1.22 | 0.48 | 13.6 |
+| teapot | 64 | default | 39.7 | 27 | 0.190 | 0.103±0.015 | 0.93 | 0.45 | 14.2 |
+| teapot | 64 | +roundBox | 51.0 | 43 | 0.165 | 0.094±0.018 | 0.93 | 0.49 | 13.8 |
+| teapot | 64 | +capsule | 47.7 | 46 | 0.172 | 0.089±0.007 | 0.81 | 0.45 | 13.3 |
+| teapot | 64 | +ellipsoid | 47.3 | 49 | 0.185 | 0.085±0.005 | 1.37 | 0.47 | 13.0 |
+| teapot | 64 | +all | 50.7 | 56 | 0.137 | 0.078±0.009 | 1.10 | 0.44 | 12.8 |
+| bunny | 24 | default | 24 | 34 | 0.314 | 0.171±0.009 | 1.63 | 0.75 | 17.5 |
+| bunny | 24 | +roundBox | 24 | 36 | 0.295 | 0.169±0.003 | 1.64 | 0.70 | 16.7 |
+| bunny | 24 | +capsule | 24 | 46 | 0.272 | 0.165±0.006 | 1.64 | 0.66 | 16.5 |
+| bunny | 24 | +ellipsoid | 24 | 40 | 0.294 | 0.175±0.007 | 1.64 | 0.77 | 17.6 |
+| bunny | 24 | +all | 24 | 48 | 0.251 | 0.152±0.012 | 1.64 | 0.67 | 16.0 |
+| bunny | 64 | default | 64 | 78 | 0.207 | 0.112±0.003 | 1.64 | 0.51 | 14.1 |
+| bunny | 64 | +roundBox | 64 | 82 | 0.207 | 0.111±0.003 | 1.63 | 0.50 | 14.1 |
+| bunny | 64 | +capsule | 64 | 87 | 0.194 | 0.110±0.003 | 1.64 | 0.49 | 13.6 |
+| bunny | 64 | +ellipsoid | 64 | 124 | 0.184 | 0.105±0.001 | 1.63 | 0.47 | 13.7 |
+| bunny | 64 | +all | 64 | 113 | 0.173 | 0.104±0.009 | 1.63 | 0.47 | 13.2 |
+
+Kinds used (mean per fit): capsules are taken often (suzanne 24: 7.7 of 24,
+bunny 64: 17 of 64), ellipsoids less (4-18), mostly in place of boxes and
+cylinders.
+
+**Reading.**
+- Budget 24: every variant except +ellipsoid on bunny lowers Chamfer and the
+  normal error. +capsule is the most consistent (suzanne -7 %, bunny -4 %,
+  teapot -30 %, Hausdorff never worse, normals -0.2 to -2.1 deg). The teapot
+  gain is partly **not at equal count**: with the default kinds the
+  extension runs dry at 15 primitives, the extra variants give it more
+  candidates that pass the gain threshold (17-23 primitives).
+- Budget 64: mixed. Bunny and teapot improve with +all / +ellipsoid
+  (bunny Chamfer -7 %, teapot -24 %, the latter again with more primitives),
+  but every variant is worse on suzanne (+0.004 to +0.012 Chamfer; within
+  the noise for +roundBox / +all, 2-6 default sd for +capsule / +ellipsoid),
+  and the ellipsoid raises teapot's Hausdorff (0.93 -> 1.37 at 64, 0.94 ->
+  1.29 at 24; Haus99 is unchanged, so it is a few far points; not
+  inspected further).
+- The ellipsoid's distance is an estimate, which shows up as a worse wRMS32
+  on suzanne even where its Chamfer is better; the dense mesh -> model
+  metric reads |model| at mesh points and so slightly favours it (its
+  values are <= the true distance).
+- Cost: more proposals (each box / cylinder proposal gets variants) and
+  ellipsoid links are never culled: 1.1-1.6x wall time.
+
+**Decision.** Not turned on by default anywhere. The budget where they help
+clearly (24) is the small-budget path whose fit-baseline fingerprint must
+stay identical, and at 64 no kind wins on all three meshes. Recommended
+opt-in: `primitives: [...DEFAULT_KINDS, 'capsule']` for small budgets (the
+most robust gain), all three for organic meshes at larger budgets.
+
+**Unverified.**
+- GPU: the new parity cases (sdf-eval / raymarch probe `extra_kinds`,
+  fit-eval forward + gradient `round_box` / `capsule` / `ellipsoid` /
+  `extra_mixed`, chain mode with extra kinds, codegen vs interpreter with
+  extra kinds) and the GPU benchmark (`sh scripts/kinds-bench.sh default
+  roundBox capsule ellipsoid all` through the queue on mac2) never ran: queue
+  job 113030 (the whole GPU suite) was still queued behind hulk jobs when
+  this was written. The WGSL mirrors the CPU code line by line and the
+  Node shader interpreter checks the generated codegen WGSL, but the
+  hand-written shaders (fit-eval, sdf-eval, raymarch, raymarch-grid) have
+  not been compiled under Dawn.
+- Rendering of the new kinds in the browser (tree-view icons, raymarch view)
+  was not looked at.

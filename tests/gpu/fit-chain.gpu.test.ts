@@ -33,6 +33,8 @@ describe.skipIf(!gpu)('GPU chain mode vs CPU BatchEvaluator', () => {
     ['half smooth 128', 128, { subtract: 0.2, smooth: 0.5, intersect: 0.05 }],
     ['hard mixed 200', 200, { subtract: 0.2, smooth: 0 }],
     ['smooth 200', 200, { subtract: 0.15, smooth: 1 }],
+    ['extra kinds hard 64', 64, { subtract: 0.25, smooth: 0, extraKinds: true }],
+    ['extra kinds smooth 96', 96, { subtract: 0.2, smooth: 1, extraKinds: true }],
   ];
   it.each(cases)('forward + gradient parity: %s', async (_name, n, o) => {
     const tree = randomChain(n, { seed: n * 7 + 1, ...o });

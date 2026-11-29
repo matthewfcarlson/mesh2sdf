@@ -63,6 +63,12 @@ export function nodeLayout(n: SdfNode): LayoutEntry[] {
       { field: 'n', kind: 'normal', size: 3, units: 'scalar' },
       { field: 'offset', kind: 'free', size: 1, units: 'length' },
     ];
+    case 'roundBox': return ['h0', 'h1', 'h2', 'r'].map((field) => ({ field, kind: 'log' as const, size: 1, units: 'scalar' as const }));
+    case 'capsule': return [
+      { field: 'r', kind: 'log', size: 1, units: 'scalar' },
+      { field: 'halfHeight', kind: 'log', size: 1, units: 'scalar' },
+    ];
+    case 'ellipsoid': return [0, 1, 2].map((i) => ({ field: `r${i}`, kind: 'log' as const, size: 1, units: 'scalar' as const }));
     case 'union': case 'intersect': case 'subtract': return [];
     case 'smoothUnion': case 'smoothSubtract': return [{ field: 'k', kind: 'log', size: 1, units: 'scalar' }];
     case 'translate': return [0, 1, 2].map((i) => ({ field: `t${i}`, kind: 'free' as const, size: 1, units: 'length' as const }));
@@ -79,6 +85,9 @@ function nodeValues(n: SdfNode): number[] {
     case 'cylinder': return [n.r, n.halfHeight];
     case 'torus': return [n.major, n.minor];
     case 'plane': return [...n.n, n.offset];
+    case 'roundBox': return [...n.h, n.r];
+    case 'capsule': return [n.r, n.halfHeight];
+    case 'ellipsoid': return [...n.r];
     case 'union': case 'intersect': case 'subtract': return [];
     case 'smoothUnion': case 'smoothSubtract': return [n.k];
     case 'translate': return [...n.t];
@@ -195,6 +204,9 @@ export function decode(param: Parameterization, raw: ArrayLike<number>): SdfNode
       case 'cylinder': return { type: 'cylinder', r: v[0], halfHeight: v[1] };
       case 'torus': return { type: 'torus', major: v[0], minor: v[1] };
       case 'plane': return { type: 'plane', n: [v[0], v[1], v[2]], offset: v[3] };
+      case 'roundBox': return { type: 'roundBox', h: [v[0], v[1], v[2]], r: v[3] };
+      case 'capsule': return { type: 'capsule', r: v[0], halfHeight: v[1] };
+      case 'ellipsoid': return { type: 'ellipsoid', r: [v[0], v[1], v[2]] };
       case 'union': case 'intersect': case 'subtract': {
         const a = walk(n.a);
         return { type: n.type, a, b: walk(n.b) };

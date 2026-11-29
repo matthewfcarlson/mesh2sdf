@@ -41,6 +41,9 @@ export function encodeRPN(root: SdfNode, maxDepth: number = MAX_STACK_DEPTH): En
       case 'cylinder': emit(Op.CYLINDER, n.r, n.halfHeight); pushV(); break;
       case 'torus': emit(Op.TORUS, n.major, n.minor); pushV(); break;
       case 'plane': emit(Op.PLANE, ...n.n, n.offset); pushV(); break;
+      case 'roundBox': emit(Op.ROUND_BOX, ...n.h, n.r); pushV(); break;
+      case 'capsule': emit(Op.CAPSULE, n.r, n.halfHeight); pushV(); break;
+      case 'ellipsoid': emit(Op.ELLIPSOID, ...n.r); pushV(); break;
       case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': {
         walk(n.a);
         walk(n.b);

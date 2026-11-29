@@ -8,8 +8,22 @@ import type { EncodedRPN } from './encode';
 import { RPNError } from './encode';
 import type { SdfNode } from './tree';
 import {
-  primBox, primCylinder, primPlane, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
+  primBox, primCapsule, primCylinder, primEllipsoid, primPlane, primRoundBox, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
 } from './math';
+
+/** Distance of leaf opcode `op` with parameters a..d at local point p (plane for unknown leaf ops). */
+export function evaluateLeafOp(op: number, p: V3, a: number, b: number, c: number, d: number): number {
+  switch (op) {
+    case Op.SPHERE: return primSphere(p, a);
+    case Op.BOX: return primBox(p, [a, b, c]);
+    case Op.CYLINDER: return primCylinder(p, a, b);
+    case Op.TORUS: return primTorus(p, a, b);
+    case Op.ROUND_BOX: return primRoundBox(p, [a, b, c], d);
+    case Op.CAPSULE: return primCapsule(p, a, b);
+    case Op.ELLIPSOID: return primEllipsoid(p, [a, b, c]);
+    default: return primPlane(p, [a, b, c], d);
+  }
+}
 
 export function evaluateTree(n: SdfNode, p: V3): number {
   switch (n.type) {
@@ -18,6 +32,9 @@ export function evaluateTree(n: SdfNode, p: V3): number {
     case 'cylinder': return primCylinder(p, n.r, n.halfHeight);
     case 'torus': return primTorus(p, n.major, n.minor);
     case 'plane': return primPlane(p, n.n, n.offset);
+    case 'roundBox': return primRoundBox(p, n.h, n.r);
+    case 'capsule': return primCapsule(p, n.r, n.halfHeight);
+    case 'ellipsoid': return primEllipsoid(p, n.r);
     case 'union': return Math.min(evaluateTree(n.a, p), evaluateTree(n.b, p));
     case 'intersect': return Math.max(evaluateTree(n.a, p), evaluateTree(n.b, p));
     case 'subtract': return Math.max(evaluateTree(n.a, p), -evaluateTree(n.b, p));
@@ -70,6 +87,9 @@ export function evaluateRPN(program: EncodedRPN | Float32Array, point: V3): numb
       case Op.CYLINDER: push(primCylinder(p, a, b)); break;
       case Op.TORUS: push(primTorus(p, a, b)); break;
       case Op.PLANE: push(primPlane(p, [a, b, c], d)); break;
+      case Op.ROUND_BOX: push(primRoundBox(p, [a, b, c], d)); break;
+      case Op.CAPSULE: push(primCapsule(p, a, b)); break;
+      case Op.ELLIPSOID: push(primEllipsoid(p, [a, b, c])); break;
       case Op.UNION: { const y = pop(), x = pop(); push(Math.min(x, y)); break; }
       case Op.INTERSECT: { const y = pop(), x = pop(); push(Math.max(x, y)); break; }
       case Op.SUBTRACT: { const y = pop(), x = pop(); push(Math.max(x, -y)); break; }

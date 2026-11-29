@@ -11,8 +11,9 @@
  * order, same arithmetic) and, for distance-only queries, returns `lo`
  * directly in cells with lo >= farThreshold.
  *
- * INTERVALS. Every leaf SDF here (sphere, box, cylinder, torus, unit plane)
- * is 1-Lipschitz in its local frame, so with c = cell centre and
+ * INTERVALS. Every leaf SDF here (sphere, box, cylinder, torus, rounded box,
+ * capsule, unit plane; programs with an ellipsoid, whose estimate is not
+ * 1-Lipschitz, are not flattened and take the fallback) is 1-Lipschitz in its local frame, so with c = cell centre and
  * r = half-diagonal of the cell, for every p in the cell
  *     f_leaf(p) in [f_leaf(c) - r / S, f_leaf(c) + r / S]
  * where S is the product of enclosing SCALE factors (local coordinates are
@@ -67,10 +68,9 @@
 
 import type { BoundingBox } from '../mesh/types';
 import type { EncodedRPN } from '../rpn/encode';
-import { INSTRUCTION_FLOATS, MAX_STACK_DEPTH, Op } from '../rpn/opcodes';
-import {
-  primBox, primCylinder, primPlane, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
-} from '../rpn/math';
+import { INSTRUCTION_FLOATS, LAST_LEAF_OP, MAX_STACK_DEPTH, Op } from '../rpn/opcodes';
+import { evaluateLeafOp } from '../rpn/evaluate';
+import { rotateInv, smoothMin, smoothSubtract, type V3 } from '../rpn/math';
 
 export const NO_LEAF = 0xffffffff;
 
@@ -94,7 +94,7 @@ export function leafOrdinals(program: EncodedRPN | Float32Array, length = progra
   let leaf = 0;
   for (let i = 0; i < length; i++) {
     const op = code[i * INSTRUCTION_FLOATS];
-    if (op >= Op.SPHERE && op <= Op.PLANE) out[i] = leaf++;
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) out[i] = leaf++;
   }
   return out;
 }
@@ -166,7 +166,9 @@ export function flattenProgram(program: EncodedRPN | Float32Array): FlatProgram 
     const o = i * INSTRUCTION_FLOATS;
     const op = code[o];
     const a = code[o + 1], b = code[o + 2], c = code[o + 3], d = code[o + 4];
-    if (op >= Op.SPHERE && op <= Op.PLANE) {
+    // the ellipsoid estimate is not 1-Lipschitz: no cell intervals (fallback)
+    if (op === Op.ELLIPSOID) return null;
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) {
       if (++depth > MAX_STACK_DEPTH) return null;
       const { A, t, S } = cur;
       out.push(op, a, b, c, d, S, leaf++, 0,
@@ -214,12 +216,7 @@ function flatLeaf(f: Float32Array, i: number, p: V3, grow?: GrowState | null): n
   const gs = grow && ord >= grow.first && ord <= grow.last ? Math.max(grow.amount, 1e-3) : 1;
   const lp: V3 = gs === 1 ? q : [q[0] / gs, q[1] / gs, q[2] / gs];
   const a = f[o + 1], b = f[o + 2], c = f[o + 3], d = f[o + 4];
-  let v: number;
-  if (op === Op.SPHERE) v = primSphere(lp, a);
-  else if (op === Op.BOX) v = primBox(lp, [a, b, c]);
-  else if (op === Op.CYLINDER) v = primCylinder(lp, a, b);
-  else if (op === Op.TORUS) v = primTorus(lp, a, b);
-  else v = primPlane(lp, [a, b, c], d);
+  const v = evaluateLeafOp(op, lp, a, b, c, d);
   return v * gs * f[o + 5];
 }
 
@@ -256,7 +253,7 @@ export function cullCell(
   for (let i = 0; i < flat.count; i++) {
     const o = i * FLAT_FLOATS;
     const op = f[o];
-    if (op >= Op.SPHERE && op <= Op.PLANE) {
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) {
       if (lo.length >= MAX_STACK_DEPTH) return null;
       const v = flatLeaf(f, i, centre, grow);
       lo.push(v - halfDiagonal); hi.push(v + halfDiagonal); st.push(i);
@@ -334,7 +331,7 @@ export function cellLeafCount(grid: CullGrid, cell: number, flat: FlatProgram): 
   for (let i = 0; i < grid.length; i++) {
     if (!(grid.masks[cell * grid.words + (i >>> 5)] & (1 << (i & 31)))) continue;
     const op = flat.data[i * FLAT_FLOATS];
-    if (op >= Op.SPHERE && op <= Op.PLANE) c++;
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) c++;
   }
   return c;
 }
@@ -364,7 +361,7 @@ export function evaluateFlat(
     if (grid && ci >= 0 && !(grid.masks[ci * grid.words + (i >>> 5)] & (1 << (i & 31)))) continue;
     const o = i * FLAT_FLOATS;
     const op = f[o];
-    if (op >= Op.SPHERE && op <= Op.PLANE) {
+    if (op >= Op.SPHERE && op <= LAST_LEAF_OP) {
       vs.push(flatLeaf(f, i, point, opts.grow)); os.push(f[o + 6]);
     } else {
       const y = vs.pop()!, x = vs.pop()!, oy = os.pop()!, ox = os.pop()!;
@@ -408,7 +405,7 @@ export function extractPrimitives(program: EncodedRPN | Float32Array, first: num
     const op = code[i * INSTRUCTION_FLOATS];
     if (op === Op.TRANSLATE || op === Op.ROTATE || op === Op.SCALE) scopes.push(i);
     else if (op === Op.POP_XFORM) scopes.pop();
-    else if (op >= Op.SPHERE && op <= Op.PLANE) {
+    else if (op >= Op.SPHERE && op <= LAST_LEAF_OP) {
       if (leaf >= first && leaf <= last) {
         for (const s of scopes) copy(s, NO_LEAF);
         copy(i, leaf);

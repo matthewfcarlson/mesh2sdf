@@ -22,6 +22,9 @@ const OP_BOX: u32 = 2u;
 const OP_CYLINDER: u32 = 3u;
 const OP_TORUS: u32 = 4u;
 const OP_PLANE: u32 = 5u;
+const OP_ROUND_BOX: u32 = 6u;
+const OP_CAPSULE: u32 = 7u;
+const OP_ELLIPSOID: u32 = 8u;
 const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
@@ -35,6 +38,21 @@ const OP_POP_XFORM: u32 = 0x2fu;
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> program: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
+
+// Ellipsoid estimate k0 (k0 - 1) / k1 clamped to >= -min(r) (src/rpn/math.ts primEllipsoid).
+fn ellipsoid_d(p: vec3f, r: vec3f) -> f32 {
+    let u = p / r;
+    let v = u / r;
+    let k0 = length(u);
+    let k1 = length(v);
+    let m = -min(r.x, min(r.y, r.z));
+    if (!(k1 > 0.0)) { return m; }
+    return max(k0 * (k0 - 1.0) / k1, m);
+}
+
+fn capsule_d(p: vec3f, r: f32, hh: f32) -> f32 {
+    return length(vec3f(p.x, max(abs(p.y) - hh, 0.0), p.z)) - r;
+}
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     if (!(k > 0.0)) { return min(a, b); }
@@ -69,7 +87,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
 
-        if (op >= OP_SPHERE && op <= OP_PLANE) {
+        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
             if (vsp >= MAX_DEPTH) { bad = true; break; }
             var v = 0.0;
             if (op == OP_SPHERE) {
@@ -82,6 +100,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                 v = min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0)));
             } else if (op == OP_TORUS) {
                 v = length(vec2f(length(p.xz) - r0.y, p.y)) - r0.z;
+            } else if (op == OP_ROUND_BOX) {
+                let q = abs(p) - vec3f(r0.y, r0.z, r0.w);
+                v = length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - r1.x;
+            } else if (op == OP_CAPSULE) {
+                v = capsule_d(p, r0.y, r0.z);
+            } else if (op == OP_ELLIPSOID) {
+                v = ellipsoid_d(p, vec3f(r0.y, r0.z, r0.w));
             } else {
                 v = dot(p, vec3f(r0.y, r0.z, r0.w)) - r1.x;
             }

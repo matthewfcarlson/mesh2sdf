@@ -19,6 +19,28 @@ export function primTorus(p: V3, major: number, minor: number): number {
 export function primPlane(p: V3, n: V3, offset: number): number {
   return p[0] * n[0] + p[1] * n[1] + p[2] * n[2] - offset;
 }
+export function primRoundBox(p: V3, h: V3, r: number): number {
+  return primBox(p, h) - r;
+}
+export function primCapsule(p: V3, r: number, hh: number): number {
+  const y = Math.abs(p[1]) - hh;
+  return Math.hypot(p[0], y > 0 ? y : 0, p[2]) - r;
+}
+/**
+ * Approximate ellipsoid distance (first-order estimate F / |grad F| of
+ * F = |p / r| - 1 scaled to k0 (k0 - 1) / k1), clamped to >= -min(r) inside
+ * so it is continuous at the centre. Exact zero set; outside it never exceeds
+ * the true distance (safe for sphere tracing) but is not 1-Lipschitz.
+ */
+export function primEllipsoid(p: V3, r: V3): number {
+  const ux = p[0] / r[0], uy = p[1] / r[1], uz = p[2] / r[2];
+  const vx = ux / r[0], vy = uy / r[1], vz = uz / r[2];
+  const k0 = Math.sqrt(ux * ux + uy * uy + uz * uz), k1 = Math.sqrt(vx * vx + vy * vy + vz * vz);
+  const m = -Math.min(r[0], r[1], r[2]);
+  if (!(k1 > 0)) return m;
+  const d = (k0 * (k0 - 1)) / k1;
+  return d > m ? d : m;
+}
 export function smoothMin(a: number, b: number, k: number): number {
   if (!(k > 0)) return Math.min(a, b);
   const h = Math.max(k - Math.abs(a - b), 0) / k;
