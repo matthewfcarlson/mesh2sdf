@@ -431,7 +431,7 @@ export interface QualityResult {
 }
 
 /** First hit of a ray with the mesh (BVH traversal): distance and unit face normal, or null. */
-export function rayMesh(bvh: Bvh, o: number[], d: number[]): { t: number; n: number[] } | null {
+export function rayMesh(bvh: Bvh, o: number[], d: number[]): { t: number; n: number[]; tri: number } | null {
   const m = bvh.mesh, v = m.vertices, ix = m.indices;
   const inv = [1 / d[0], 1 / d[1], 1 / d[2]];
   let best = Infinity, bestTri = -1;
@@ -476,7 +476,7 @@ export function rayMesh(bvh: Bvh, o: number[], d: number[]): { t: number; n: num
   const e1 = [v[i1] - v[i0], v[i1 + 1] - v[i0 + 1], v[i1 + 2] - v[i0 + 2]], e2 = [v[i2] - v[i0], v[i2 + 1] - v[i0 + 1], v[i2 + 2] - v[i0 + 2]];
   const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
   const l = Math.hypot(n[0], n[1], n[2]) || 1;
-  return { t: best, n: n.map((x) => x / l) };
+  return { t: best, n: n.map((x) => x / l), tri: bestTri };
 }
 
 /** Laplacian (sum of second central differences, step h) of a distance function at points. */

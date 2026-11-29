@@ -1631,3 +1631,183 @@ prints the same fingerprint as HEAD (checked in a worktree of HEAD on the same
 host). Unverified: the browser app (no Chrome by rule); the app fits at
 <= 32^3, where minPrimitiveSize 2 voxels is 1.5x larger in world units than
 in these 48^3 runs.
+
+## 2026-11-29: hybrid importance sampling of the surface shells (status)
+
+Question (user): the shells are area-uniform, so small high-curvature
+features (suzanne eyes / snout / brow / ear rims, teapot spout / handle, bunny
+ears) get few samples; sample also where the normal changes fast and where the
+current fit is wrong, with 1 / density weights so the loss stays unbiased.
+**Answer: implemented (opt-in), it moves samples as intended, but unbiased
+importance sampling does not change the look; no default changed.** The one
+clear win is a *biased* variant on the teapot (Hausdorff 1.46 -> 1.09 at 24,
+spout and handle captured), which is not consistent across meshes.
+
+**What was added** (`src/fit/surface-samples.ts`, all off by default):
+- density per unit area on triangle t: `m_t = areaWeight + curvatureWeight *
+  min(kappa_t / mean kappa, featureClamp) + residualWeight * min(r_t / mean r,
+  featureClamp)` (means area-weighted, clamp `FEATURE_CLAMP` 6, area term
+  floored so m_t > 0). Shell points are drawn along cumulative A_t m_t (same
+  jittered stratification) and carry M / m_t in place of the total area A, so
+  the shell estimator stays exactly unbiased (`triangleDensity`). With the
+  defaults (1 / 0 / 0) the code path and the samples are bit-identical.
+- curvature `triangleCurvature(mesh, cell)`: each interior edge adds
+  |e| |theta_e| / 2 (dihedral angle, vertices welded by position) at its
+  midpoint; per triangle = sum over the 3x3x3 hash cells around its centroid /
+  triangle area there (cell = `FEATURE_CELL` 0.5 shell length scales, ~0.8
+  voxel at 48^3). ~(|k1| + |k2|) / 2 on smooth meshes (sphere 1/R within
+  20 %), saddles count, creases are spread over their cell neighbourhood. The
+  Hessian of the exact SDF was the alternative; at one probe per triangle it
+  is 19 BVH queries x 69k triangles on the bunny, so the O(T) dihedral version
+  won on cost.
+- residual `triangleResidual(mesh, set, model, cell)`: weighted mean
+  |model - ref| of the shell samples in the same cell neighbourhood.
+- `importanceBias` (0 default = unbiased; 1 = weights as area-uniform, i.e.
+  the dense regions also weigh more in the loss: a deliberate bias, the
+  control for "is it the sample count or the weighting").
+- `SampleOptions` (`fitMesh` `sampling`) forwards `areaWeight`,
+  `curvatureWeight`, `residualWeight`, `featureClamp`, `importanceBias` and
+  `residualEvery` (default 8). With `residualWeight > 0` the fit (greedy.ts
+  `redraw`) redraws the full and search sets from the current tree's residual
+  after the start tree (init or search; the start is then refined on the new
+  set) and, with one extension mode, every `residualEvery` added primitives
+  (local mode: the current loss and the best-seen state are re-scored on the
+  new set; global mode: one refine). Proposals are rebuilt on the new set;
+  restarts start from the initial set and are compared on it. The roughness
+  probe is drawn from an area-uniform set when importance sampling is on
+  (otherwise it would crowd onto curved features and change the prior).
+  Progress: a `stage: 'resample'` event.
+- `scripts/sampling-regions.ts` (sample share per feature region, density
+  renders), `scripts/fit-smooth-look.ts` variants c1 / c2 / cr1 / r1 / c1b /
+  cr1b.
+
+**Did the sampling change?** Share of the kept shell samples whose triangle is
+in a region, and in brackets that share / the region's area share
+(`scripts/sampling-regions.ts --curv 1 --fit build/sampling/<mesh>-b24/a-s1.json`,
+seed 1, 48^3 bounds; residual from the default budget-24 fit; renders
+`build/sampling/density-{suzanne,teapot,bunny}.png`, rows area / curvature /
+curvature + residual / residual, blue 1/4x .. red 4x):
+
+| mesh | region | area only | curvature 1 | curvature 1 + residual 1 | residual 1 |
+|---|---|---|---|---|---|
+| suzanne | ear rims | 6.1 % (0.90x) | 9.2 % (1.38x) | 9.4 % (1.41x) | 6.8 % (1.01x) |
+| suzanne | eyes | 2.7 % (0.49x) | 4.2 % (0.75x) | 4.3 % (0.77x) | 3.9 % (0.69x) |
+| suzanne | brow | 1.7 % (0.56x) | 2.1 % (0.69x) | 2.5 % (0.83x) | 2.5 % (0.83x) |
+| suzanne | snout | 14.8 % (0.88x) | 17.2 % (1.02x) | 16.6 % (0.98x) | 15.2 % (0.90x) |
+| teapot | spout | 3.9 % (0.72x) | 6.6 % (1.22x) | 7.6 % (1.41x) | 6.5 % (1.21x) |
+| teapot | handle | 2.6 % (0.62x) | 5.5 % (1.30x) | 5.6 % (1.32x) | 4.9 % (1.15x) |
+| teapot | lid knob | 1.1 % (0.66x) | 2.3 % (1.33x) | 2.4 % (1.43x) | 2.0 % (1.20x) |
+| bunny | ears | 7.2 % (0.92x) | 7.9 % (1.00x) | 10.0 % (1.28x) | 10.3 % (1.31x) |
+
+Two findings here: (1) even area-uniform draws leave the features
+*under*-sampled after the own-prism test (suzanne eyes 0.49x, teapot spout /
+handle 0.6-0.7x: points on thin or embedded parts are owned by another
+triangle and dropped); curvature sampling brings them to ~0.75-1.4x. (2) On
+the scanned bunny the dihedral curvature is high everywhere (scan noise;
+kappa p90 / median 1.5), so curvature sampling barely moves the ears; the
+residual does (1.3x). Suzanne's low-poly faceting has the same effect in a
+milder form (curvature range p90 / median 1.65): the curvature term mostly
+picks out the ears, nose, eyes and brow edges (see the render).
+
+**Fits** (`scripts/fit-smooth-look.ts --variants a,c1,cr1,c1b,cr1b --seeds
+1,2,3 --ref`, current defaults otherwise: clean recipe at 16 / 24, smooth look
++ prune at 64; GPU under Node + Dawn on the laptop's Metal, hybrid samples,
+48^3 field, dense metric at 128^3; Chamfer / Hausdorff / P / R / roughness /
+asymmetry in vox32, normals in degrees; mean of 3 seeds, Chamfer ± sd; a =
+area only, c1 = curvatureWeight 1, cr1 = curvature 1 + residual 1, *b =
+importanceBias 1. Times are noisy: another project's renders kept the laptop
+at load 16-28 throughout):
+
+| mesh | budget | variant | prims | time s | Chamfer | Haus | P | R | normal | p90 | rough | comps | asym |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a (n=3) | 16.0 | 2.4 | 0.182±0.005 | 1.60 | 0.165 | 0.200 | 24.9 | 50.4 | 0.107 | 1.0 | 0.074 |
+| suzanne | 16 | c1 (n=3) | 15.7 | 3.1 | 0.180±0.004 | 1.43 | 0.170 | 0.190 | 25.5 | 51.7 | 0.112 | 1.0 | 0.083 |
+| suzanne | 16 | cr1 (n=3) | 16.0 | 1.6 | 0.182±0.001 | 1.45 | 0.168 | 0.196 | 25.2 | 51.6 | 0.112 | 1.0 | 0.059 |
+| suzanne | 16 | c1b (n=3) | 16.0 | 1.8 | 0.178±0.005 | 1.41 | 0.165 | 0.191 | 25.0 | 50.2 | 0.118 | 1.0 | 0.071 |
+| suzanne | 16 | cr1b (n=3) | 16.0 | 1.8 | 0.179±0.004 | 1.55 | 0.165 | 0.193 | 24.7 | 49.8 | 0.103 | 1.0 | 0.069 |
+| suzanne | 24 | a (n=3) | 24.0 | 3.5 | 0.167±0.002 | 1.60 | 0.152 | 0.182 | 24.2 | 49.2 | 0.114 | 1.0 | 0.069 |
+| suzanne | 24 | c1 (n=3) | 22.0 | 2.4 | 0.173±0.005 | 1.70 | 0.155 | 0.190 | 24.5 | 50.0 | 0.107 | 1.0 | 0.078 |
+| suzanne | 24 | cr1 (n=3) | 23.7 | 3.4 | 0.168±0.004 | 1.59 | 0.154 | 0.184 | 24.2 | 49.1 | 0.109 | 1.0 | 0.096 |
+| suzanne | 24 | c1b (n=3) | 23.3 | 3.8 | 0.166±0.000 | 1.63 | 0.152 | 0.180 | 24.1 | 48.6 | 0.111 | 1.0 | 0.081 |
+| suzanne | 24 | cr1b (n=3) | 23.0 | 4.0 | 0.165±0.003 | 1.53 | 0.152 | 0.179 | 24.1 | 47.8 | 0.113 | 1.0 | 0.096 |
+| suzanne | 64 | a (n=3) | 64.0 | 10.9 | 0.124±0.002 | 1.09 | 0.118 | 0.129 | 22.4 | 48.3 | 0.224 | 1.0 | 0.087 |
+| suzanne | 64 | c1 (n=3) | 62.3 | 9.8 | 0.121±0.001 | 1.05 | 0.114 | 0.129 | 21.9 | 47.5 | 0.212 | 1.0 | 0.084 |
+| suzanne | 64 | cr1 (n=3) | 64.0 | 11.8 | 0.118±0.003 | 0.99 | 0.112 | 0.123 | 21.9 | 46.6 | 0.218 | 1.0 | 0.082 |
+| suzanne | 64 | c1b (n=3) | 64.0 | 11.1 | 0.124±0.004 | 1.09 | 0.119 | 0.128 | 22.3 | 47.3 | 0.212 | 1.0 | 0.081 |
+| suzanne | 64 | cr1b (n=3) | 64.0 | 12.1 | 0.120±0.004 | 0.88 | 0.115 | 0.123 | 22.3 | 46.7 | 0.216 | 1.0 | 0.087 |
+| teapot | 16 | a (n=3) | 15.3 | 2.0 | 0.113±0.001 | 1.74 | 0.101 | 0.125 | 14.8 | 35.2 | 0.066 | 1.7 | 0.056 |
+| teapot | 16 | c1 (n=3) | 15.7 | 1.6 | 0.117±0.003 | 1.37 | 0.103 | 0.131 | 14.9 | 33.9 | 0.058 | 1.7 | 0.062 |
+| teapot | 16 | cr1 (n=3) | 16.0 | 2.3 | 0.114±0.002 | 1.41 | 0.100 | 0.129 | 14.8 | 33.8 | 0.058 | 1.3 | 0.057 |
+| teapot | 16 | c1b (n=3) | 15.7 | 2.0 | 0.109±0.007 | 0.98 | 0.100 | 0.118 | 14.2 | 31.5 | 0.057 | 2.3 | 0.062 |
+| teapot | 16 | cr1b (n=3) | 16.0 | 2.2 | 0.108±0.002 | 0.99 | 0.100 | 0.116 | 14.2 | 31.1 | 0.052 | 1.7 | 0.057 |
+| teapot | 24 | a (n=3) | 22.7 | 3.7 | 0.099±0.003 | 1.46 | 0.086 | 0.112 | 14.3 | 35.0 | 0.070 | 2.0 | 0.039 |
+| teapot | 24 | c1 (n=3) | 22.0 | 3.9 | 0.096±0.002 | 1.02 | 0.087 | 0.106 | 14.2 | 33.4 | 0.067 | 2.3 | 0.050 |
+| teapot | 24 | cr1 (n=3) | 23.3 | 3.2 | 0.097±0.003 | 1.25 | 0.085 | 0.108 | 14.0 | 32.4 | 0.060 | 2.0 | 0.036 |
+| teapot | 24 | c1b (n=3) | 21.7 | 3.4 | 0.097±0.002 | 0.97 | 0.089 | 0.104 | 14.0 | 31.4 | 0.061 | 1.7 | 0.054 |
+| teapot | 24 | cr1b (n=3) | 23.7 | 4.1 | 0.098±0.002 | 1.09 | 0.090 | 0.107 | 13.9 | 30.7 | 0.059 | 2.3 | 0.043 |
+| teapot | 64 | a (n=3) | 47.0 | 7.4 | 0.091±0.014 | 1.01 | 0.087 | 0.096 | 13.7 | 33.3 | 0.119 | 1.3 | 0.043 |
+| teapot | 64 | c1 (n=3) | 36.7 | 7.0 | 0.100±0.009 | 0.94 | 0.097 | 0.104 | 14.2 | 34.2 | 0.121 | 1.3 | 0.058 |
+| teapot | 64 | cr1 (n=3) | 54.0 | 10.3 | 0.091±0.012 | 1.01 | 0.088 | 0.095 | 13.8 | 32.9 | 0.116 | 1.7 | 0.044 |
+| teapot | 64 | c1b (n=3) | 37.0 | 7.3 | 0.094±0.012 | 0.94 | 0.091 | 0.097 | 13.7 | 31.6 | 0.115 | 2.0 | 0.048 |
+| teapot | 64 | cr1b (n=3) | 52.0 | 10.9 | 0.083±0.007 | 0.92 | 0.079 | 0.086 | 13.4 | 32.5 | 0.123 | 1.0 | 0.052 |
+| bunny | 16 | a (n=3) | 16.0 | 2.4 | 0.197±0.003 | 1.73 | 0.198 | 0.197 | 19.1 | 40.1 | 0.073 | 1.3 | 0.000 |
+| bunny | 16 | c1 (n=3) | 16.0 | 3.0 | 0.190±0.004 | 1.80 | 0.190 | 0.190 | 18.8 | 40.4 | 0.076 | 1.3 | 0.000 |
+| bunny | 16 | cr1 (n=3) | 16.0 | 4.3 | 0.184±0.007 | 1.71 | 0.182 | 0.185 | 18.2 | 37.9 | 0.079 | 1.3 | 0.000 |
+| bunny | 16 | c1b (n=3) | 16.0 | 3.3 | 0.194±0.001 | 1.80 | 0.196 | 0.192 | 18.8 | 39.6 | 0.079 | 1.3 | 0.000 |
+| bunny | 16 | cr1b (n=3) | 16.0 | 4.2 | 0.192±0.004 | 1.72 | 0.195 | 0.189 | 18.4 | 37.2 | 0.077 | 1.0 | 0.000 |
+| bunny | 24 | a (n=3) | 24.0 | 4.1 | 0.159±0.004 | 1.65 | 0.159 | 0.159 | 16.8 | 34.9 | 0.092 | 1.3 | 0.000 |
+| bunny | 24 | c1 (n=3) | 24.0 | 4.2 | 0.164±0.009 | 1.70 | 0.166 | 0.161 | 17.1 | 35.3 | 0.092 | 1.3 | 0.000 |
+| bunny | 24 | cr1 (n=3) | 24.0 | 5.6 | 0.157±0.009 | 1.66 | 0.157 | 0.157 | 16.7 | 34.4 | 0.093 | 1.0 | 0.000 |
+| bunny | 24 | c1b (n=3) | 24.0 | 5.0 | 0.162±0.007 | 1.68 | 0.165 | 0.159 | 17.1 | 35.4 | 0.098 | 1.0 | 0.000 |
+| bunny | 24 | cr1b (n=3) | 24.0 | 6.2 | 0.154±0.003 | 1.70 | 0.155 | 0.154 | 16.3 | 33.7 | 0.108 | 1.0 | 0.000 |
+| bunny | 64 | a (n=3) | 61.7 | 14.2 | 0.117±0.002 | 1.65 | 0.122 | 0.112 | 14.7 | 29.7 | 0.184 | 1.0 | 0.000 |
+| bunny | 64 | c1 (n=3) | 64.0 | 14.0 | 0.117±0.003 | 1.73 | 0.122 | 0.111 | 15.0 | 30.3 | 0.195 | 1.0 | 0.000 |
+| bunny | 64 | cr1 (n=3) | 64.0 | 22.6 | 0.109±0.002 | 1.63 | 0.113 | 0.105 | 14.6 | 29.5 | 0.193 | 1.0 | 0.000 |
+| bunny | 64 | c1b (n=3) | 63.7 | 16.5 | 0.118±0.002 | 1.62 | 0.123 | 0.112 | 15.1 | 30.6 | 0.195 | 1.0 | 0.000 |
+| bunny | 64 | cr1b (n=3) | 64.0 | 25.3 | 0.109±0.004 | 1.63 | 0.114 | 0.104 | 14.4 | 28.8 | 0.191 | 1.0 | 0.000 |
+
+Sheets (seed 1; rows mesh, a, c1, cr1, c1b, cr1b; front and 40 degrees):
+`build/sampling/<mesh>-b<budget>/sheet-all.png`, all seeds as
+`<variant>-s<seed>-sheet.png` there.
+
+**Reading.**
+- Unbiased (c1, cr1): within the seed noise at 16-24 on every mesh
+  (Chamfer ±0.005, same roughness and components). cr1 is better at budget 64
+  on suzanne (Chamfer 0.118 vs 0.124, Hausdorff 0.99 vs 1.09, normal p90 46.6
+  vs 48.3) and bunny (0.109 vs 0.117, every seed), equal on teapot; it costs
+  1.1x (suzanne) to 1.6x (bunny) time for the redraws. c1 alone is neutral or
+  slightly worse (teapot 64 stops at 37 vs 47 primitives, Chamfer +10 %).
+  This is what unbiasedness predicts: the expected loss is unchanged, so only
+  the proposals (which see more points at features) and the estimator
+  variance change.
+- Looks: no variant fixes suzanne's soft eyes and snout or the lumpy neck at
+  16-24; the eyes stay one ellipsoid each and the chin / neck shape changes
+  from run to run in every variant (path noise, not the sampling). At 64 all
+  variants have the same cylinders / plates on the brow and ears.
+- Biased (c1b, cr1b): the teapot is the one clear win: Hausdorff 1.74 ->
+  0.98-0.99 at 16 and 1.46 -> 0.97-1.09 at 24, normal p90 -4 deg, roughness
+  lower; the stills show a long thin spout with its tip and (cr1b at 24) a
+  closed handle loop, where the default has a stubby spout and an open
+  crescent handle (seed 1). But cr1b is the worst variant on bunny roughness
+  at 24 (0.108 vs 0.092), gives teapot 16 / 64 extra components on some seeds
+  (c1b 2.3 at 16), and is equal elsewhere. Not a uniform improvement.
+- Ear rims (suzanne) and bunny ears: the rims are not thinner in any variant;
+  bunny ears come out as flatter paddles under c1 / c1b on seed 1 (better
+  look), but not on the metrics.
+
+**Decision: no default change.** Nothing wins on look across the three
+meshes; cr1's Chamfer gain only shows at budget 64 and costs up to 1.6x.
+`scripts/fit-baseline.ts` (grid sampling) prints the same fingerprint before
+and after; the hybrid defaults are bit-identical by construction (density
+null -> old code path; `tests/surface-importance.test.ts`). Candidates for a
+later default: `sampling: { curvatureWeight: 1, residualWeight: 1 }` for
+budgets > 24, and the biased `importanceBias: 1` for thin-feature meshes like
+the teapot (needs a guard against extra components).
+Tests: `tests/surface-importance.test.ts` (defaults bit-identical; weighted
+sums of the curvature- / residual-weighted shells match the area-only
+estimator within 2 % on the torus; hybrid totals match; curvature ~1/R and
+near-uniform density on the sphere; samples per area at the edges of a
+subdivided box > 3x the area-only ratio; residual feature and density follow
+a shifted sphere's error; importanceBias 1 keeps the per-point weight; a fit
+with curvature + residual redraws runs and emits `resample`). `npm test` and
+`npm run typecheck` pass. Unverified: the browser app (no UI control added).

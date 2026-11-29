@@ -60,7 +60,7 @@ import { GRID_FAR_WEIGHT, gridPoints, HYBRID_VOLUME_WEIGHT, normalizeSampling, r
 import type { Mesh } from '../mesh/types';
 import { buildBvh, type Bvh } from '../sdf/bvh';
 import { computeDistanceFieldCPU } from '../sdf/cpu-distance-field';
-import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, type SurfaceSampleSet } from './surface-samples';
+import { hybridSampleSet, surfaceSampleSet, SURFACE_SAMPLES_BVH_MIN_TRIANGLES, FEATURE_CELL, triangleCurvature, triangleResidual, type SurfaceSampleSet } from './surface-samples';
 import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from './point-proposals';
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
 import { linkMask, mirrorGroups, removalCosts, removalNeighbours, type Removal, type RemovalCost } from './prune';
@@ -105,7 +105,7 @@ export type FitProgressEvent =
   | {
       /** A phase of the fit started (extension, replace pass, smoothing, polish) */
       type: 'stage';
-      stage: 'extend' | 'replace' | 'smooth' | 'polish' | 'anneal';
+      stage: 'resample' | 'extend' | 'replace' | 'smooth' | 'polish' | 'anneal';
       message: string;
     }
   | {
@@ -764,12 +764,25 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   const band = options.sampling?.band ?? 2 * vs;
   // Mesh-derived samples (surface / hybrid) share one BVH.
   let bvh: Bvh | undefined;
+  // Importance sampling of the shells (surface-samples.ts): per-triangle
+  // curvature (once per fit) and the current tree's residual (redrawn).
+  const residualW = meshMode ? sopts?.residualWeight ?? 0 : 0;
+  let triCurvature: Float64Array | undefined;
+  let triResidual: Float64Array | undefined;
+  /** Feature filter cell: FEATURE_CELL shell length scales (default padded-volume diagonal / 32, as in surface-samples.ts). */
+  const curvatureCell = (o: SampleOptions) => {
+    const b = field.bounds;
+    return FEATURE_CELL * (o.lengthScale ?? Math.hypot(b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z) / 32);
+  };
   const meshSet = (o: SampleOptions): SurfaceSampleSet => {
     const mesh = options.mesh!;
     if (!bvh && mesh.triangleCount >= SURFACE_SAMPLES_BVH_MIN_TRIANGLES) bvh = buildBvh(mesh);
+    if ((o.curvatureWeight ?? 0) > 0 && !triCurvature) triCurvature = triangleCurvature(mesh, curvatureCell(o));
     const so = {
       seed: o.seed, surfaceCount: o.surfaceCount, volumeCount: o.volumeCount, offsets: o.offsets, lengthScale: o.lengthScale,
       band: o.band, bounds: field.bounds, voxelSize: vs, bvh,
+      areaWeight: o.areaWeight, curvatureWeight: o.curvatureWeight, residualWeight: o.residualWeight, featureClamp: o.featureClamp,
+      importanceBias: o.importanceBias, curvature: triCurvature, residual: triResidual,
     };
     const set = mode === 'hybrid' ? hybridSampleSet(mesh, field, so) : surfaceSampleSet(mesh, so);
     const vw = mode === 'hybrid' ? o.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 1;
@@ -778,7 +791,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   };
   const makeSet = (o: SampleOptions): SampleSet =>
     (meshMode ? meshSet(o) : selectSamples(field, { ...o, farWeight: o.farWeight ?? GRID_FAR_WEIGHT }));
-  const samples: SampleSet = makeSet({ ...options.sampling, band });
+  let samples: SampleSet = makeSet({ ...options.sampling, band });
   // Search samples: optionally sparser (searchSampling), the rest uses `samples`.
   const searchSampling: SampleOptions | undefined = options.searchSampling
     ?? (meshMode
@@ -795,7 +808,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     regions: ((model: Float64Array | null, op: 'union' | 'subtract', o: ProposalOptions) => Proposal[]) | null;
     peaks(model: Float64Array, op: 'union' | 'subtract', o: PeakOptions): Proposal[];
   }
-  const baseProposer: Proposer = (() => {
+  const makeBaseProposer = (): Proposer => {
     if (!meshMode) {
       return {
         model: (t) => evaluateTreeOnField(t, field, points),
@@ -804,20 +817,46 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
         peaks: (m, op, o) => proposeFromPeaks(field, m, op, o),
       };
     }
-    const space = makePointSpace(samples, { vs, band, extent, volumeWeight: mode === 'hybrid' ? sopts?.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 1 });
+    const set = samples;
+    const space = makePointSpace(set, { vs, band, extent, volumeWeight: mode === 'hybrid' ? sopts?.volumeWeight ?? HYBRID_VOLUME_WEIGHT : 1 });
     return {
-      model: (t) => evaluateNode(t, samples),
+      model: (t) => evaluateNode(t, set),
       axis: (m, op, k) => pointAxisCandidates(space, m, op, k),
       regions: generators.length ? (m, op, o) => pointRegions(space, m, op, o) : null,
       peaks: (m, op, o) => pointPeaks(space, m, op, o),
     };
-  })();
+  };
   // Extra kinds (kinds.ts): generate their base kinds, then add the variants.
-  const proposer: Proposer = !hasExtraKinds(kinds) ? baseProposer : {
-    model: baseProposer.model,
-    axis: (m, op, k) => withKindVariants(baseProposer.axis(m, op, generatorKinds(k)), k),
-    regions: baseProposer.regions && ((m, op, o) => withKindVariants(baseProposer.regions!(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds)),
-    peaks: (m, op, o) => withKindVariants(baseProposer.peaks(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds),
+  const makeProposer = (): Proposer => {
+    const baseProposer = makeBaseProposer();
+    return !hasExtraKinds(kinds) ? baseProposer : {
+      model: baseProposer.model,
+      axis: (m, op, k) => withKindVariants(baseProposer.axis(m, op, generatorKinds(k)), k),
+      regions: baseProposer.regions && ((m, op, o) => withKindVariants(baseProposer.regions!(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds)),
+      peaks: (m, op, o) => withKindVariants(baseProposer.peaks(m, op, { ...o, kinds: generatorKinds(o.kinds ?? kinds) }), o.kinds ?? kinds),
+    };
+  };
+  let proposer: Proposer = makeProposer();
+  const samples0 = samples;
+  let redraws = 0;
+  /**
+   * Residual-driven redraw (sampling.residualWeight > 0, mesh modes): the
+   * shells of the full and the search set are drawn again with density
+   * raised where `tree` is far from the reference (triangleResidual of its
+   * |model - ref| on the current full set). The proposals follow the new set;
+   * callers must re-score their losses on it.
+   */
+  const redraw = (tree: SdfNode): boolean => {
+    if (!(residualW > 0) || !meshMode) return false;
+    const cur = samples as SurfaceSampleSet;
+    triResidual = triangleResidual(options.mesh!, cur, evaluateNode(tree, cur), curvatureCell(options.sampling ?? {}));
+    redraws++;
+    const seed = (options.sampling?.seed ?? 1) + 104729 * redraws;
+    samples = makeSet({ ...options.sampling, band, seed });
+    ss = searchSampling ? makeSet({ ...options.sampling, ...searchSampling, band, seed: (searchSampling.seed ?? options.sampling?.seed ?? 1) + 104729 * redraws }) : samples;
+    proposer = makeProposer();
+    emit({ type: 'stage', stage: 'resample', message: `residual resampling #${redraws} (${samples.x.length} samples)` });
+    return true;
   };
   const nw = options.normalWeight ?? 0, ew = options.eikonalWeight ?? 0;
   let normalTerm: NormalTermOptions | undefined;
@@ -867,7 +906,11 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   interface State { res: RefineResult; grow: SdfNode; prims: number; history: FitStep[] }
   // Roughness add-on of the extension's selection score (0 when roughnessWeight is off).
   const roughW = options.roughnessWeight ?? 0;
-  const roughProbe = roughW > 0 ? makeRoughnessProbe(samples, vs) : null;
+  // (from area-uniform samples: an importance-sampled set would crowd the probe onto curved features)
+  const importance = meshMode && ((sopts?.curvatureWeight ?? 0) > 0 || residualW > 0);
+  const roughProbe = roughW > 0
+    ? makeRoughnessProbe(importance ? makeSet({ ...options.sampling, band, curvatureWeight: 0, residualWeight: 0 }) : samples, vs)
+    : null;
   const roughPen = (t: SdfNode) => (roughProbe ? roughW * vs * vs * treeRoughness(t, roughProbe) : 0);
   const minSize = (options.minPrimitiveSize ?? 0) * vs;
   const beam = Math.max(1, options.beamWidth ?? 3);
@@ -1340,7 +1383,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
    * all-parameter refine on the full samples. Off-plane proposals are also
    * tried as mirrored pairs (fitFrozenMirrored) when a mirror plane is known.
    */
-  function* extendGreedy(start: RefineResult, hist: FitStep[], limit = maxPrims, smoothK = 0): FitGen<{ res: RefineResult; history: FitStep[] }> {
+  function* extendGreedy(start: RefineResult, hist: FitStep[], limit = maxPrims, smoothK = 0, redrawEvery = 0): FitGen<{ res: RefineResult; history: FitStep[] }> {
     const k0 = smoothK * vs;
     // Smooth mode: smooth the start, then append smooth links (no chain needed).
     let cur = k0 > 0 ? yield* smoothRefine(start) : start;
@@ -1351,7 +1394,8 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     const regionOpts = { generators, kinds, maxComponents: Math.max(6, options.maxComponents ?? 3), minComponentSize: 4 };
     const peakKinds = kinds.filter((k) => PEAK_KINDS.includes(k));
     // GPU: mirrored pairs run untied on the search samples plus their reflections (see mirroredJob)
-    const ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
+    let ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
+    let lastRedraw = countPrimitives(cur.tree);
     let sincePolish = 0;
     // Large budgets: the small-budget extension (global refine per accept) up
     // to scale.from primitives or its first failure, then the local mode.
@@ -1393,6 +1437,19 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
           revertSwap();
           n = countPrimitives(cur.tree);
         }
+      }
+      // Residual redraw every `redrawEvery` added primitives (not inside a swap):
+      // the losses held here are re-scored on the new samples.
+      if (redrawEvery > 0 && !swap && n < limit && n - lastRedraw >= redrawEvery && redraw(cur.tree)) {
+        lastRedraw = n;
+        ssM = mirror && backend.gpu ? mirroredSamples(ss, mirror) : null;
+        if (local) cur = scoreTree(cur.tree);
+        else {
+          const r = yield* refineOne({ param: cur.param, raw: cur.raw }, samples);
+          const sc = scoreTree(cur.tree);
+          cur = r.loss < sc.loss ? r : sc;
+        }
+        if (bestSeen) bestSeen = { res: scoreTree(bestSeen.res.tree), history: bestSeen.history };
       }
       if (prune && scale && !local && n >= scale.from) {
         // (with prune the switch comes first, so a start at the full budget is pruned)
@@ -1679,8 +1736,16 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     const n0 = initTree ? countPrimitives(initTree) : 0;
     initHistory = Array.from({ length: n0 }, (_, i) => ({ primitives: i + 1, op: 'union' as const, kind: 'ellipsoid:init', candidateLoss: 0, loss: 0, accepted: true }));
   }
+  // With residual redraws each restart starts from the initial samples, and
+  // the restarts' results are compared on that common set.
+  let bestSet = samples, bestCmp = Infinity;
   for (let r = 0; r < restarts; r++) {
     if (r > 0) {
+      if (samples !== samples0) {
+        samples = samples0;
+        triResidual = undefined;
+        proposer = makeProposer();
+      }
       const seed = (searchSampling?.seed ?? options.sampling?.seed ?? 1) + 7919 * r;
       ss = makeSet({ ...options.sampling, ...searchSampling, band, seed });
       if (normalTerm && !ss.nx) attachNormals(ss, referenceNormals(field));
@@ -1697,6 +1762,12 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     // Extend in each mode (hard chain / smooth appends), then replace pass
     // and smoothing; the best finished tree wins.
     const modes = extendGain > 0 && countPrimitives(out.res.tree) < maxPrims ? extendModes : [null];
+    // Residual importance sampling: redraw from the start tree's residual, refit
+    // it on the new samples; with a single extension mode also every residualEvery adds.
+    if (modes[0] !== null && redraw(out.res.tree)) {
+      out.res = yield* refineOne({ param: out.res.param, raw: out.res.raw }, samples);
+    }
+    const redrawEvery = residualW > 0 && modes.length === 1 ? Math.max(0, sopts?.residualEvery ?? 8) : 0;
     const runMode = function* (k: number | null): FitGen<{ res: RefineResult; history: FitStep[] }> {
       if (k !== null) {
         emit({
@@ -1705,7 +1776,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
             `${mirror ? `, mirror ${'xyz'[mirror.axis]} = ${mirror.center.toPrecision(3)}` : ''})`,
         });
       }
-      const o = k === null ? { ...out } : yield* extendGreedy(out.res, out.history, maxPrims, k);
+      const o = k === null ? { ...out } : yield* extendGreedy(out.res, out.history, maxPrims, k, redrawEvery);
       // Replace moves: re-fit each primitive against the rest of the tree frozen,
       // starting from fresh proposals on what the rest gets wrong (and from itself).
       if (passes > 0 && !normalTerm && treeToChain(o.res.tree)) {
@@ -1717,9 +1788,16 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       return o;
     };
     const outs = yield* parallel(modes.map(runMode), backend.lockstep);
-    for (const o of outs) if (!best || o.res.loss < best.res.loss) best = o;
+    for (const o of outs) {
+      const cmp = residualW > 0 && restarts > 1 ? makeObjective(o.res.param, samples0).distanceLoss(o.res.raw) : o.res.loss;
+      if (!best || cmp < bestCmp) { best = o; bestCmp = cmp; bestSet = samples; }
+    }
   }
   ({ res: current, history } = best!);
+  if (samples !== bestSet) {
+    samples = bestSet;
+    proposer = makeProposer();
+  }
 
   // Final polish of all parameters with jittered restarts.
   emit({ type: 'stage', stage: 'polish', message: `final polish (${countPrimitives(current.tree)} primitives)` });

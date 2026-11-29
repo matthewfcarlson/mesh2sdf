@@ -60,3 +60,16 @@ Few smooth primitives (closest to what we do):
 - *Medial Skeletal Diagram* (arXiv 2310.09395): local enveloping primitives on medial elements, expansion vs smoothness weight. https://arxiv.org/pdf/2310.09395
 
 Next experiment this suggests: hybrid sample density = a * area + b * area * |mean curvature| + c * current residual, weighted by 1/density so the loss stays unbiased; and a curvature prior for lumpiness (penalise bumps where the mesh is smooth).
+
+## 2026-11-29 (evening): curvature / residual importance sampling
+
+### What we did and what we saw
+- Implemented the user's hybrid sampling idea (density ~ area + curvature + residual, weights 1 / density) as opt-in `sampling` options; see `RESEARCH.md` "hybrid importance sampling". 135 fits (3 meshes x budgets 16 / 24 / 64 x 5 variants x 3 seeds), judged by stills and the quality suite.
+- **It moved the samples but did not change the look.** Ear rims got 1.4x, teapot spout / handle 1.3-1.4x their area share, yet suzanne's eyes, snout and neck look the same (soft blobs, path-dependent chin). Unbiased reweighting keeps the expected loss the same, so this was the likely outcome; the gain is only in proposals and variance (Chamfer -5 to -7 % at budget 64 with residual redraws, nothing at 16-24).
+- **Biasing the loss toward features** (`importanceBias: 1`) is what changed the teapot: thin spout with its tip, closed handle, Hausdorff -30 %. It did not help suzanne and made the bunny slightly rougher, so it is not a default.
+- Surprise: even area-uniform shells under-sample thin / embedded features (suzanne eyes 0.5x, teapot spout 0.7x of their area share) because points owned by another triangle are dropped.
+- The dihedral curvature estimate is nearly flat on the scanned bunny (scan noise) and on low-poly suzanne (faceting): a fixed-scale curvature (e.g. SDF Hessian at 1 voxel) would discriminate better; the residual term is more useful on the bunny.
+- Process: the roughness probe was first drawn from the importance-sampled set, which would have changed the roughness prior; caught before the runs, killed and restarted the batch. The laptop was at load 16-28 from another project during the runs, so the times are noisy.
+
+### Not tried
+- Fixed-scale (Hessian) curvature, feature emphasis only in the proposals (not the loss), larger clamps, redraw only the search subset.

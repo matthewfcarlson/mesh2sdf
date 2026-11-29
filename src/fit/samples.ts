@@ -139,6 +139,23 @@ export interface SampleOptions {
    * defaults to GRID_FAR_WEIGHT (0.1).
    */
   farWeight?: number;
+  /**
+   * surface / hybrid: importance sampling of the shells (SurfaceSampleOptions:
+   * density per area ~ areaWeight + curvatureWeight * curvature +
+   * residualWeight * residual, each feature normalised by its mean and
+   * clamped at featureClamp; weights 1 / density). Defaults 1 / 0 / 0
+   * (area-uniform). With residualWeight > 0 the fit redraws its samples from
+   * the current tree's residual before the extension and every
+   * `residualEvery` added primitives.
+   */
+  areaWeight?: number;
+  curvatureWeight?: number;
+  residualWeight?: number;
+  featureClamp?: number;
+  /** 0 (default) unbiased 1 / density weights; 1 area-uniform weights (biased feature emphasis) */
+  importanceBias?: number;
+  /** Extension primitives between residual redraws (default 8; 0: only before the extension) */
+  residualEvery?: number;
   /** Near-surface half-width (distance units); default 2 voxels */
   band?: number;
   /** Stratification block edge in voxels for far samples; default 2 */

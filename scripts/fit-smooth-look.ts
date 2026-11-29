@@ -6,7 +6,8 @@
  *     --res 48 --out build/clean/x --ref --from DIR]
  *
  * Variants: a current defaults; old = { clean: false } (defaults before the clean recipe); b..f smooth-look
- * kind / blend sets; p / q prune on / off; s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
+ * kind / blend sets; p / q prune on / off; c1 / c2 / cr1 / r1 / c1b / cr1b shell importance sampling (curvature /
+ * residual / biased, defaults otherwise); s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
  * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48).
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
@@ -18,7 +19,7 @@ import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 import { parseOBJ } from '../src/mesh/obj-loader';
 import { computeDistanceFieldCPU } from '../src/sdf/cpu-distance-field';
-import { evaluateFitDense, type FitOptions } from '../src/fit';
+import { evaluateFitDense, type FitOptions, type SampleOptions } from '../src/fit';
 import { resolveMirror } from '../src/fit/greedy';
 import { fitMeshGpu, GpuRefiner } from '../src/fit-gpu';
 import { buildSteps, encodeSteps } from '../src/rpn';
@@ -79,6 +80,16 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   g2: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true, smoothUnion: [3, 6], extendSmooth: 2 },
   s5: { ...ORG, roughnessWeight: 0.1, minPrimitiveSize: 2 },
   s4: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], conservativeWeight: 20 },
+};
+// Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
+// sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
+const VARIANT_SAMPLING: Record<string, Partial<SampleOptions>> = {
+  c1: { curvatureWeight: 1 },
+  c2: { curvatureWeight: 2 },
+  cr1: { curvatureWeight: 1, residualWeight: 1 },
+  r1: { residualWeight: 1 },
+  c1b: { curvatureWeight: 1, importanceBias: 1 },
+  cr1b: { curvatureWeight: 1, residualWeight: 1, importanceBias: 1 },
 };
 
 function crc32(buf: Uint8Array): number {
@@ -170,7 +181,7 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
   const r: { tree: any; primitiveCount: number } = FROM
     ? (() => { const j = JSON.parse(fs.readFileSync(path.join(FROM, `${v}-s${seed}.json`), 'utf-8')); return { tree: j.tree, primitiveCount: j.primitives }; })()
     : await fitMeshGpu(new GpuRefiner(device), field, {
-      maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2, ...VARIANT_OPTS[v],
+      maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed, ...VARIANT_SAMPLING[v] }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2, ...VARIANT_OPTS[v],
     });
   const secs = (performance.now() - t0) / 1000;
   const tq = performance.now();

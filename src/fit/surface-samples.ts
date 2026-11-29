@@ -35,6 +35,10 @@
  *       w = (Vol / m^3) / h^3 * g(d_i)
  *     and points in S are dropped, so it estimates the integral over the
  *     complement (sharp-edge wedges, vertex caps, far field).
+ *   Importance sampling (areaWeight / curvatureWeight / residualWeight): the
+ *     surface points are drawn with density m_t / M per unit area on triangle
+ *     t (M = sum A_t m_t, m_t constant per triangle, `triangleDensity`), and A
+ *     above becomes M / m_t, so the estimator stays unbiased.
  * Shell-only sets (surfaceSampleSet) estimate the integral over S only.
  * Normals are the reference gradient: sign (p - c) / |p - c|, or the closest
  * feature's pseudonormal when p is within 1e-4 voxels of the surface.
@@ -86,7 +90,39 @@ export interface SurfaceSampleOptions {
   signMode?: SignModeOption;
   /** Prebuilt BVH to reuse */
   bvh?: Bvh;
+  /**
+   * Importance sampling of the shells (see `triangleDensity`): the surface
+   * point density per unit area on triangle t is proportional to
+   *   m_t = areaWeight + curvatureWeight * min(kappa_t / mean kappa, featureClamp)
+   *                    + residualWeight * min(r_t / mean r, featureClamp)
+   * and every shell sample's weight carries 1 / density, so the weighted sums
+   * stay unbiased estimates of the same integral (importanceBias 0). All
+   * three default to the plain area-uniform sampling (1, 0, 0).
+   */
+  areaWeight?: number;
+  /** Weight of the absolute-curvature term (kappa ~ (|k1| + |k2|) / 2, `triangleCurvature`); default 0 */
+  curvatureWeight?: number;
+  /** Weight of the residual term (needs `residual`); default 0 */
+  residualWeight?: number;
+  /** Cap on the normalised curvature / residual features (default FEATURE_CLAMP) */
+  featureClamp?: number;
+  /** Per-triangle curvature feature (default: triangleCurvature(mesh, FEATURE_CELL * lengthScale) when curvatureWeight > 0) */
+  curvature?: Float64Array;
+  /** Per-triangle residual feature |fit - ref| (e.g. `triangleResidual`), required by residualWeight > 0 */
+  residual?: Float64Array;
+  /**
+   * 0 (default): weights 1 / density (unbiased). 1: weights as area-uniform
+   * sampling, i.e. the dense regions also weigh more in the loss (biased
+   * emphasis of the features). In between: weight * (m_t / mean m)^bias.
+   */
+  importanceBias?: number;
 }
+
+/** Default SurfaceSampleOptions.featureClamp (a feature may raise the density by at most this times its weight). */
+export const FEATURE_CLAMP = 6;
+
+/** Hash cell of the curvature / residual box filters, in units of the shell lengthScale. */
+export const FEATURE_CELL = 0.5;
 
 export interface SurfaceSampleSet extends SampleSet {
   nx: Float64Array;
@@ -125,6 +161,158 @@ export function triangleAreas(mesh: Mesh): Float64Array {
     a[t] = 0.5 * Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
   }
   return a;
+}
+
+/**
+ * Box filter on a spatial hash: value at each query point = sum of `num` over
+ * the source items in the 3x3x3 cells around the query's cell / sum of `den`
+ * there (NaN where that is 0). Cells of edge `cell` from `origin`.
+ */
+function cellFilter(
+  cell: number, origin: Vec3Tuple,
+  src: { x: ArrayLike<number>; y: ArrayLike<number>; z: ArrayLike<number> }, num: ArrayLike<number>, den: ArrayLike<number>,
+  qry: { x: ArrayLike<number>; y: ArrayLike<number>; z: ArrayLike<number> }
+): Float64Array {
+  const K = 1 << 16;
+  const key = (i: number, j: number, k: number) => (i * K + j) * K + k;
+  const ci = (v: number, o: number) => Math.floor((v - o) / cell) + 2;
+  const N = new Map<number, number>(), D = new Map<number, number>();
+  for (let s = 0; s < num.length; s++) {
+    const kk = key(ci(src.x[s], origin[0]), ci(src.y[s], origin[1]), ci(src.z[s], origin[2]));
+    N.set(kk, (N.get(kk) ?? 0) + num[s]);
+    D.set(kk, (D.get(kk) ?? 0) + den[s]);
+  }
+  const out = new Float64Array(qry.x.length);
+  for (let q = 0; q < out.length; q++) {
+    const a = ci(qry.x[q], origin[0]), b = ci(qry.y[q], origin[1]), c = ci(qry.z[q], origin[2]);
+    let n = 0, d = 0;
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+      const kk = key(a + i, b + j, c + k);
+      const dv = D.get(kk);
+      if (dv !== undefined) { d += dv; n += N.get(kk)!; }
+    }
+    out[q] = d > 0 ? n / d : NaN;
+  }
+  return out;
+}
+
+/** Triangle centroids. */
+function triangleCentroids(mesh: Mesh): { x: Float64Array; y: Float64Array; z: Float64Array } {
+  const v = mesh.vertices, ix = mesh.indices, T = mesh.triangleCount;
+  const c = { x: new Float64Array(T), y: new Float64Array(T), z: new Float64Array(T) };
+  for (let t = 0; t < T; t++) {
+    const p = ix[t * 3] * 3, q = ix[t * 3 + 1] * 3, r = ix[t * 3 + 2] * 3;
+    c.x[t] = (v[p] + v[q] + v[r]) / 3; c.y[t] = (v[p + 1] + v[q + 1] + v[r + 1]) / 3; c.z[t] = (v[p + 2] + v[q + 2] + v[r + 2]) / 3;
+  }
+  return c;
+}
+
+/**
+ * Per-triangle absolute curvature density (1 / length), robust to tessellation:
+ * every interior edge e contributes its integrated absolute mean curvature
+ * |e| |theta_e| / 2 (theta = dihedral angle between the face normals; vertices
+ * are welded by position first), placed at the edge midpoint; triangle t gets
+ * the sum of those over the 3x3x3 hash cells of edge `cell` around its
+ * centroid divided by the triangle area in the same cells. On a smooth mesh
+ * this is ~(|k1| + |k2|) / 2 smoothed over ~1.5 cells (sphere 1/R, cylinder
+ * 1/(2R), creases spread over their cell neighbourhood). Boundary edges add
+ * nothing; non-manifold edges use their first two faces.
+ */
+export function triangleCurvature(mesh: Mesh, cell: number): Float64Array {
+  const v = mesh.vertices, ix = mesh.indices, T = mesh.triangleCount;
+  const b = mesh.bounds;
+  const tol = 1e-7 * Math.max(Math.hypot(b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z), 1e-12);
+  const weld = new Map<string, number>();
+  const wid = new Int32Array(v.length / 3);
+  for (let i = 0; i < wid.length; i++) {
+    const k = `${Math.round(v[i * 3] / tol)},${Math.round(v[i * 3 + 1] / tol)},${Math.round(v[i * 3 + 2] / tol)}`;
+    let w = weld.get(k);
+    if (w === undefined) weld.set(k, (w = weld.size));
+    wid[i] = w;
+  }
+  const NW = weld.size;
+  const normals = new Float64Array(T * 3);
+  for (let t = 0; t < T; t++) { const n = faceNormal(mesh, t); normals.set(n, t * 3); }
+  const first = new Map<number, number>();
+  const mx: number[] = [], my: number[] = [], mz: number[] = [], cv: number[] = [];
+  for (let t = 0; t < T; t++) {
+    for (let e = 0; e < 3; e++) {
+      const i0 = ix[t * 3 + e], i1 = ix[t * 3 + ((e + 1) % 3)];
+      const a = wid[i0], c = wid[i1];
+      if (a === c) continue;
+      const key = Math.min(a, c) * NW + Math.max(a, c);
+      const o = first.get(key);
+      if (o === undefined) { first.set(key, t); continue; }
+      if (o < 0) continue; // third face of a non-manifold edge
+      first.set(key, -1);
+      const d = normals[o * 3] * normals[t * 3] + normals[o * 3 + 1] * normals[t * 3 + 1] + normals[o * 3 + 2] * normals[t * 3 + 2];
+      const theta = Math.acos(Math.max(-1, Math.min(1, d)));
+      const len = Math.hypot(v[i1 * 3] - v[i0 * 3], v[i1 * 3 + 1] - v[i0 * 3 + 1], v[i1 * 3 + 2] - v[i0 * 3 + 2]);
+      mx.push((v[i0 * 3] + v[i1 * 3]) / 2); my.push((v[i0 * 3 + 1] + v[i1 * 3 + 1]) / 2); mz.push((v[i0 * 3 + 2] + v[i1 * 3 + 2]) / 2);
+      cv.push((len * theta) / 2);
+    }
+  }
+  const areas = triangleAreas(mesh), cen = triangleCentroids(mesh);
+  const origin: Vec3Tuple = [b.min.x, b.min.y, b.min.z];
+  // numerator: curvature at the edge midpoints; denominator: area at the centroids (two passes share the cells)
+  const src = {
+    x: Float64Array.from([...mx, ...cen.x]), y: Float64Array.from([...my, ...cen.y]), z: Float64Array.from([...mz, ...cen.z]),
+  };
+  const num = Float64Array.from([...cv, ...new Array<number>(T).fill(0)]);
+  const den = Float64Array.from([...new Array<number>(cv.length).fill(0), ...areas]);
+  const k = cellFilter(cell, origin, src, num, den, cen);
+  for (let t = 0; t < T; t++) if (!Number.isFinite(k[t])) k[t] = 0;
+  return k;
+}
+
+/**
+ * Per-triangle residual feature: weighted mean |model - ref| of the shell
+ * samples (kind 0) in the 3x3x3 hash cells of edge `cell` around each
+ * triangle's centroid (cells without samples get the overall mean).
+ * `model` holds the fitted tree's values at the samples of `set`.
+ */
+export function triangleResidual(mesh: Mesh, set: SurfaceSampleSet, model: ArrayLike<number>, cell: number): Float64Array {
+  const idx: number[] = [];
+  for (let i = 0; i < set.kind.length; i++) if (set.kind[i] === 0) idx.push(i);
+  const src = { x: Float64Array.from(idx, (i) => set.x[i]), y: Float64Array.from(idx, (i) => set.y[i]), z: Float64Array.from(idx, (i) => set.z[i]) };
+  const den = Float64Array.from(idx, (i) => set.weight[i]);
+  const num = Float64Array.from(idx, (i) => set.weight[i] * Math.abs(model[i] - set.ref[i]));
+  let sn = 0, sd = 0;
+  for (let j = 0; j < idx.length; j++) { sn += num[j]; sd += den[j]; }
+  const mean = sd > 0 ? sn / sd : 0;
+  const b = mesh.bounds;
+  const r = cellFilter(cell, [b.min.x, b.min.y, b.min.z], src, num, den, triangleCentroids(mesh));
+  for (let t = 0; t < r.length; t++) if (!Number.isFinite(r[t])) r[t] = mean;
+  return r;
+}
+
+/**
+ * Relative surface density per unit area of each triangle (see
+ * SurfaceSampleOptions.areaWeight), or null for plain area-uniform sampling.
+ * Features are normalised by their area-weighted mean and clamped; the area
+ * term is floored at 1e-3 of the total weight so every triangle keeps a
+ * positive density (unbiasedness needs that).
+ */
+export function triangleDensity(
+  areas: Float64Array, o: { areaWeight?: number; curvatureWeight?: number; residualWeight?: number; featureClamp?: number; curvature?: Float64Array; residual?: Float64Array }
+): Float64Array | null {
+  const bw = Math.max(0, o.curvatureWeight ?? 0), cw = o.residual ? Math.max(0, o.residualWeight ?? 0) : 0;
+  if (!(bw > 0 && o.curvature) && !(cw > 0)) return null;
+  const aw = Math.max(o.areaWeight ?? 1, 1e-3 * (Math.max(0, o.areaWeight ?? 1) + bw + cw));
+  const clamp = o.featureClamp ?? FEATURE_CLAMP;
+  const m = new Float64Array(areas.length).fill(aw);
+  let A = 0;
+  for (let t = 0; t < areas.length; t++) A += areas[t];
+  const add = (f: Float64Array, w: number) => {
+    let s = 0;
+    for (let t = 0; t < areas.length; t++) s += areas[t] * f[t];
+    const mean = A > 0 ? s / A : 0;
+    if (!(mean > 0)) return;
+    for (let t = 0; t < areas.length; t++) m[t] += w * Math.min(f[t] / mean, clamp);
+  };
+  if (bw > 0 && o.curvature) add(o.curvature, bw);
+  if (cw > 0) add(o.residual!, cw);
+  return m;
 }
 
 /** Interval of o with p + o d inside the box (empty: [1, 0]). */
@@ -228,7 +416,18 @@ function generate(mesh: Mesh, field: ReferenceField | undefined, opts: SurfaceSa
   const areas = triangleAreas(mesh);
   const cum = new Float64Array(areas.length);
   let A = 0;
-  for (let t = 0; t < areas.length; t++) { A += areas[t]; cum[t] = A; }
+  for (let t = 0; t < areas.length; t++) A += areas[t];
+  // Importance sampling: draw along cumulative mass A_t m_t (M in total); a
+  // point on t then has density m_t / M per unit area and carries M / m_t in
+  // place of A (identical to the area-uniform path when density is null).
+  const curvature = (opts.curvatureWeight ?? 0) > 0 ? opts.curvature ?? triangleCurvature(mesh, FEATURE_CELL * L) : undefined;
+  const density = nSurf > 0 ? triangleDensity(areas, { ...opts, curvature }) : null;
+  const mass = density ? areas.map((a, t) => a * density[t]) : areas;
+  let M = 0;
+  for (let t = 0; t < mass.length; t++) { M += mass[t]; cum[t] = M; }
+  const bias = density ? Math.max(0, Math.min(1, opts.importanceBias ?? 0)) : 0;
+  const meanDensity = A > 0 ? M / A : 1;
+  const areaPer = (t: number) => !density ? A : bias > 0 ? (M / density[t]) * (density[t] / meanDensity) ** bias : M / density[t];
 
   const b: Builder = { x: [], y: [], z: [], ref: [], w: [], nx: [], ny: [], nz: [], kind: [], off: [], tri: [] };
   const v = mesh.vertices, ix = mesh.indices;
@@ -239,8 +438,8 @@ function generate(mesh: Mesh, field: ReferenceField | undefined, opts: SurfaceSa
     for (let i = 0; i < nSurf; i++) perOffset[i % K]++;
     let t = 0;
     for (let i = 0; i < nSurf; i++) {
-      const target = ((i + rng()) / nSurf) * A;
-      while (t < areas.length - 1 && (cum[t] < target || areas[t] === 0)) t++;
+      const target = ((i + rng()) / nSurf) * M;
+      while (t < areas.length - 1 && (cum[t] < target || mass[t] === 0)) t++;
       const p = ix[t * 3] * 3, q = ix[t * 3 + 1] * 3, r = ix[t * 3 + 2] * 3;
       const s = Math.sqrt(rng()), u = rng();
       const a = 1 - s, bb = s * (1 - u), c = s * u;
@@ -266,7 +465,7 @@ function generate(mesh: Mesh, field: ReferenceField | undefined, opts: SurfaceSa
       const src = t;
       pushSample(
         mesh, ctx, b, q3, 0, o / L,
-        ((ob - oa) * A) / perOffset[k] / h3, band,
+        ((ob - oa) * areaPer(src)) / perOffset[k] / h3, band,
         (r) => r.triangle === src && r.feature === TriangleFeature.Face
       );
     }
