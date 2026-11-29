@@ -19,6 +19,9 @@ import { evaluateFitDense, type FitOptions } from '../src/fit';
 import { fitMeshGpu, GpuRefiner } from '../src/fit-gpu';
 import { buildSteps, encodeSteps } from '../src/rpn';
 import { RaymarchView, type RaymarchStyle } from '../src/viz/raymarch-view';
+import { cameraBasis, frameBounds, rayDirection } from '../src/viz/raymarch-cpu';
+import type { V3 } from '../src/rpn/math';
+import type { Mesh } from '../src/mesh/types';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -30,6 +33,7 @@ const BUDGET = Number(arg('budget', '100'));
 const OUT = arg('out', 'out/smooth');
 const VARIANTS = arg('variants', 'a,b,c,d,e').split(',');
 const SEEDS = arg('seeds', '1,2').split(',').map(Number);
+const REF = process.argv.includes('--ref');
 const W = 1024, H = 768;
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -77,6 +81,51 @@ const half = (a: Uint8Array, w: number, h: number) => {
   return o;
 };
 
+/**
+ * Reference render of the mesh itself (CPU ray / triangle, Lambert + ambient, flat grey on the
+ * same dark gradient), with the camera framed like RaymarchView frames a program (mesh bounds).
+ */
+function renderMesh(m: Mesh, az: number): Uint8Array {
+  const fr = frameBounds(m.bounds);
+  const b = cameraBasis({ azimuth: az, elevation: 12, distance: 2.6 }, fr.target, fr.radius);
+  const V = m.vertices, I = m.indices, nt = m.triangleCount;
+  const out = new Uint8Array(W * H * 4);
+  const L = (() => { const l: V3 = [0.5, 0.8, 0.6]; const n = Math.hypot(...l); return l.map((x) => x / n) as V3; })();
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    const nx = ((px + 0.5) / W) * 2 - 1, ny = 1 - ((py + 0.5) / H) * 2;
+    const d = rayDirection(b, W / H, nx, ny);
+    let best = Infinity, bn: V3 = [0, 0, 0];
+    for (let t = 0; t < nt; t++) {
+      const i0 = I[3 * t] * 3, i1 = I[3 * t + 1] * 3, i2 = I[3 * t + 2] * 3;
+      const e1x = V[i1] - V[i0], e1y = V[i1 + 1] - V[i0 + 1], e1z = V[i1 + 2] - V[i0 + 2];
+      const e2x = V[i2] - V[i0], e2y = V[i2 + 1] - V[i0 + 1], e2z = V[i2 + 2] - V[i0 + 2];
+      const px_ = d[1] * e2z - d[2] * e2y, py_ = d[2] * e2x - d[0] * e2z, pz_ = d[0] * e2y - d[1] * e2x;
+      const det = e1x * px_ + e1y * py_ + e1z * pz_;
+      if (Math.abs(det) < 1e-12) continue;
+      const inv = 1 / det;
+      const tx = b.eye[0] - V[i0], ty = b.eye[1] - V[i0 + 1], tz = b.eye[2] - V[i0 + 2];
+      const u = (tx * px_ + ty * py_ + tz * pz_) * inv;
+      if (u < 0 || u > 1) continue;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
+      if (v < 0 || u + v > 1) continue;
+      const tt = (e2x * qx + e2y * qy + e2z * qz) * inv;
+      if (tt > 1e-6 && tt < best) { best = tt; bn = [e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]; }
+    }
+    const o = (py * W + px) * 4;
+    if (best < Infinity) {
+      const l = Math.hypot(...bn) || 1;
+      let c = Math.abs((bn[0] * L[0] + bn[1] * L[1] + bn[2] * L[2]) / l);
+      c = 0.18 + 0.72 * c;
+      out[o] = out[o + 1] = out[o + 2] = Math.round(255 * Math.min(1, c)); out[o + 3] = 255;
+    } else {
+      const g = py / H;
+      out[o] = 40 - 20 * g; out[o + 1] = 44 - 20 * g; out[o + 2] = 56 - 22 * g; out[o + 3] = 255;
+    }
+  }
+  return out;
+}
+
 const { create, globals } = await import('webgpu');
 Object.assign(globalThis, globals);
 const gpu = create([]);
@@ -92,6 +141,12 @@ const vs = (field.bounds.max.x - field.bounds.min.x) / field.resolution;
 const STYLE: RaymarchStyle = { ghost: false, shadows: true, ambientOcclusion: true, ground: true, edges: false, colorByPrimitive: false, theme: 'dark' };
 const results: Record<string, unknown>[] = [];
 const sheets: { v: string; px: Uint8Array }[] = [];
+if (REF) {
+  const shot = [renderMesh(mesh, 0), renderMesh(mesh, 40)];
+  const sheet = hstack(shot[0], shot[1], W, H);
+  writePng(path.join(OUT, 'ref-sheet.png'), sheet, 2 * W, H);
+  sheets.push({ v: 'ref', px: half(sheet, 2 * W, H) });
+}
 
 for (const v of VARIANTS) for (const seed of SEEDS) {
   const t0 = performance.now();
@@ -122,7 +177,9 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
   view.setProgram(programs[steps.length - 1], field.bounds);
   const shot: Uint8Array[] = [];
   for (const az of [0, 40]) {
-    view.setCamera({ azimuth: az, elevation: 12, distance: 2.6 });
+    // same framing as the mesh reference (target / radius of the mesh bounds), whatever the fit's extent
+    const fr = frameBounds(mesh.bounds), vf = view.getFraming();
+    view.setCamera({ azimuth: az, elevation: 12, distance: (2.6 * fr.radius) / vf.radius, target: fr.target });
     view.render();
     shot.push(new Uint8Array(await view.readPixels()));
   }
