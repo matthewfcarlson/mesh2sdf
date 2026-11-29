@@ -1,7 +1,9 @@
 /**
  * Build-up animation panel: preview playback on the page's 3D view and
  * recording (WebCodecs MP4/WebM with MediaRecorder fallback, or PNG zip) on a separate offscreen canvas, so the on-page
- * view keeps its size. Markup lives in index.html (#anim-*).
+ * view keeps its size. Markup lives in index.html (#anim-*); the style selector
+ * (grow in place / physics fly-in) and the fly-in controls are built by
+ * src/anim/ui-controls.ts into #anim-physics.
  */
 
 import { RaymarchView } from '../viz';
@@ -11,7 +13,9 @@ import {
   DEFAULT_ANIMATION_SETTINGS, formatDuration, outputFilename, parseResolution, planAnimation, resolveAnimationSettings,
   suggestedTiming, type AnimationSettings,
 } from './animation-plan';
-import { makeFrameApplier, type FitView } from './fit-view';
+import { makeFlyInApplier, makeFrameApplier, type FitView } from './fit-view';
+import { formatFlyInSummary, planFlyIn, type FlyInPlan } from '../anim/fly-in';
+import { buildPhysicsControls } from '../anim/ui-controls';
 
 const byId = <T extends HTMLElement>(id: string) => {
   const e = document.getElementById(id);
@@ -44,7 +48,12 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     download: byId<HTMLButtonElement>('anim-download'),
     progress: byId<HTMLProgressElement>('anim-progress'),
     status: byId('anim-status'),
+    physics: byId('anim-physics'),
   };
+  const physics = buildPhysicsControls(document, { style: 'grow', onChange: () => { flyInCache = null; refresh(); } });
+  el.physics.appendChild(physics.element);
+  // fly-in plans run the physics simulation: cache on (target, settings, physics state)
+  let flyInCache: { key: string; fv: FitView; plan: FlyInPlan } | null = null;
   const inputs = [el.seconds, el.batch, el.hold, el.finalHold, el.spin, el.elevation, el.fps, el.res, el.highlight];
   // WebCodecs (exact frames) when available; MediaRecorder (real-time capture, may drop frames) otherwise.
   const webCodecs = isVideoEncoderAvailable();
@@ -65,6 +74,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
   const readSettings = (): AnimationSettings => {
     const r = parseResolution(el.res.value);
     return resolveAnimationSettings({
+      style: physics.getState().style,
       secondsPerPrimitive: parseFloat(el.seconds.value),
       primitivesPerStep: parseInt(el.batch.value, 10),
       holdSeconds: parseFloat(el.hold.value),
@@ -76,6 +86,48 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       height: r?.height ?? DEFAULT_ANIMATION_SETTINGS.height,
       highlightNewest: el.highlight.checked,
     });
+  };
+
+  /**
+   * Fly-in plan for `fv`. Launch points are off-screen for the wider of the
+   * page view and the output aspect, so preview and recording share one trajectory.
+   */
+  const flyInPlanFor = (fv: FitView, s: AnimationSettings): FlyInPlan => {
+    const st = physics.getState();
+    const cv = fv.view.canvas;
+    const aspect = Math.max(s.width / s.height, cv.width > 0 && cv.height > 0 ? cv.width / cv.height : 0);
+    const cam = fv.view.getCamera();
+    const framing = fv.view.getFraming();
+    const key = JSON.stringify([s, st, aspect, cam.azimuth, cam.distance, cam.fov, framing]);
+    if (flyInCache && flyInCache.fv === fv && flyInCache.key === key) return flyInCache.plan;
+    const plan = planFlyIn(s, fv.steps, { preset: st.preset, config: st.config, seed: st.seed }, framing,
+      { azimuth: cam.azimuth, distance: cam.distance, fov: cam.fov }, fv.bounds, aspect);
+    flyInCache = { key, fv, plan };
+    return plan;
+  };
+
+  /** Frame count, duration and per-frame appliers for the selected style. */
+  const planFor = (fv: FitView, s: AnimationSettings) => {
+    if (s.style === 'flyin') {
+      const p = flyInPlanFor(fv, s);
+      return {
+        frameCount: p.frameCount, duration: p.duration, tooLong: p.tooLong,
+        playback: () => fv.makeFlyInPlaybackApplier(p, s.highlightNewest),
+        offscreen: (view: RaymarchView) => makeFlyInApplier(view, fv.steps, fv.programs, p, s.highlightNewest),
+      };
+    }
+    const p = planAnimation(s, fv.stepCount, fv.azimuth);
+    return {
+      frameCount: p.frameCount, duration: p.duration, tooLong: p.tooLong,
+      playback: () => {
+        const a = fv.makePlaybackApplier(s.highlightNewest, p.primitivesPerStep);
+        return (i: number) => a(p.sequencer.frameAt(i));
+      },
+      offscreen: (view: RaymarchView) => {
+        const a = makeFrameApplier(view, fv.programs, s.highlightNewest, p.primitivesPerStep);
+        return (i: number) => a(p.sequencer.frameAt(i));
+      },
+    };
   };
 
   const refresh = (): void => {
@@ -91,8 +143,11 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     el.progress.style.display = rec ? 'block' : 'none';
     el.download.disabled = !lastVideo || rec;
     for (const i of inputs) i.disabled = rec;
+    physics.setDisabled(rec);
     const n = target?.stepCount ?? 0;
-    if (n > 0) {
+    if (n > 0 && readSettings().style === 'flyin') {
+      el.summary.textContent = formatFlyInSummary(flyInPlanFor(target!, readSettings()), formatDuration);
+    } else if (n > 0) {
       const s = readSettings();
       const p = planAnimation(s, n);
       el.summary.textContent = p.tooLong
@@ -122,11 +177,11 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     const fv = target;
     if (!fv || recording) return;
     const s = readSettings();
-    const plan = planAnimation(s, fv.stepCount, fv.azimuth);
+    const plan = planFor(fv, s);
     if (plan.tooLong) { refresh(); return; }
     if (fromStart || elapsed >= plan.duration) elapsed = 0;
     // resuming after a pause re-reads settings; the sequence start azimuth follows the current camera
-    const apply = fv.makePlaybackApplier(s.highlightNewest, plan.primitivesPerStep);
+    const apply = plan.playback();
     playing = true;
     fv.setBusy(true);
     lastTick = performance.now();
@@ -136,7 +191,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       lastTick = now;
       const idx = Math.floor(elapsed * s.fps);
       if (idx >= plan.frameCount) {
-        apply(plan.sequencer.frameAt(plan.frameCount - 1));
+        apply(plan.frameCount - 1);
         playing = false;
         raf = 0;
         elapsed = 0;
@@ -145,7 +200,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
         refresh();
         return;
       }
-      apply(plan.sequencer.frameAt(idx));
+      apply(idx);
       raf = requestAnimationFrame(tick);
     };
     fv.onUserInteract = () => pause();
@@ -158,7 +213,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
     if (!fv || recording) return;
     pause();
     const s = readSettings();
-    const plan = planAnimation(s, fv.stepCount, fv.azimuth);
+    const plan = planFor(fv, s);
     if (plan.tooLong) { refresh(); return; }
     const ctl = new AbortController();
     recording = ctl;
@@ -182,8 +237,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       recView.setProgram(fv.programs[fv.programs.length - 1], fv.bounds);
       recView.setReference(fv.reference);
       recView.setCamera(fv.view.getCamera());
-      const apply = makeFrameApplier(recView, fv.programs, s.highlightNewest, plan.primitivesPerStep);
-      const renderFrame = (i: number) => apply(plan.sequencer.frameAt(i));
+      const renderFrame = plan.offscreen(recView);
       const onProgress = (done: number, total: number) => {
         el.progress.value = done;
         el.status.textContent = `${kind === 'video' ? 'Recording' : 'Rendering'} frame ${done} / ${total}`;
@@ -251,6 +305,7 @@ export function createAnimationPanel(baseName: () => string = () => 'sdf-fit'): 
       if (target) target.onUserInteract = null;
       target = fv;
       lastVideo = null;
+      flyInCache = null;
       if (fv && !timingEdited) {
         const t = suggestedTiming(fv.stepCount);
         el.seconds.value = String(t.secondsPerPrimitive);

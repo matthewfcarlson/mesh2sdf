@@ -2,7 +2,11 @@
 
 import { FrameSequencer, type SequenceFrame } from '../viz/recorder';
 
+export type AnimationStyleName = 'grow' | 'flyin';
+
 export interface AnimationSettings {
+  /** 'grow': primitives grow in place; 'flyin': they fly in with physics (src/anim/fly-in.ts) */
+  style: AnimationStyleName;
   /** Seconds each step (primitivesPerStep primitives) takes to grow in */
   secondsPerPrimitive: number;
   /** Primitives that grow in together per step (large fits: batches keep the build short) */
@@ -22,6 +26,7 @@ export interface AnimationSettings {
 }
 
 export const DEFAULT_ANIMATION_SETTINGS: AnimationSettings = {
+  style: 'grow',
   secondsPerPrimitive: 1,
   primitivesPerStep: 1,
   holdSeconds: 0.3,
@@ -55,6 +60,7 @@ export function resolveAnimationSettings(s: Partial<AnimationSettings> = {}): An
   const D = DEFAULT_ANIMATION_SETTINGS;
   const fps = (FPS_OPTIONS as readonly number[]).includes(s.fps as number) ? (s.fps as number) : D.fps;
   return {
+    style: s.style === 'flyin' ? 'flyin' : 'grow',
     secondsPerPrimitive: clampNum(s.secondsPerPrimitive, D.secondsPerPrimitive, 0.05, 30),
     primitivesPerStep: Math.round(clampNum(s.primitivesPerStep, D.primitivesPerStep, 1, MAX_PRIMITIVES_PER_STEP)),
     holdSeconds: clampNum(s.holdSeconds, D.holdSeconds, 0, 30),

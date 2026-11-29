@@ -13,6 +13,12 @@ describe('animation plan', () => {
     expect(parseResolution('99999x720')).toBeNull();
   });
 
+  it('resolves the animation style (grow by default)', () => {
+    expect(resolveAnimationSettings({}).style).toBe('grow');
+    expect(resolveAnimationSettings({ style: 'flyin' }).style).toBe('flyin');
+    expect(resolveAnimationSettings({ style: 'bogus' as never }).style).toBe('grow');
+  });
+
   it('clamps settings and falls back on garbage', () => {
     const s = resolveAnimationSettings({ secondsPerPrimitive: NaN, elevation: 500, fps: 17, holdSeconds: -3, width: 100.4 });
     expect(s.secondsPerPrimitive).toBe(DEFAULT_ANIMATION_SETTINGS.secondsPerPrimitive);

@@ -1109,3 +1109,59 @@ synthetic fit-like chains, GPU frame time over 12 frames.
 - on-page frame rates;
 - the canvas path of RaymarchView. Only the offscreen path ran under Dawn, though both share the same pipeline and
   shader.
+
+## 2026-11-28: physics fly-in build-up animation (status)
+
+The build-up animation has a second style, "Fly-in (physics)", next to "Grow in place". Primitives fly in from
+off-screen, push the pieces already in place (which spring back) and merge with a short widening of the blend width
+("goo"). The style is picked in the animation card; preset (Rain, Spiral galaxy, Magnetic, Gooey blobs, Heavy drop),
+seed and sliders sit in a folded "Physics settings" box.
+
+- `src/anim/physics.ts` (pure, seeded, 240 Hz fixed-step simulation, sampled at 60 Hz and interpolated). It was ported
+  from an older worktree and extended:
+  - launches go in groups of `batchSize`, `launchGap` apart;
+  - a launch can be checked against the spinning camera at its own launch time (`spin`);
+  - starts within a launch group do not overlap;
+  - flight wrappers are correct for primitives inside transformed sub-expressions (e.g. a rotated, scaled capsule of
+    two spheres). Before this fix they were moved in the wrong frame, and one showed on screen at frame 0.
+
+  Each launched primitive is wrapped in translate/rotate/scale scopes. At rest these are exact identities, so the last
+  frame evaluates bit-identically to the fitted tree.
+- `src/anim/fly-in.ts` maps the panel settings onto the physics:
+  - "primitives per step" sets the launch group size (the batching above 48 primitives);
+  - seconds + hold set the launch gap; final hold sets the settle time;
+  - spin and elevation drive the camera.
+
+  It also sets the ray clip volume used during flight (fitting volume grown to hold the launch points, capped at 10
+  scene radii, x/z centred, min.y kept) and the frame times (last frame = end of simulation).
+- `fit-view.ts` `makeFlyInApplier` draws a frame by index: the physics program with `reframe: false`, or the exact
+  fitted program on the last frame. Frames can be drawn in any order, so the WebCodecs export works. The panel uses it
+  for preview and recording; the on-page and offscreen views share one trajectory (launches are hidden for the wider of
+  the page and output aspect).
+
+**Verified (Node).** `tests/anim-physics.test.ts`, `tests/anim-fly-in.test.ts` and `tests/anim-ui-controls.test.ts`
+cover:
+- batching and launch gaps (300 primitives: 38 groups of 8, about 15 s);
+- off-screen starts, and pairwise disjoint starts within each group, for every preset;
+- exact convergence of the final frame, and that it draws the fitted program;
+- determinism by seed;
+- identical frames under reversed, shuffled or repeated frame requests, matching a fresh encode;
+- 60 fps frame 2k matching 30 fps frame k;
+- the rigid world-space motion of primitives inside a transformed capsule.
+
+**Verified (Dawn, mac2 M3 Max, offscreen, `scripts/render-fly-in.ts`).** Synthetic fit-like chains at 640x360 with
+shadows, AO and ground:
+
+| case | groups | ms per frame in flight | screen hits at frame 0 | last frame vs plain fitted render |
+| --- | --- | --- | --- | --- |
+| n = 24, Rain | 24 of 1 | 1.9 | 0 | 0 differing bytes |
+| n = 300, Rain | 38 of 8 | 8.3 | 0 | 0 differing bytes |
+| n = 100, Gooey blobs | 34 of 3 | 9.3 | 0 | 0 differing bytes |
+
+Frame time in flight includes the program upload and the culling grid rebuilt every frame.
+
+**Unverified (browser only).** The following were not checked in a browser (Chrome is never used):
+- the style and preset controls in the DOM and their layout;
+- on-page playback and pause/resume;
+- recording through the canvas path;
+- frame rates on the page.

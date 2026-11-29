@@ -14,6 +14,8 @@ import {
 } from '../viz';
 import type { SequenceFrame } from '../viz/recorder';
 import { clampVisibleCount, formatStepLabel, newestRange, stepPrimitives } from './animation-plan';
+import { flyInHighlight, type FlyInPlan } from '../anim/fly-in';
+import { PhysicsProgram, type FrameState } from '../anim/physics';
 
 const byId = <T extends HTMLElement>(id: string) => {
   const e = document.getElementById(id);
@@ -70,6 +72,53 @@ export function makeFrameApplier(
     view.setGrow(r.first, f.blend, r.last);
     view.setCamera({ azimuth: f.azimuth, elevation: f.elevation });
     view.render();
+  };
+}
+
+/** The RaymarchView calls a fly-in frame makes (a fake can stand in for tests). */
+export type FlyInTarget = Pick<RaymarchView, 'setProgram' | 'setGrow' | 'setHighlight' | 'setCamera' | 'render'>;
+
+export interface FlyInFrameInfo {
+  t: number;
+  /** Launched primitives (indices < visible are in the drawn program) */
+  visible: number;
+  highlight: { first: number; last: number } | null;
+  /** True on the final frame, which draws the exact fitted program */
+  final: boolean;
+}
+
+/**
+ * Applies fly-in frames (index i of `plan`) to a view. In flight the program
+ * is the physics program (src/anim/physics.ts: launched primitives only, each
+ * wrapped in its flight transform) with rays clipped to plan.rayBounds; the
+ * final frame draws programs[last] (the exact fitted program) in plan.bounds.
+ * The framing is never changed (reframe: false), so set the full fitted
+ * program on the view first. Frames may be applied in any order.
+ */
+export function makeFlyInApplier(
+  view: FlyInTarget, steps: BuildStep[], programs: (EncodedRPN | Float32Array)[], plan: FlyInPlan, highlightNewest: boolean,
+): (i: number) => FlyInFrameInfo {
+  const pp = new PhysicsProgram(steps);
+  const traj = plan.trajectory;
+  let fs: FrameState | undefined;
+  return (i) => {
+    const t = plan.frameTime(i);
+    fs = traj.frameState(t, fs);
+    const final = t >= plan.simDuration;
+    let highlight: FlyInFrameInfo['highlight'] = null;
+    if (final) {
+      view.setProgram(programs[programs.length - 1], plan.bounds, { reframe: false });
+    } else if (fs.started < 1) {
+      view.setProgram(null);
+    } else {
+      view.setProgram(pp.update(fs).program, plan.rayBounds, { reframe: false });
+      highlight = flyInHighlight(fs, plan.batchSize, highlightNewest);
+    }
+    view.setGrow(null);
+    view.setHighlight(highlight ? highlight.first : null, highlight?.last);
+    view.setCamera(plan.cameraAt(t));
+    view.render();
+    return { t, visible: final ? programs.length : fs.started, highlight, final };
   };
 }
 
@@ -200,7 +249,8 @@ export class FitView {
   /** Show only the first k primitives (static, no animation). */
   setVisibleCount(k: number, keepSelection = true): void {
     this.visible = clampVisibleCount(k, this.steps.length);
-    this.view.setProgram(this.programs[this.visible - 1], undefined, { reframe: false });
+    // bounds restore the fitting volume after a fly-in (which clips rays to a larger one)
+    this.view.setProgram(this.programs[this.visible - 1], this.bounds, { reframe: false });
     this.view.setGrow(null);
     this.view.setHighlight(keepSelection ? this.selected : null);
     this.tree.setVisibleCount(this.visible);
@@ -237,6 +287,23 @@ export class FitView {
       const h = newestRange(f, this.steps.length, highlightNewest, primitivesPerStep);
       this.selected = h ? h.first : null;
       this.tree.setHighlight(h ? h.first : null, h?.last);
+      this.setSelectionInfo();
+    };
+  }
+
+  /** Fly-in playback: frame-index applier for the on-page view plus tree/stepper sync. */
+  makeFlyInPlaybackApplier(plan: FlyInPlan, highlightNewest: boolean): (i: number) => void {
+    const apply = makeFlyInApplier(this.view, this.steps, this.programs, plan, highlightNewest);
+    return (i) => {
+      const f = apply(i);
+      const k = Math.max(1, Math.min(this.steps.length, f.visible));
+      if (k !== this.visible) {
+        this.visible = k;
+        this.tree.setVisibleCount(k);
+        this.syncStepper();
+      }
+      this.selected = f.highlight ? f.highlight.first : null;
+      this.tree.setHighlight(f.highlight ? f.highlight.first : null, f.highlight?.last);
       this.setSelectionInfo();
     };
   }
