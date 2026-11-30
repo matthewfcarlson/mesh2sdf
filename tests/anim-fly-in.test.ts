@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { flyInHighlight, flyInRayBounds, formatFlyInSummary, planFlyIn, type FlyInPlan } from '../src/anim/fly-in';
+import { enteredCount, flyInHighlight, flyInRayBounds, formatFlyInSummary, planFlyIn, type FlyInPlan } from '../src/anim/fly-in';
 import { programAtFrame, simulate, sphereOffscreen, spinCameraAt, treeAtFrame } from '../src/anim/physics';
 import { PRESET_NAMES } from '../src/anim/presets';
 import { resolveAnimationSettings, suggestedTiming, formatDuration, type AnimationSettings } from '../src/ui/animation-plan';
@@ -180,8 +180,9 @@ describe('fly-in plan', () => {
     // the in-place fast path equals a fresh encode of the frame
     for (let i = 0; i < p.frameCount - 1; i += 4) {
       const fs = p.trajectory.frameState(p.frameTime(i));
-      if (fs.started < 1) { expect(seq.frames[i].data).toBeNull(); continue; }
-      const fresh = programAtFrame(steps, fs);
+      const k = enteredCount(p.trajectory, fs);
+      if (k < 1) { expect(seq.frames[i].data).toBeNull(); continue; }
+      const fresh = programAtFrame(steps, { ...fs, started: k });
       expect(Array.from(seq.frames[i].data!)).toEqual(Array.from(fresh.data.subarray(0, fresh.count * 8)));
       expect(seq.frames[i].bounds).toBe(p.rayBounds);
     }
@@ -215,5 +216,24 @@ describe('fly-in plan', () => {
     const fs = short.trajectory.frameState(short.simDuration * 0.4);
     expect(Number.isFinite(evaluateRPN(programAtFrame(steps, fs), [0.1, 0.2, 0.3]))).toBe(true);
     expect(simulate({}, steps, 1).config.batchSize).toBe(1);
+  });
+});
+
+describe('enteredCount', () => {
+  it('is 0 at frame 0 (launches are off-screen, no stray shadow) and n at rest', () => {
+    for (const n of [12, 40]) {
+      const { plan: p } = plan(n);
+      const tr = p.trajectory;
+      expect(enteredCount(tr, tr.frameState(0))).toBe(0);
+      expect(enteredCount(tr, tr.frameState(p.simDuration))).toBe(n);
+    }
+  });
+  it('never exceeds the launched count and reaches n by the end', () => {
+    const { plan: p } = plan(24);
+    const tr = p.trajectory;
+    for (let i = 0; i < p.frameCount; i += 7) {
+      const fs = tr.frameState(p.frameTime(i));
+      expect(enteredCount(tr, fs)).toBeLessThanOrEqual(Math.floor(fs.started));
+    }
   });
 });

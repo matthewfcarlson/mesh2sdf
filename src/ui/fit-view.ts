@@ -14,7 +14,7 @@ import {
 } from '../viz';
 import type { SequenceFrame } from '../viz/recorder';
 import { clampVisibleCount, formatStepLabel, newestRange, stepPrimitives } from './animation-plan';
-import { flyInHighlight, type FlyInPlan } from '../anim/fly-in';
+import { enteredCount, flyInHighlight, type FlyInPlan } from '../anim/fly-in';
 import { PhysicsProgram, type FrameState } from '../anim/physics';
 
 const byId = <T extends HTMLElement>(id: string) => {
@@ -106,13 +106,14 @@ export function makeFlyInApplier(
     fs = traj.frameState(t, fs);
     const final = t >= plan.simDuration;
     let highlight: FlyInFrameInfo['highlight'] = null;
+    let entered = 0;
     if (final) {
       view.setProgram(programs[programs.length - 1], plan.bounds, { reframe: false });
-    } else if (fs.started < 1) {
-      view.setProgram(null);
+    } else if ((entered = enteredCount(traj, fs)) < 1) {
+      view.setProgram(null); // nothing launched, or every launched piece is still off-screen (no stray ground shadow)
     } else {
-      view.setProgram(pp.update(fs).program, plan.rayBounds, { reframe: false });
-      highlight = flyInHighlight(fs, plan.batchSize, highlightNewest);
+      view.setProgram(pp.update({ ...fs, started: entered }).program, plan.rayBounds, { reframe: false });
+      highlight = flyInHighlight({ ...fs, started: entered }, plan.batchSize, highlightNewest);
     }
     view.setGrow(null);
     view.setHighlight(highlight ? highlight.first : null, highlight?.last);

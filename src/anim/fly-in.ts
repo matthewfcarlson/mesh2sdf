@@ -17,7 +17,7 @@
 import type { BoundingBox } from '../mesh/types';
 import type { BuildStep } from '../rpn/prefix';
 import { MAX_FRAMES, type AnimationSettings } from '../ui/animation-plan';
-import { simulate, type FrameState, type PhysicsConfig, type Trajectory, type V3 } from './physics';
+import { simulate, spinCameraAt, sphereOffscreen, type FrameState, type PhysicsConfig, type Trajectory, type V3 } from './physics';
 import { getPreset } from './presets';
 
 export interface FlyInOptions {
@@ -132,6 +132,26 @@ export function planFlyIn(
     frameTime: (i) => (i >= frameCount - 1 ? simDuration : Math.max(0, Math.min(simDuration, i / fps))),
     cameraAt: (t) => ({ azimuth: startAzimuth + spin * t, elevation }),
   };
+}
+
+/**
+ * Number of leading primitives to put in the rendered program at a frame:
+ * the prefix up to the last launched primitive whose bounding sphere is on
+ * screen (or has landed). A piece still off-screen would otherwise still cast
+ * its soft shadow on the visible ground (frame 0 showed it).
+ */
+export function enteredCount(traj: Trajectory, fs: FrameState): number {
+  const spin = traj.config.spin;
+  const n = Math.min(Math.floor(fs.started), traj.count);
+  if (!spin) return n;
+  const cam = spinCameraAt(spin, fs.t);
+  for (let i = n - 1; i >= 0; i--) {
+    if (fs.arrived[i]) return i + 1;
+    const l = traj.leaves[i];
+    const c: V3 = [l.centre[0] + fs.offset[3 * i], l.centre[1] + fs.offset[3 * i + 1], l.centre[2] + fs.offset[3 * i + 2]];
+    if (!sphereOffscreen(cam, c, l.radius * 1.05)) return i + 1;
+  }
+  return 0;
 }
 
 /**
