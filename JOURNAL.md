@@ -120,3 +120,16 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would still dislike
 - At the app's 32^3 the change is subtle: the brow horns and blob eyes remain in the default, and Chamfer is 3-7 % worse. The budget-48 fit still stops at ~30-45 primitives.
+
+
+## 2026-11-30: adaptive thickness floor
+
+### What went wrong
+- The first idea (allow thin primitives where the mesh's local medial radius is small) could not work: the suzanne brow is a real thin ridge, as thin as the teapot spout in world units, so the horns passed at every setting. A pilot run caught it; measuring per leaf (`scripts/thin-diag.ts`) before more sweeps was the useful step.
+- Openness (air on all sides vs a ridge on a body) separates them cleanly and fixes the teapot handle at 32^3, but the remaining Chamfer cost on suzanne (3-7 % at 48^3) and bunny-48 (6.5 %) is the cost of removing the brow capsules themselves. It fails the 3 % rule, so it stays opt-in.
+- Thickening rejected candidates instead of dropping them: the refine thinned them straight back into horns; with a guard it recovers Chamfer but makes lumpy brows and floats the teapot knob / handle on some seeds.
+- I killed the first full sweep after ~25 minutes when partial results showed the floor ending the suzanne-48 extension early, to add the thicken option; editing the source while a sweep runs would have mixed code versions.
+- At 32^3 the suzanne brow nubs come from the ellipsoid init, which the floor does not filter, so the user-visible look at the app's resolution does not change.
+
+### What the user would still dislike
+- No default change: the horns are still in the default at 48^3, and at 32^3 the brow nubs remain.

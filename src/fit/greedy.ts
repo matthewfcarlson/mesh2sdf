@@ -40,6 +40,7 @@
  */
 
 import { makeEvaluator, nodeSphere, pointsNear, sphereGap } from './chain-eval';
+import { primitiveOpenness } from './local-thickness';
 import type { FieldLoss } from '../rpn/loss';
 import { computeLoss } from '../rpn/loss';
 import { encodeRPN, type EncodedRPN } from '../rpn/encode';
@@ -341,6 +342,24 @@ export interface FitOptions {
    * Default 0 (off).
    */
   minPrimitiveThickness?: number;
+  /**
+   * Adaptive minPrimitiveThickness: when > 0, a candidate thinner than the
+   * floor is still kept where the reference shape is a free-standing thin
+   * part, i.e. its openness (primitiveOpenness, local-thickness.ts: median
+   * over the candidate's core of the outside fraction of the reference in a
+   * ball of radius 2 x thickness + 1 voxel) is at least this. A teapot handle,
+   * spout or ear measures ~0.8-0.85, a bar or horn on a body (suzanne's brow)
+   * ~0.55-0.65. Default 0 (fixed floor).
+   */
+  thinPartOpenness?: number;
+  /**
+   * Candidates below the thickness floor (minPrimitiveThickness, after
+   * thinPartOpenness) are thickened to the floor (thickenTo: their thin
+   * half-extents raised) and kept for the refine instead of being dropped, so
+   * the extension still covers the region (dropping them can end the
+   * extension early). Default false.
+   */
+  thickenThin?: boolean;
   /**
    * Clean recipe (resolveCleanDefaults): default on for budgets 16..48, so
    * smaller budgets keep the old path; true forces it at any budget, false
@@ -740,6 +759,24 @@ export function primitiveThickness(n: SdfNode): number {
   }
 }
 
+/** The primitive with every half-extent below `t` raised to `t` (the inverse of primitiveThickness; through translate / rotate / scale). */
+export function thickenTo(n: SdfNode, t: number): SdfNode {
+  const mx = (v: number, rest = 0) => Math.max(v, t - rest);
+  switch (n.type) {
+    case 'translate': case 'rotate': return { ...n, child: thickenTo(n.child, t) };
+    case 'scale': return { ...n, child: thickenTo(n.child, t / n.s) };
+    case 'sphere': case 'capsule': return { ...n, r: mx(n.r) };
+    case 'ellipsoid': return { ...n, r: [mx(n.r[0]), mx(n.r[1]), mx(n.r[2])] };
+    case 'cylinder': return { ...n, r: mx(n.r), halfHeight: mx(n.halfHeight) };
+    case 'box': return { ...n, h: [mx(n.h[0]), mx(n.h[1]), mx(n.h[2])] };
+    case 'roundBox': return { ...n, h: [mx(n.h[0], n.r), mx(n.h[1], n.r), mx(n.h[2], n.r)] };
+    case 'torus': return { ...n, minor: mx(n.minor) };
+    case 'roundCone': return { ...n, r1: mx(n.r1), r2: mx(n.r2) };
+    case 'roundCylinder': return { ...n, r: mx(n.r, n.rr), halfHeight: mx(n.halfHeight, n.rr) };
+    default: return n;
+  }
+}
+
 function countPrimitives(n: SdfNode): number {
   switch (n.type) {
     case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': return countPrimitives(n.a) + countPrimitives(n.b);
@@ -1034,6 +1071,20 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   const roughPen = (t: SdfNode) => (roughProbe ? roughW * vs * vs * treeRoughness(t, roughProbe) : 0);
   const minSize = (options.minPrimitiveSize ?? 0) * vs;
   const minThick = (options.minPrimitiveThickness ?? 0) * vs;
+  const openMin = options.thinPartOpenness ?? 0;
+  /** Below the thickness floor: thinner than minThick, unless (thinPartOpenness) the shape is a free-standing thin part there. */
+  const tooThin = (nd: SdfNode): boolean => {
+    const t = primitiveThickness(nd);
+    if (t >= minThick) return false;
+    return !(openMin > 0 && primitiveOpenness(field, nd, nodeSphere(nd), t) >= openMin);
+  };
+  /** Links (primitive with its transforms) of a tree that are below the thickness floor (tooThin). */
+  const thinCount = (t: SdfNode): number => {
+    if ('a' in t) return thinCount(t.a) + thinCount(t.b);
+    return tooThin(t) ? 1 : 0;
+  };
+  /** thickenThin: the refine turned a thickened candidate (or another link) thin again, i.e. more links below the floor than before. */
+  const thinGrew = (before: SdfNode, after: SdfNode): boolean => !!options.thickenThin && minThick > 0 && thinCount(after) > thinCount(before);
   const beam = Math.max(1, options.beamWidth ?? 3);
   const asym = options.conservativeWeight ?? 8;
   const expandWidth = Math.max(1, options.expandWidth ?? (generators.length ? 8 : Infinity));
@@ -1399,7 +1450,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       const nn = f.nodes.length;
       const score = scd.loss + roughPen(scd.tree);
       const gain = (curScore - score) / nn;
-      if (score < curScore * (1 - extendGain * nn) && (!best[ri] || gain > best[ri]!.gain)) best[ri] = { res: scd, f, at, gain };
+      if (score < curScore * (1 - extendGain * nn) && (!best[ri] || gain > best[ri]!.gain) && !thinGrew(cur.tree, scd.tree)) best[ri] = { res: scd, f, at, gain };
     });
     const ok = best.map((b, ri) => ({ b, ri })).filter((x) => x.b) as { b: NonNullable<(typeof best)[number]>; ri: number }[];
     if (!ok.length) return null;
@@ -1705,7 +1756,11 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
         }
       }
       if (minThick > 0) {
-        for (let i = fits.length - 1; i >= 0; i--) if (fits[i].nodes.some((nd) => primitiveThickness(nd) < minThick)) fits.splice(i, 1);
+        for (let i = fits.length - 1; i >= 0; i--) {
+          if (!fits[i].nodes.some((nd) => tooThin(nd))) continue;
+          if (options.thickenThin) fits[i] = { ...fits[i], kind: `${fits[i].kind}:thick`, nodes: fits[i].nodes.map((nd) => thickenTo(nd, minThick)) };
+          else fits.splice(i, 1);
+        }
       }
       fits.sort((a, b) => b.gain - a.gain);
       if (local && scale) {
@@ -1777,7 +1832,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
           const r = res[i].res!;
           const score = r.loss + roughPen(r.tree);
           const gain = (curScore - score) / f.nodes.length;
-          if (score < curScore * (1 - globalGain * f.nodes.length) && (!pick || gain > pick.gain)) pick = { res: r, fit: f, gain };
+          if (score < curScore * (1 - globalGain * f.nodes.length) && (!pick || gain > pick.gain) && !thinGrew(cur.tree, r.tree)) pick = { res: r, fit: f, gain };
         });
       }
       const pk = pick as { res: RefineResult; fit: Fit; gain: number } | null;

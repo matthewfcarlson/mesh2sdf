@@ -2225,3 +2225,189 @@ order listed:
   unchanged (they are not in the clean recipe).
 - Unverified: the browser app. The polish runs on the CPU in the fit worker,
   and its 2-3 s were not timed in a browser.
+
+
+## 2026-11-30: adaptive thickness floor (status)
+
+Problem: `minPrimitiveThickness: 2` (kc3m2) removes suzanne's brow horns and
+gives eye balls, but costs suzanne 3-7 % Chamfer and bunny-48 6-10 %, and at
+32^3 floats the teapot handle off (budget 16 / 24: 2 components, Chamfer
++7-10 %). Goal: let thin parts that really exist through (handle, spout,
+ears) and keep rejecting thin bars on blob-like regions.
+
+**Result:** a new opt-in `thinPartOpenness` (0.7) fixes the teapot side: with
+it the 2-voxel floor never changes the teapot at 32^3 (handle kept, results
+identical to the default) and costs at most 0-3 % Chamfer at 32^3 on every
+mesh. But at 48^3 suzanne still loses 3-7 % and bunny-48 6.5 %, which is the
+price of removing the brow capsules themselves, and at 32^3 the brow nubs
+come from the ellipsoid init (which the filter does not touch), so the
+suzanne look at 32^3 is unchanged. It fails the "<= ~3 % on all meshes"
+rule and is **not** a default.
+
+**What did not separate the cases.** `scripts/thin-diag.ts` prints, for every
+leaf of a saved fit, its thickness and measures of the reference around it.
+- Local medial radius (project to the surface, march along the inward normal,
+  keep the deepest point): the brow capsules (thickness 1.7 vox48) sit in a
+  ridge of radius ~1.1 vox48 = 0.75 vox32, as thin as the teapot spout
+  (0.6 vox32) in world units. The brow ridge is a real thin feature of the
+  mesh, so a floor of min(floor, c x local radius) allowed the horns at
+  every c tried (first pilot, `build/adapt/p-suz-b48`).
+- Maximum depth near the primitive and the fraction of material the leaf
+  adds that the rest of the fit misses (0.87 for the horns, 0.8-1.0 for the
+  handle / spout) did not separate either. The horn capsules lie fully inside
+  the mesh (0 % of their voxels outside), so "protrusion" is not it.
+
+**What did: openness.** The fraction of reference voxels outside the shape in
+a ball of radius 2 x thickness + 1 voxel around the primitive's core
+(median over up to 12 core voxels; `src/fit/local-thickness.ts`):
+
+| leaf | thickness (vox) | openness |
+|---|---|---|
+| teapot handle ellipsoid (32^3) | 1.82 | 0.83 |
+| teapot spout tip (32^3) | 1.77 | 0.81 |
+| suzanne ear ellipsoids (48^3) | 2.76 | 0.84-0.85 |
+| suzanne brow capsules (48^3) | 1.71 | 0.57-0.62 |
+| teapot lid knob (32^3) | 1.32 | 0.61 |
+| suzanne brow-nub ellipsoids (32^3, init) | 1.87 | 0.47-0.50 |
+
+A free-standing part has air on all sides; a ridge on a body has the body on
+one side. `thinPartOpenness: 0.7` keeps a candidate below
+`minPrimitiveThickness` when its openness is >= 0.7 (cuts use the same test).
+
+**Thickening instead of dropping (`thickenThin`).** At 48^3 the floor
+sometimes ends the extension early (suzanne-48 seed 1: 24 primitives, Chamfer
++17 %), because the top candidates are all dropped and the rest do not pass
+the gain test. `thickenThin` raises a rejected candidate's thin half-extents
+to the floor (`thickenTo`) and keeps it. The first version let the refine thin
+it straight back into a horn (`build/adapt/p3-suz-b48`, row 4), so a refine
+that leaves more links below the floor is now rejected (`thinGrew`). That
+version recovers Chamfer at 48^3 (bunny-48 -2.3 %, teapot -2 %) but brings
+back lumpy brows on suzanne, floats the teapot knob at 48 (seed 1) and the
+handle at 32^3 budget 24 (+10.6 %). Not useful as is.
+
+**Sweep** (`build/adapt/sweep.sh`, `scripts/fit-smooth-look.ts --variants
+a,kc3m2,m2o7,m2o7t --seeds 1,2,3 --ref`, GPU under Node + Dawn, 216 fits,
+units vox32, mean of 3 seeds, "vs a" = Chamfer change against the default):
+- a: the current default (clean recipe with the guarded roughness polish)
+- kc3m2: a + `minPrimitiveThickness: 2` (fixed floor)
+- m2o7: kc3m2 + `thinPartOpenness: 0.7`
+- m2o7t: m2o7 + `thickenThin`
+
+48^3 field:
+
+| mesh | budget | variant | prims | Chamfer | vs a | Haus | normal p90 | rough | comps | asym | sil |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.7 | 0.180±0.003 | 0.0% | 1.62 | 49.8 | 0.095 | 1.0 | 0.044 | 0.073 |
+| suzanne | 16 | kc3m2 | 16.0 | 0.186±0.002 | 3.1% | 1.49 | 50.0 | 0.089 | 1.0 | 0.042 | 0.081 |
+| suzanne | 16 | m2o7 | 16.0 | 0.186±0.002 | 3.1% | 1.49 | 50.0 | 0.089 | 1.0 | 0.042 | 0.081 |
+| suzanne | 16 | m2o7t | 15.7 | 0.182±0.004 | 0.7% | 1.51 | 49.8 | 0.094 | 1.0 | 0.039 | 0.074 |
+| suzanne | 24 | a | 22.3 | 0.162±0.009 | 0.0% | 1.38 | 48.4 | 0.096 | 1.0 | 0.000 | 0.073 |
+| suzanne | 24 | kc3m2 | 21.3 | 0.171±0.003 | 5.1% | 1.51 | 50.3 | 0.093 | 1.0 | 0.000 | 0.075 |
+| suzanne | 24 | m2o7 | 21.3 | 0.171±0.003 | 5.1% | 1.51 | 50.3 | 0.093 | 1.0 | 0.000 | 0.075 |
+| suzanne | 24 | m2o7t | 21.3 | 0.171±0.003 | 5.1% | 1.51 | 50.3 | 0.093 | 1.0 | 0.000 | 0.075 |
+| suzanne | 48 | a | 34.0 | 0.146±0.004 | 0.0% | 1.08 | 47.0 | 0.105 | 1.0 | 0.000 | 0.059 |
+| suzanne | 48 | kc3m2 | 38.7 | 0.156±0.013 | 6.8% | 1.35 | 47.7 | 0.108 | 1.0 | 0.003 | 0.064 |
+| suzanne | 48 | m2o7 | 37.3 | 0.156±0.013 | 6.8% | 1.39 | 48.0 | 0.106 | 1.0 | 0.003 | 0.064 |
+| suzanne | 48 | m2o7t | 40.0 | 0.156±0.010 | 6.6% | 1.33 | 49.1 | 0.106 | 1.0 | 0.000 | 0.063 |
+| bunny | 16 | a | 16.0 | 0.199±0.003 | 0.0% | 1.76 | 39.8 | 0.064 | 1.3 | 0.000 | 0.074 |
+| bunny | 16 | kc3m2 | 16.0 | 0.200±0.004 | 0.3% | 1.74 | 39.9 | 0.065 | 1.3 | 0.000 | 0.074 |
+| bunny | 16 | m2o7 | 16.0 | 0.199±0.003 | 0.0% | 1.76 | 39.8 | 0.064 | 1.3 | 0.000 | 0.074 |
+| bunny | 16 | m2o7t | 16.0 | 0.196±0.007 | -1.5% | 1.76 | 39.3 | 0.062 | 1.0 | 0.000 | 0.072 |
+| bunny | 24 | a | 24.0 | 0.161±0.004 | 0.0% | 1.64 | 34.6 | 0.076 | 1.3 | 0.000 | 0.060 |
+| bunny | 24 | kc3m2 | 24.0 | 0.162±0.003 | 0.6% | 1.65 | 34.5 | 0.075 | 1.3 | 0.000 | 0.061 |
+| bunny | 24 | m2o7 | 24.0 | 0.162±0.003 | 0.6% | 1.65 | 34.5 | 0.075 | 1.3 | 0.000 | 0.061 |
+| bunny | 24 | m2o7t | 24.0 | 0.162±0.002 | 0.6% | 1.65 | 35.4 | 0.074 | 1.3 | 0.000 | 0.058 |
+| bunny | 48 | a | 43.7 | 0.128±0.003 | 0.0% | 1.64 | 28.7 | 0.102 | 1.0 | 0.000 | 0.042 |
+| bunny | 48 | kc3m2 | 42.7 | 0.136±0.005 | 6.0% | 1.66 | 29.9 | 0.099 | 1.0 | 0.000 | 0.046 |
+| bunny | 48 | m2o7 | 43.0 | 0.136±0.007 | 6.5% | 1.63 | 30.3 | 0.096 | 1.0 | 0.000 | 0.046 |
+| bunny | 48 | m2o7t | 46.7 | 0.125±0.005 | -2.3% | 1.66 | 28.8 | 0.103 | 1.0 | 0.000 | 0.043 |
+| teapot | 16 | a | 15.7 | 0.112±0.004 | 0.0% | 1.47 | 34.9 | 0.047 | 1.3 | 0.023 | 0.076 |
+| teapot | 16 | kc3m2 | 15.3 | 0.119±0.007 | 6.6% | 1.52 | 34.2 | 0.049 | 1.0 | 0.037 | 0.074 |
+| teapot | 16 | m2o7 | 15.7 | 0.113±0.004 | 1.2% | 1.56 | 34.1 | 0.048 | 1.0 | 0.031 | 0.072 |
+| teapot | 16 | m2o7t | 15.7 | 0.113±0.004 | 0.9% | 1.61 | 34.1 | 0.049 | 1.0 | 0.032 | 0.072 |
+| teapot | 24 | a | 21.3 | 0.097±0.001 | 0.0% | 1.41 | 34.5 | 0.058 | 1.0 | 0.001 | 0.062 |
+| teapot | 24 | kc3m2 | 22.7 | 0.098±0.003 | 0.7% | 1.42 | 33.8 | 0.053 | 1.3 | 0.003 | 0.065 |
+| teapot | 24 | m2o7 | 22.3 | 0.099±0.003 | 1.4% | 1.46 | 34.8 | 0.059 | 1.0 | 0.002 | 0.063 |
+| teapot | 24 | m2o7t | 21.3 | 0.096±0.004 | -1.7% | 1.54 | 34.2 | 0.062 | 1.0 | 0.000 | 0.064 |
+| teapot | 48 | a | 35.3 | 0.094±0.003 | 0.0% | 1.35 | 32.6 | 0.063 | 1.7 | 0.001 | 0.059 |
+| teapot | 48 | kc3m2 | 39.3 | 0.094±0.006 | 0.0% | 1.48 | 32.4 | 0.067 | 1.3 | 0.002 | 0.058 |
+| teapot | 48 | m2o7 | 35.0 | 0.096±0.005 | 2.8% | 1.53 | 33.2 | 0.067 | 1.3 | 0.001 | 0.060 |
+| teapot | 48 | m2o7t | 38.3 | 0.092±0.004 | -1.8% | 1.50 | 32.1 | 0.064 | 1.3 | 0.000 | 0.058 |
+
+32^3 field (the app's resolution):
+
+| mesh | budget | variant | prims | Chamfer | vs a | Haus | normal p90 | rough | comps | asym | sil |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 0.194±0.006 | 0.0% | 1.39 | 52.3 | 0.083 | 1.0 | 0.040 | 0.086 |
+| suzanne | 16 | kc3m2 | 15.0 | 0.195±0.004 | 0.7% | 1.48 | 51.0 | 0.076 | 1.0 | 0.033 | 0.083 |
+| suzanne | 16 | m2o7 | 15.0 | 0.195±0.004 | 0.7% | 1.48 | 51.0 | 0.076 | 1.0 | 0.033 | 0.083 |
+| suzanne | 16 | m2o7t | 15.3 | 0.195±0.005 | 0.3% | 1.38 | 51.9 | 0.082 | 1.0 | 0.039 | 0.085 |
+| suzanne | 24 | a | 22.0 | 0.185±0.001 | 0.0% | 1.53 | 49.6 | 0.076 | 1.0 | 0.000 | 0.079 |
+| suzanne | 24 | kc3m2 | 22.3 | 0.181±0.007 | -1.8% | 1.49 | 49.0 | 0.077 | 1.0 | 0.000 | 0.080 |
+| suzanne | 24 | m2o7 | 22.3 | 0.180±0.006 | -2.5% | 1.51 | 49.4 | 0.077 | 1.0 | 0.000 | 0.079 |
+| suzanne | 24 | m2o7t | 22.7 | 0.183±0.002 | -1.1% | 1.55 | 50.0 | 0.076 | 1.0 | 0.000 | 0.080 |
+| suzanne | 48 | a | 30.0 | 0.180±0.005 | 0.0% | 1.40 | 49.5 | 0.085 | 1.0 | 0.000 | 0.076 |
+| suzanne | 48 | kc3m2 | 31.3 | 0.177±0.006 | -1.7% | 1.47 | 49.6 | 0.090 | 1.0 | 0.000 | 0.073 |
+| suzanne | 48 | m2o7 | 28.7 | 0.176±0.009 | -2.4% | 1.39 | 49.0 | 0.088 | 1.0 | 0.000 | 0.073 |
+| suzanne | 48 | m2o7t | 27.3 | 0.180±0.005 | -0.2% | 1.41 | 50.2 | 0.086 | 1.0 | 0.000 | 0.078 |
+| bunny | 16 | a | 16.0 | 0.197±0.001 | 0.0% | 1.85 | 39.4 | 0.065 | 2.0 | 0.000 | 0.074 |
+| bunny | 16 | kc3m2 | 16.0 | 0.197±0.001 | 0.0% | 1.85 | 39.4 | 0.065 | 2.0 | 0.000 | 0.074 |
+| bunny | 16 | m2o7 | 16.0 | 0.197±0.001 | 0.0% | 1.85 | 39.4 | 0.065 | 2.0 | 0.000 | 0.074 |
+| bunny | 16 | m2o7t | 15.3 | 0.205±0.007 | 3.9% | 1.80 | 40.0 | 0.060 | 2.0 | 0.000 | 0.077 |
+| bunny | 24 | a | 23.0 | 0.168±0.007 | 0.0% | 1.64 | 34.6 | 0.067 | 1.7 | 0.000 | 0.060 |
+| bunny | 24 | kc3m2 | 23.0 | 0.173±0.004 | 2.8% | 1.68 | 35.5 | 0.071 | 1.7 | 0.000 | 0.062 |
+| bunny | 24 | m2o7 | 23.0 | 0.173±0.004 | 2.8% | 1.68 | 35.5 | 0.071 | 1.7 | 0.000 | 0.062 |
+| bunny | 24 | m2o7t | 22.3 | 0.173±0.007 | 3.0% | 1.69 | 35.9 | 0.069 | 1.3 | 0.000 | 0.063 |
+| bunny | 48 | a | 37.7 | 0.144±0.011 | 0.0% | 1.64 | 31.0 | 0.078 | 1.0 | 0.000 | 0.050 |
+| bunny | 48 | kc3m2 | 30.0 | 0.159±0.007 | 10.4% | 1.62 | 33.4 | 0.080 | 1.3 | 0.000 | 0.057 |
+| bunny | 48 | m2o7 | 35.7 | 0.141±0.006 | -1.9% | 1.61 | 30.8 | 0.085 | 1.0 | 0.000 | 0.049 |
+| bunny | 48 | m2o7t | 37.0 | 0.147±0.009 | 2.1% | 1.64 | 31.3 | 0.076 | 1.3 | 0.000 | 0.053 |
+| teapot | 16 | a | 15.3 | 0.124±0.001 | 0.0% | 1.42 | 36.7 | 0.047 | 1.0 | 0.042 | 0.077 |
+| teapot | 16 | kc3m2 | 15.7 | 0.136±0.006 | 9.7% | 1.61 | 45.1 | 0.050 | 2.0 | 0.039 | 0.080 |
+| teapot | 16 | m2o7 | 15.3 | 0.124±0.001 | 0.0% | 1.42 | 36.7 | 0.047 | 1.0 | 0.042 | 0.077 |
+| teapot | 16 | m2o7t | 15.3 | 0.125±0.003 | 1.1% | 1.45 | 37.5 | 0.049 | 1.0 | 0.039 | 0.078 |
+| teapot | 24 | a | 21.3 | 0.110±0.006 | 0.0% | 1.48 | 38.7 | 0.048 | 1.7 | 0.000 | 0.071 |
+| teapot | 24 | kc3m2 | 20.0 | 0.117±0.001 | 7.0% | 1.65 | 43.1 | 0.045 | 2.0 | 0.000 | 0.076 |
+| teapot | 24 | m2o7 | 21.3 | 0.110±0.006 | 0.0% | 1.48 | 38.7 | 0.048 | 1.7 | 0.000 | 0.071 |
+| teapot | 24 | m2o7t | 19.7 | 0.121±0.011 | 10.6% | 2.06 | 40.9 | 0.046 | 2.0 | 0.000 | 0.074 |
+| teapot | 48 | a | 25.0 | 0.109±0.006 | 0.0% | 1.31 | 36.9 | 0.049 | 2.0 | 0.002 | 0.071 |
+| teapot | 48 | kc3m2 | 27.3 | 0.111±0.007 | 1.5% | 1.50 | 37.5 | 0.047 | 2.0 | 0.001 | 0.072 |
+| teapot | 48 | m2o7 | 25.0 | 0.109±0.006 | 0.0% | 1.31 | 36.9 | 0.049 | 2.0 | 0.002 | 0.071 |
+| teapot | 48 | m2o7t | 31.7 | 0.106±0.001 | -2.4% | 1.40 | 34.8 | 0.054 | 1.3 | 0.002 | 0.069 |
+
+Contact sheets (seed 1, rows: ref, a, kc3m2, m2o7, m2o7t):
+`build/adapt/sw48/<mesh>-b<budget>/sheet-all.png`,
+`build/adapt/sw32/<mesh>-b<budget>/sheet-all.png`; pilots in
+`build/adapt/p*-*`.
+
+**Reading.**
+- Teapot: m2o7 is the default at 32^3 in every cell (handle and spout kept),
+  where kc3m2 floated the handle at 16 / 24. At 48^3 it is +1-3 %, and the lid
+  knob becomes a solid nub instead of the default's ring.
+- Bunny: m2o7 is equal to the default at 16 / 24 and at 32^3 budget 48
+  (-1.9 %, where kc3m2 was +10 %). At 48^3 budget 48 it is still +6.5 %.
+- Suzanne 48^3: m2o7 looks like kc3m2 (no horns, round eye balls; the
+  cleanest suzanne so far) and costs the same 3-7 % Chamfer. The openness test
+  rescues nothing on suzanne: the brow is a ridge, not a free-standing part.
+- Suzanne 32^3: Chamfer is 0-2 % better than the default, but the look is the
+  default's: the brow nubs are init ellipsoids (1.87 vox, openness 0.5), and
+  the floor only filters the extension.
+- m2o7t: see above; worse on teapot-24 at 32^3 and visually lumpier.
+
+**Not tried / next.**
+- Apply the openness floor to the ellipsoid init (where the 32^3 brow nubs
+  come from).
+- A thickness floor that is enforced in the refine (a lower bound on the log
+  radii, CPU and GPU), so thickened candidates stay thick without the
+  thinGrew rejection.
+- A gentler floor on ridges only (e.g. 1.5 voxels when openness < 0.7) to
+  trade some horn removal for Chamfer.
+
+**Checks.** `tests/local-thickness.test.ts`: openness 0 / 1 deep inside / far
+outside, core voxels inside the primitive, a rod on a sphere (> 0.75) vs a bar
+along a sphere (< 0.7), `thickenTo`, the fixed floor dropping a thin
+free-standing part that `thinPartOpenness` keeps (with a lower loss),
+`thickenThin` leaving no link below the floor, and `thinPartOpenness: 0`
+being bit-identical. `npm test` (604 pass) and `npm run typecheck` pass.
+Defaults are unchanged (both new options default off). Unverified: the
+browser app (options not exposed in the UI).

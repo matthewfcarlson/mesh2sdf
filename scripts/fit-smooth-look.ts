@@ -10,7 +10,8 @@
  * residual / biased, defaults otherwise); s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
  * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 / t2 mirror ties off / on / pairs only;
  * k1 / k2 / k3 + roundCone / roundCylinder / both; h* / rp* / n* / m* / bp* / kt* / kc* the roughness-polish and
- * thickness rounds (RESEARCH.md 2026-11-29 "roughness in the loss"; kc3 = the new clean default).
+ * thickness rounds (RESEARCH.md 2026-11-29 "roughness in the loss"; kc3 = the new clean default); m2o7* / m2t
+ * the adaptive thickness floor (RESEARCH.md 2026-11-30 "adaptive thickness floor").
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
@@ -126,6 +127,16 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   kc3m: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2.5 },
   kc3m2: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2 },
   kt3m2: { roughnessPolish: 0.3, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2 },
+  // adaptive thickness floor (RESEARCH.md 2026-11-29 "adaptive thickness floor"): thin parts kept where the
+  // reference is open (free-standing) around them
+  m2o7: { minPrimitiveThickness: 2, thinPartOpenness: 0.7 },
+  m2o75: { minPrimitiveThickness: 2, thinPartOpenness: 0.75 },
+  m25o7: { minPrimitiveThickness: 2.5, thinPartOpenness: 0.7 },
+  m3o7: { minPrimitiveThickness: 3, thinPartOpenness: 0.7 },
+  // ... and thin candidates thickened to the floor instead of dropped
+  m2t: { minPrimitiveThickness: 2, thickenThin: true },
+  m2o7t: { minPrimitiveThickness: 2, thinPartOpenness: 0.7, thickenThin: true },
+  m25o7t: { minPrimitiveThickness: 2.5, thinPartOpenness: 0.7, thickenThin: true },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
