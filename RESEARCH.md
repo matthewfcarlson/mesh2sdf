@@ -2411,3 +2411,176 @@ free-standing part that `thinPartOpenness` keeps (with a lower loss),
 being bit-identical. `npm test` (604 pass) and `npm run typecheck` pass.
 Defaults are unchanged (both new options default off). Unverified: the
 browser app (options not exposed in the UI).
+
+
+## 2026-11-30: openness floor on the ellipsoid init (status)
+
+Problem: at the app's 32^3 resolution suzanne's brow nubs / horns are ellipsoids
+of the k-means init (`ellipsoid-init.ts`). The adaptive thickness floor
+(`minPrimitiveThickness` + `thinPartOpenness`, previous section) only filters
+primitives that the extension adds, so it cannot remove them.
+
+**Result:** new opt-in `initMinThickness` (voxels), `initThinOpenness`
+(default 0.7), `initThinMode` ('drop' | 'thicken' | 'recluster') and
+`initThinGuard`. With the guard (`if2g`) the floor leaves the teapot handle and
+spout intact and turns suzanne's two brow nubs into one continuous brow ridge at
+32^3 budget 24. But it costs suzanne +2.6-3.3 % Chamfer and bunny-48 +6.5 % at
+32^3, and it does nothing at 48^3. It fails the "Chamfer no more than ~3 %
+worse on every mesh / budget" rule, so it is **not** a default.
+
+**The raw init ellipsoids are not thin.** `scripts/init-thin-diag.ts` prints
+every init ellipsoid's semi-axes and openness. For suzanne at 32^3 (count 12 /
+18, seeds 1 / 2) the smallest semi-axis is >= 2.2 voxels. The only thinner one
+is the ear pair (about 1.05 voxels, openness 0.80-0.82). The brow nub
+(1.87 voxels, openness 0.47-0.50 in the final fit) starts as an init pair with
+radii (3.70, 2.91, 2.53) voxels at openness 0.48, and **the first refine of the
+init thins it**. So a filter on the k-means output (reject, merge, inflate)
+would not see it. The floor has to run after the init's first refine.
+
+**What was added** (`src/fit/greedy.ts`, `src/fit/local-thickness.ts`):
+- `thinClosedLinks(field, nodes, floor, openMin, mirror, thickness)` returns
+  the links thinner than the floor whose openness is below `openMin`. It also
+  returns their mirrored partners (reflected bounding sphere within half a
+  voxel and 10 % of the radius), so a tied pair is never split.
+- `initMinThickness` runs after the refine of the ellipsoid init. For up to 3
+  rounds it handles the thin closed links and refines again:
+  - 'drop' removes them;
+  - 'thicken' applies `thickenTo` in round 0, then drops;
+  - 'recluster' rebuilds the k-means init with that many fewer primitives in
+    round 0, then drops.
+- `initThinGuard` keeps the previous init when a round raises the significant
+  inside components on the field grid, or grows the p99 near-surface error by
+  more than 15 % + 0.1 voxel. These are the roughness-polish guards.
+
+**Pilots** (seed 1, 32^3, local Dawn; `build/init-floor/p-*`):
+- suzanne b24:
+  - if2 (drop) drops 1 + 2 links, and the nubs become a continuous brow ridge.
+  - if2t (thicken) gives the same result as if2, because the refine thins
+    the thickened link again and round 1 drops it.
+  - if2r (recluster) gives longer, horn-like brows: worse.
+  - if2m (if2 plus the extension floor m2o7) gives rounder brow / eye bumps.
+- teapot b24: if2 closes the handle into a full ring and gives a separate
+  knob ball, at -4 % Chamfer.
+- if25 (2.5-voxel floor) broke the handle into a hook: rejected.
+
+**Sweeps** (`scripts/init-floor-sweep.sh`: `fit-smooth-look.ts`; suzanne /
+bunny / teapot; budgets 16 / 24 / 48; seeds 1-3; `--ref`; GPU on the remote
+queue). Units are vox32. Each row is the mean of 3 seeds, and "vs a" is the
+Chamfer change against the default **from the same job** (see the variance
+note). Variants:
+- a: the current default
+- if2: `initMinThickness: 2` (drop, no guard)
+- if2m: if2 + `minPrimitiveThickness: 2, thinPartOpenness: 0.7`
+- if2g: if2 + `initThinGuard`
+- if2gm: if2m + `initThinGuard`
+
+Unguarded, 32^3 (job 115287, studio):
+
+| mesh | budget | variant | prims | Chamfer | vs a | Haus | normal p90 | rough | comps | asym |
+|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 0.196±0.005 | 0.0% | 1.47 | 51.0 | 0.077 | 1.0 | 0.039 |
+| suzanne | 16 | if2 | 15.0 | 0.197±0.005 | 0.2% | 1.47 | 50.6 | 0.073 | 1.0 | 0.027 |
+| suzanne | 24 | a | 21.3 | 0.181±0.003 | 0.0% | 1.44 | 50.3 | 0.077 | 1.0 | 0.000 |
+| suzanne | 24 | if2 | 19.3 | 0.191±0.003 | 5.7% | 1.63 | 51.3 | 0.081 | 1.0 | 0.000 |
+| suzanne | 48 | a | 32.3 | 0.177±0.001 | 0.0% | 1.23 | 49.8 | 0.090 | 1.0 | 0.001 |
+| suzanne | 48 | if2 | 28.3 | 0.184±0.003 | 4.0% | 1.53 | 51.0 | 0.086 | 1.0 | 0.000 |
+| bunny | 24 | a | 23.0 | 0.171±0.005 | 0.0% | 1.64 | 35.0 | 0.069 | 1.7 | 0.000 |
+| bunny | 24 | if2 | 21.7 | 0.174±0.007 | 2.1% | 1.64 | 35.8 | 0.071 | 1.7 | 0.000 |
+| bunny | 48 | a | 33.3 | 0.152±0.005 | 0.0% | 1.62 | 33.2 | 0.077 | 1.3 | 0.000 |
+| bunny | 48 | if2 | 32.0 | 0.149±0.009 | -2.2% | 1.62 | 32.4 | 0.081 | 1.0 | 0.000 |
+| bunny | 48 | if2m | 34.0 | 0.142±0.011 | -7.0% | 1.64 | 31.5 | 0.089 | 1.0 | 0.000 |
+| teapot | 16 | a | 15.0 | 0.127±0.005 | 0.0% | 1.49 | 37.5 | 0.047 | 1.0 | 0.041 |
+| teapot | 16 | if2 | 12.7 | 0.150±0.002 | 18.1% | 1.63 | 34.9 | 0.040 | 1.0 | 0.017 |
+| teapot | 24 | a | 21.7 | 0.114±0.006 | 0.0% | 1.58 | 39.3 | 0.047 | 2.0 | 0.000 |
+| teapot | 24 | if2 | 20.3 | 0.104±0.001 | -8.8% | 1.40 | 33.0 | 0.050 | 1.7 | 0.006 |
+| teapot | 48 | a | 24.7 | 0.109±0.005 | 0.0% | 1.32 | 37.9 | 0.050 | 2.0 | 0.001 |
+| teapot | 48 | if2 | 26.0 | 0.101±0.002 | -7.4% | 1.14 | 32.4 | 0.051 | 1.7 | 0.004 |
+
+(bunny 16 is identical in every variant.) Unguarded at 48^3 (job 115288,
+mac2), if2 changes only suzanne: +0.2 % / +3.7 % / +7.7 % at 16 / 24 / 48.
+The suzanne-48 seed-1 fit is +15 %; it loses the thin brow capsules and gets
+round blobs. if2m is +1.5 % / +7.0 % / +4.3 % on suzanne, +6.5 % on bunny-48,
+and +1-3 % on teapot.
+
+Guarded, 32^3 (job 115289, mac2):
+
+| mesh | budget | variant | prims | Chamfer | vs a | per seed | Haus | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 0.194±0.006 | 0.0% | 0.198 / 0.198 / 0.186 | 1.39 | 52.3 | 0.083 | 1.0 |
+| suzanne | 16 | if2g | 15.7 | 0.200±0.013 | 3.3% | 0.198 / 0.217 / 0.186 | 1.50 | 53.2 | 0.080 | 1.0 |
+| suzanne | 24 | a | 22.0 | 0.185±0.001 | 0.0% | 0.185 / 0.183 / 0.186 | 1.53 | 49.6 | 0.076 | 1.0 |
+| suzanne | 24 | if2g | 21.0 | 0.191±0.002 | 3.2% | 0.189 / 0.193 / 0.190 | 1.39 | 51.2 | 0.074 | 1.0 |
+| suzanne | 48 | a | 30.0 | 0.180±0.005 | 0.0% | 0.187 / 0.177 / 0.177 | 1.40 | 49.5 | 0.085 | 1.0 |
+| suzanne | 48 | if2g | 24.7 | 0.185±0.004 | 2.6% | 0.185 / 0.190 / 0.180 | 1.38 | 50.8 | 0.079 | 1.0 |
+| suzanne | 48 | if2gm | 27.7 | 0.184±0.004 | 2.2% | 0.183 / 0.190 / 0.180 | 1.38 | 50.5 | 0.084 | 1.0 |
+| bunny | 24 | a | 23.0 | 0.168±0.007 | 0.0% | 0.167 / 0.160 / 0.178 | 1.64 | 34.6 | 0.067 | 1.7 |
+| bunny | 24 | if2g | 23.0 | 0.171±0.008 | 1.8% | 0.176 / 0.160 / 0.178 | 1.67 | 35.0 | 0.069 | 1.3 |
+| bunny | 48 | a | 37.7 | 0.144±0.011 | 0.0% | 0.130 / 0.157 / 0.145 | 1.64 | 31.0 | 0.078 | 1.0 |
+| bunny | 48 | if2g | 33.0 | 0.153±0.006 | 6.5% | 0.158 / 0.157 / 0.145 | 1.64 | 32.4 | 0.078 | 1.0 |
+| bunny | 48 | if2gm | 31.7 | 0.151±0.008 | 4.6% | 0.161 / 0.143 / 0.148 | 1.61 | 32.2 | 0.080 | 1.0 |
+| teapot | 16 | a / if2g | 15.3 | 0.124±0.001 | 0.0% | identical | 1.42 | 36.7 | 0.047 | 1.0 |
+| teapot | 24 | a | 21.3 | 0.110±0.006 | 0.0% | 0.108 / 0.118 / 0.103 | 1.48 | 38.7 | 0.048 | 1.7 |
+| teapot | 24 | if2g | 21.0 | 0.112±0.006 | 2.4% | 0.104 / 0.118 / 0.115 | 1.42 | 38.3 | 0.047 | 1.3 |
+| teapot | 48 | a | 25.0 | 0.109±0.006 | 0.0% | 0.111 / 0.115 / 0.101 | 1.31 | 36.9 | 0.049 | 2.0 |
+| teapot | 48 | if2g | 30.3 | 0.106±0.007 | -3.1% | 0.099 / 0.115 / 0.103 | 1.16 | 35.6 | 0.051 | 1.3 |
+
+(bunny 16 is identical. if2gm equals if2g except where shown.)
+
+Guarded at 48^3 (job 115290, studio): the guard rejected every round, so if2g is
+bit-identical to a in all 9 cells. if2gm is the m2o7 extension floor with its
+known cost there (suzanne +3.0 / +4.8 / -2.4 %, bunny-48 +6.5 %).
+
+Contact sheets (seed 1; rows: ref, then the variants in order):
+- unguarded: `build/init-floor/sw32/<mesh>-b<budget>/sheet-all.png` and
+  `build/init-floor/sw48/...` (a, if2, if2m)
+- guarded: `build/init-floor/guard/sw32/...` and `build/init-floor/guard/sw48/...`
+  (a, if2g, if2gm)
+- pilots: `build/init-floor/p-*`
+
+**Reading the stills.**
+- Suzanne 32^3:
+  - b24: the default's two pointed brow nubs become one continuous brow ridge
+    with a dip in the middle (if2 / if2g). This is closer to the mesh, but it
+    is still a bump, not a clean brow.
+  - b48: in the unguarded studio run, if2 makes the brows **larger horn-like
+    bumps** than the default's nubs. if2m rounds them into blobs.
+  - b16: the look is unchanged.
+  - So the brow bumps are reshaped rather than removed.
+- Teapot:
+  - Unguarded if2 detached the handle at 32^3 budget 16 (a floating hook and
+    knob, +18 %), because the handle / body junction link is thin and closed.
+  - At 24 / 48, if2 closes the handle into a full ring (-7 to -9 %).
+  - The guard prevents the b16 failure. With it the handle and spout are
+    intact in every 32^3 sheet.
+- Bunny 32^3 b48 seed 1: if2g loses the front paws (+21 % on that seed).
+
+**Seed and host variance.** Within a cell, seeds spread 1-8 % (bunny-48 at
+32^3: 0.130 / 0.157 / 0.145). Single seeds can jump 10-20 % (suzanne-48
+48^3 seed 1 if2: +15 %; bunny-48 seed 1 if2g: +21 %).
+- The default itself is **not reproducible across queue hosts**. The same
+  code and seeds give suzanne-24 at 32^3: 0.181 on studio vs 0.185 on mac2,
+  and suzanne-48 at 32^3 seed 1 differs visibly (nubs vs a ridge).
+- So every "vs a" above compares within one job. Differences under ~3 % are
+  within this noise.
+
+**Not tried / next.**
+- Running the floor at the end of the fit as well. Thin links come back in
+  the extension and the final polish, and on the synthetic tests the floor
+  never fired after the first refine.
+- A floor enforced inside the refine (lower bound on the log radii).
+- Pinning GPU fits to one host for sweeps.
+
+**Checks.** `tests/local-thickness.test.ts` covers:
+- `thinClosedLinks`: thin links on the body are picked and a free-standing
+  rod is not; a mirrored partner goes with its link; a lower floor picks
+  nothing.
+- A thin free-standing part is kept under `initMinThickness`.
+- `initMinThickness: 0` is bit-identical to the default.
+
+`npm test` and `npm run typecheck` pass.
+
+**Unverified:**
+- The browser app (the options are not in the UI).
+- A synthetic fixture where the init floor actually fires: it fires on
+  suzanne / teapot / bunny in the sweeps (56 stage messages), but in none of
+  the small synthetic targets tried.

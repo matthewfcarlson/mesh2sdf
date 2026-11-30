@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { capsule, encodeRPN, evaluateOnGrid, sphere, translate, union, ellipsoid, type SdfNode } from '../src/rpn';
 import { fitMesh, type ReferenceField } from '../src/fit';
 import { nodeSphere } from '../src/fit/chain-eval';
-import { opennessAt, primitiveCoreVoxels, primitiveOpenness } from '../src/fit/local-thickness';
+import { opennessAt, primitiveCoreVoxels, primitiveOpenness, thinClosedLinks } from '../src/fit/local-thickness';
 import { primitiveThickness, thickenTo } from '../src/fit/greedy';
 import { rotate, scale } from '../src/rpn';
 
@@ -81,5 +81,40 @@ describe('thinPartOpenness', () => {
     const field = fieldOf(target);
     const opts = { maxPrimitives: 2, primitives: ['sphere' as const, 'capsule' as const], restarts: 0, symmetry: 'none' as const, searchPrimitives: 1, minPrimitiveThickness: 2 };
     expect(fitMesh(field, { ...opts, thinPartOpenness: 0 }).loss).toBe(fitMesh(field, opts).loss);
+  });
+});
+
+describe('initMinThickness (openness floor on the ellipsoid init)', () => {
+  const base = { primitives: ['sphere' as const, 'ellipsoid' as const, 'capsule' as const], restarts: 0, symmetry: 'none' as const, init: 'ellipsoids' as const, extendGain: 0, replacePasses: 0 };
+  const floor = 2 * (2 / RES);
+
+  it('thinClosedLinks picks thin links lying on the body (with mirrored partners), not free-standing ones', () => {
+    const barR = translate(capsule(0.05, 0.25), 0.55, 0, 0), barL = translate(capsule(0.05, 0.25), -0.55, 0, 0);
+    const rod = translate(capsule(0.05, 0.2), 0, 0.72, 0);
+    const nodes = [sphere(0.55), barR, barL, rod];
+    const field = fieldOf(union(union(union(nodes[0], barR), barL), rod));
+    expect(thinClosedLinks(field, nodes, floor, 0.7, null, primitiveThickness)).toEqual([1, 2]);
+    expect(thinClosedLinks(field, nodes, floor, 0.7, { axis: 0, center: 0 }, primitiveThickness)).toEqual([1, 2]);
+    expect(thinClosedLinks(field, nodes, 0.25 * floor, 0.7, null, primitiveThickness)).toEqual([]);
+    // a mirrored partner goes with its link even when only one side is found thin
+    const oneSide = (n: SdfNode) => (n === barL ? 1 : primitiveThickness(n));
+    expect(thinClosedLinks(field, nodes, floor, 0.7, null, oneSide)).toEqual([1]);
+    expect(thinClosedLinks(field, nodes, floor, 0.7, { axis: 0, center: 0 }, oneSide)).toEqual([1, 2]);
+  });
+
+  it('keeps a thin free-standing part', () => {
+    const target = union(sphere(0.4), translate(capsule(0.06, 0.25), 0, 0.65, 0));
+    const field = fieldOf(target);
+    const opts = { ...base, maxPrimitives: 4 };
+    const plain = fitMesh(field, opts);
+    const floored = fitMesh(field, { ...opts, initMinThickness: 2 });
+    expect(leaves(floored.tree).some((n) => primitiveThickness(n) < floor)).toBe(true);
+    expect(floored.loss).toBeLessThanOrEqual(plain.loss * 1.05);
+  });
+
+  it('0 (default) is bit-identical', () => {
+    const field = fieldOf(union(sphere(0.5), translate(capsule(0.06, 0.3), 0.5, 0, 0)));
+    const opts = { ...base, maxPrimitives: 4 };
+    expect(fitMesh(field, { ...opts, initMinThickness: 0 }).loss).toBe(fitMesh(field, opts).loss);
   });
 });

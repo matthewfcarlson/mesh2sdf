@@ -12,7 +12,7 @@
  * in world units as the teapot spout.
  */
 import type { SdfNode } from '../rpn/tree';
-import { makeEvaluator } from './chain-eval';
+import { makeEvaluator, nodeSphere } from './chain-eval';
 import { parameterize } from './params';
 import { voxelSizeOf, type ReferenceField } from './samples';
 
@@ -70,4 +70,35 @@ export function primitiveOpenness(
   const rho = 2 * thickness + voxelSizeOf(field);
   const o = primitiveCoreVoxels(field, node, sphere, maxPoints).map((v) => opennessAt(field, v, rho)).sort((a, b) => a - b);
   return o[Math.floor((o.length - 1) / 2)];
+}
+
+/**
+ * Indices of `nodes` (chain links) thinner than `floor` (world) whose openness
+ * (primitiveOpenness) is below `openMin`, plus their mirrored partners (a link
+ * whose bounding sphere is the reflection within half a voxel and 10 % radius),
+ * so mirrored pairs are handled together. `thickness` is primitiveThickness
+ * (passed in: it lives in greedy.ts). Ascending. Used by
+ * FitOptions.initMinThickness on the refined ellipsoid init.
+ */
+export function thinClosedLinks(
+  field: ReferenceField, nodes: SdfNode[], floor: number, openMin: number,
+  mirror: { axis: number; center: number } | null, thickness: (n: SdfNode) => number,
+): number[] {
+  const vs = voxelSizeOf(field);
+  const spheres = nodes.map((n) => nodeSphere(n));
+  const bad = new Set<number>();
+  nodes.forEach((n, i) => {
+    const t = thickness(n);
+    if (t < floor && primitiveOpenness(field, n, spheres[i], t) < openMin) bad.add(i);
+  });
+  if (mirror) for (const i of [...bad]) {
+    const s = spheres[i];
+    if (!s) continue;
+    const m = [s[0], s[1], s[2]];
+    m[mirror.axis] = 2 * mirror.center - m[mirror.axis];
+    spheres.forEach((q, j) => {
+      if (q && j !== i && Math.hypot(q[0] - m[0], q[1] - m[1], q[2] - m[2]) < 0.5 * vs && Math.abs(q[3] - s[3]) < 0.1 * s[3]) bad.add(j);
+    });
+  }
+  return [...bad].sort((a, b) => a - b);
 }

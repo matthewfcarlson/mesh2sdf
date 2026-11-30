@@ -133,3 +133,15 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would still dislike
 - No default change: the horns are still in the default at 48^3, and at 32^3 the brow nubs remain.
+
+## 2026-11-30 (later): openness floor on the ellipsoid init
+
+### What went wrong
+- The plan was to reject, merge or inflate the k-means ellipsoids. That could not work: the raw init ellipsoids are not thin (>= 2.2 voxels on suzanne at 32^3). The first refine thins the brow pair (2.53 -> 1.87 voxels). The floor had to run after that refine instead, and the diagnostic (`scripts/init-thin-diag.ts`) found this before any sweep.
+- The unguarded floor detached the teapot handle at 32^3 budget 16 (+18 % Chamfer), because the handle / body junction is thin and closed. A components / p99 guard fixed that, but the guard then rejects every change at 48^3.
+- On suzanne the brow bumps were reshaped, not removed. At budget 24 they became a continuous ridge. At budget 48, in one run, they became bigger horn-like bumps. Chamfer is +2.6-3.3 % on suzanne and +6.5 % on bunny-48 at 32^3 (the bunny's front paws go on seed 1).
+- The default fit is not reproducible across queue hosts (studio vs mac2: suzanne-24 at 32^3 is 0.181 vs 0.185, and the seed-1 look differs). Comparisons are valid only within one job.
+- I could not build a small synthetic target on which the init floor fires, so the unit tests cover the link selection and the defaults, not a triggered fit.
+
+### What the user would still dislike
+- No default change again. At 32^3 the brow bumps are still visible, only reshaped, and the opt-in costs about 3-6 % Chamfer on suzanne / bunny.

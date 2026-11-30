@@ -11,7 +11,8 @@
  * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 / t2 mirror ties off / on / pairs only;
  * k1 / k2 / k3 + roundCone / roundCylinder / both; h* / rp* / n* / m* / bp* / kt* / kc* the roughness-polish and
  * thickness rounds (RESEARCH.md 2026-11-29 "roughness in the loss"; kc3 = the new clean default); m2o7* / m2t
- * the adaptive thickness floor (RESEARCH.md 2026-11-30 "adaptive thickness floor").
+ * the adaptive thickness floor (RESEARCH.md 2026-11-30 "adaptive thickness floor"); if2* the same floor on the
+ * refined ellipsoid init (RESEARCH.md 2026-11-30 "openness floor on the ellipsoid init").
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
@@ -137,6 +138,14 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   m2t: { minPrimitiveThickness: 2, thickenThin: true },
   m2o7t: { minPrimitiveThickness: 2, thinPartOpenness: 0.7, thickenThin: true },
   m25o7t: { minPrimitiveThickness: 2.5, thinPartOpenness: 0.7, thickenThin: true },
+  // openness-aware floor on the refined ellipsoid init (RESEARCH.md 2026-11-30 "openness floor on the ellipsoid init")
+  if2: { initMinThickness: 2 },
+  if25: { initMinThickness: 2.5 },
+  if2t: { initMinThickness: 2, initThinMode: 'thicken' },
+  if2r: { initMinThickness: 2, initThinMode: 'recluster' },
+  if2m: { initMinThickness: 2, minPrimitiveThickness: 2, thinPartOpenness: 0.7 },
+  if2g: { initMinThickness: 2, initThinGuard: true },
+  if2gm: { initMinThickness: 2, initThinGuard: true, minPrimitiveThickness: 2, thinPartOpenness: 0.7 },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
@@ -239,7 +248,7 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
     ? (() => { const j = JSON.parse(fs.readFileSync(path.join(FROM, `${v}-s${seed}.json`), 'utf-8')); return { tree: j.tree, primitiveCount: j.primitives }; })()
     : await fitMeshGpu(new GpuRefiner(device), field, {
       maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed, ...VARIANT_SAMPLING[v] }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2,
-      onProgress: (p: any) => { if (p.type === 'stage' && /roughness polish .*\(/.test(p.message)) console.log(`  ${v}-s${seed}: ${p.message}`); },
+      onProgress: (p: any) => { if (p.type === 'stage' && /roughness polish .*\(|init thickness floor/.test(p.message)) console.log(`  ${v}-s${seed}: ${p.message}`); },
       ...VARIANT_OPTS[v],
     });
   const secs = (performance.now() - t0) / 1000;

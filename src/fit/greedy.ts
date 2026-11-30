@@ -40,14 +40,14 @@
  */
 
 import { makeEvaluator, nodeSphere, pointsNear, sphereGap } from './chain-eval';
-import { primitiveOpenness } from './local-thickness';
+import { primitiveOpenness, thinClosedLinks } from './local-thickness';
 import type { FieldLoss } from '../rpn/loss';
 import { computeLoss } from '../rpn/loss';
 import { encodeRPN, type EncodedRPN } from '../rpn/encode';
 import {
   box, cylinder, rotate, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
-import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain, type FrozenBounds } from './chain';
+import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain, type ChainLink, type FrozenBounds } from './chain';
 import { decode, parameterize, type Parameterization } from './params';
 import { annealStructure, linkParamRanges, linksToTree, treeToLinks, type AnnealOptions, type AnnealProgress, type Link } from './anneal';
 import { parallel, runFitCpu, runJobs, type FitGen, type FitJob, type GpuJobOuterSpec, type JobOptions } from './jobs';
@@ -360,6 +360,34 @@ export interface FitOptions {
    * extension early). Default false.
    */
   thickenThin?: boolean;
+  /**
+   * Openness-aware thickness floor on the ellipsoid init (init: 'ellipsoids',
+   * voxels; RESEARCH.md 2026-11-30 "openness floor on the ellipsoid init").
+   * The k-means ellipsoids are thick when built, but the first refine thins
+   * some of them into ridges on the body (suzanne's brow nubs at 32^3). After
+   * that refine, links thinner than this whose openness (primitiveOpenness)
+   * is below `initThinOpenness` are handled by `initThinMode` and the init is
+   * refined again (up to 3 rounds; a mirrored partner goes with its link).
+   * Default 0 (off).
+   */
+  initMinThickness?: number;
+  /** Openness at or above which a thin init link is a free-standing thin part and kept (initMinThickness); default 0.7 */
+  initThinOpenness?: number;
+  /**
+   * What initMinThickness does with a thin, low-openness init link: 'drop'
+   * removes it (default); 'thicken' raises its thin half-extents to the floor
+   * (thickenTo) and drops it if a later round finds it thin again;
+   * 'recluster' rebuilds the k-means init with that many fewer primitives
+   * (later rounds drop).
+   */
+  initThinMode?: 'drop' | 'thicken' | 'recluster';
+  /**
+   * initMinThickness keeps the init unchanged when a round would increase the
+   * significant inside components on the field grid or grow the p99
+   * near-surface error by more than 15 % + 0.1 voxel (the roughness polish
+   * guards). Default false.
+   */
+  initThinGuard?: boolean;
   /**
    * Clean recipe (resolveCleanDefaults): default on for budgets 16..48, so
    * smaller budgets keep the old path; true forces it at any budget, false
@@ -1912,11 +1940,57 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   let best: { res: RefineResult; history: FitStep[] } | null = null;
   // Start tree: the caller's, or the k-means ellipsoid init (ellipsoid-init.ts), else the beam search.
   let initTree = options.initialTree ?? null, initHistory = options.initialHistory ?? [];
+  const initSteps = (n: number): FitStep[] =>
+    Array.from({ length: n }, (_, i) => ({ primitives: i + 1, op: 'union' as const, kind: 'ellipsoid:init', candidateLoss: 0, loss: 0, accepted: true }));
+  const initCount = Math.max(1, Math.min(maxPrims, Math.round(options.initPrimitives ?? maxPrims)));
   if (!initTree && options.init === 'ellipsoids') {
-    const count = Math.max(1, Math.min(maxPrims, Math.round(options.initPrimitives ?? maxPrims)));
-    initTree = ellipsoidInitTree(field, { count, mirror, seed: sopts?.seed ?? 1 });
-    const n0 = initTree ? countPrimitives(initTree) : 0;
-    initHistory = Array.from({ length: n0 }, (_, i) => ({ primitives: i + 1, op: 'union' as const, kind: 'ellipsoid:init', candidateLoss: 0, loss: 0, accepted: true }));
+    initTree = ellipsoidInitTree(field, { count: initCount, mirror, seed: sopts?.seed ?? 1 });
+    initHistory = initSteps(initTree ? countPrimitives(initTree) : 0);
+  }
+  // Openness-aware thickness floor on the refined ellipsoid init (FitOptions.initMinThickness).
+  const initFloor = options.init === 'ellipsoids' ? (options.initMinThickness ?? 0) * vs : 0;
+  const initOpenMin = options.initThinOpenness ?? 0.7;
+  const initThinMode = options.initThinMode ?? 'drop';
+  const initThinLinks = (chain: ChainLink[]): number[] =>
+    thinClosedLinks(field, chain.map((l) => l.node), initFloor, initOpenMin, mirror, primitiveThickness);
+  function* initThinFloor(start: { res: RefineResult; history: FitStep[] }): FitGen<{ res: RefineResult; history: FitStep[] }> {
+    let out = start;
+    for (let round = 0; round < 3; round++) {
+      const chain = treeToChain(out.res.tree);
+      if (!chain) break;
+      const thin = initThinLinks(chain);
+      if (!thin.length || thin.length >= chain.length) break;
+      let tree: SdfNode | null;
+      let how: string;
+      if (round === 0 && initThinMode === 'recluster') {
+        tree = ellipsoidInitTree(field, { count: Math.max(1, countPrimitives(out.res.tree) - thin.length), mirror, seed: sopts?.seed ?? 1 });
+        how = 're-clustered';
+      } else if (round === 0 && initThinMode === 'thicken') {
+        tree = chainToTree(chain.map((l, i) => (thin.includes(i) ? { ...l, node: thickenTo(l.node, initFloor) } : l)));
+        how = 'thickened';
+      } else {
+        const kept = chain.filter((_, i) => !thin.includes(i));
+        kept[0] = { ...kept[0], op: 'union' };
+        tree = chainToTree(kept);
+        how = 'dropped';
+      }
+      if (!tree) break;
+      const res = yield* refineOne(tree, samples);
+      // initThinGuard: as the roughness polish guards, the change must not split the shape
+      // (inside components on the field grid) nor open large local errors (p99 near-surface error).
+      if (options.initThinGuard) {
+        const compsOf = (t: SdfNode) => insideComponents(evaluateTreeOnField(t, field, points), field.resolution);
+        const p99 = (t: SdfNode) => nearSurfaceErrorQuantile(evaluateNode(t, samples), samples, band);
+        const c0 = compsOf(out.res.tree), c1 = compsOf(res.tree), e0 = p99(out.res.tree), e1 = p99(res.tree);
+        if (c1 > c0 || e1 > e0 * ROUGH_POLISH_P99_SLACK + 0.1 * vs) {
+          emit({ type: 'stage', stage: 'extend', message: `init thickness floor: ${thin.length} thin init primitive(s) kept (guard: components ${c0} -> ${c1}, p99 error ${(e0 / vs).toFixed(2)} -> ${(e1 / vs).toFixed(2)} vox)` });
+          break;
+        }
+      }
+      emit({ type: 'stage', stage: 'extend', message: `init thickness floor: ${thin.length} thin init primitive(s) ${how}` });
+      out = { res, history: initSteps(countPrimitives(tree)) };
+    }
+    return out;
   }
   // With residual redraws each restart starts from the initial samples, and
   // the restarts' results are compared on that common set.
@@ -1937,6 +2011,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     let out: { res: RefineResult; history: FitStep[] };
     if (initTree) {
       out = { res: yield* refineOne(initTree, samples), history: initHistory };
+      if (initFloor > 0 && !options.initialTree) out = yield* initThinFloor(out);
     } else {
       out = yield* search();
       if (ss !== samples) out.res = yield* refineOne({ param: out.res.param, raw: out.res.raw }, samples);
