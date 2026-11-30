@@ -30,7 +30,8 @@ struct JState { it: u32, sinceBest: u32, done: u32, iterations: u32, best: f32, 
 @group(0) @binding(0) var<storage, read> jobs: array<Job>;
 @group(0) @binding(1) var<storage, read> partials: array<f32>;
 @group(0) @binding(2) var<storage, read_write> pstate: array<PState>;
-// bits 0-1 kind (0 free, 1 log, 2 quat, 3 normal), 2-4 group size, 5-7 offset in group, 8 mask
+// bits 0-1 kind (0 free, 1 log, 2 quat, 3 normal), 2-4 group size, 5-7 offset in group, 8 mask,
+// 9 mirror-tied, 10 tie sign negative, 11-31 tie partner (index in the job)
 @group(0) @binding(3) var<storage, read> pinfo: array<u32>;
 @group(0) @binding(4) var<storage, read_write> jstate: array<JState>;
 @group(0) @binding(5) var<storage, read_write> gradOut: array<f32>;
@@ -136,7 +137,12 @@ fn adam_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
     var ps = pstate[po + i];
     if (improved != 0u) { ps.best = ps.x; }
     if (stop == 0u && ((info >> 8u) & 1u) != 0u) {
-      let gr = rg[i];
+      var gr = rg[i];
+      if (((info >> 9u) & 1u) != 0u) {
+        // mirror ties: gradient projected onto the tied subspace, (g + s g_partner) / 2
+        let sg = select(1.0, -1.0, ((info >> 10u) & 1u) != 0u);
+        gr = 0.5 * (gr + sg * rg[info >> 11u]);
+      }
       ps.m = job.b1 * ps.m + (1.0 - job.b1) * gr;
       ps.v = job.b2 * ps.v + (1.0 - job.b2) * gr * gr;
       let step = (lr * (ps.m / c1)) / (sqrt(ps.v / c2) + job.eps);
@@ -146,6 +152,20 @@ fn adam_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
     xs[i] = ps.x;
   }
   if (stop != 0u) { return; }
+  workgroupBarrier();
+
+  // mirror ties: x -> (x + s x_partner + offset) / 2 (offset in PState.pad1; gsh is free now)
+  for (var i = lid; i < P; i += WG) {
+    let info = pinfo[po + i];
+    var x = xs[i];
+    if (((info >> 9u) & 1u) != 0u) {
+      let sg = select(1.0, -1.0, ((info >> 10u) & 1u) != 0u);
+      x = 0.5 * (x + sg * xs[info >> 11u] + pstate[po + i].pad1);
+    }
+    gsh[i] = x;
+  }
+  workgroupBarrier();
+  for (var i = lid; i < P; i += WG) { xs[i] = gsh[i]; }
   workgroupBarrier();
 
   // normalizeRaw: unit quaternion / normal blocks (group leader normalises)

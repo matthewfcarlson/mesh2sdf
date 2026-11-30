@@ -10,6 +10,7 @@ import { children, nodeLayout, rawToNatural, type Parameterization } from '../fi
 import type { PointSet } from '../fit/program';
 import { Op } from '../rpn/opcodes';
 import type { SdfNode } from '../rpn/tree';
+import { expandTieMask, type ParamTies } from '../fit/mirror-ties';
 
 /** u32 words per instruction (2 x vec4u: op, p, frame, childFrame | out, a, b, scopeOp). */
 export const INSTRUCTION_WORDS = 8;
@@ -57,28 +58,40 @@ export function packInstructions(prog: CompiledProgram): Uint32Array {
   return out;
 }
 
+/** Largest parameter count per job whose mirror-tie partner index fits the info word (21 bits). */
+export const TIE_MAX_PARAMS = 1 << 21;
+
 /**
  * Per-parameter info word: bits 0-1 kind, 2-4 group size, 5-7 offset within
- * the group, bit 8 = trainable (mask).
+ * the group, bit 8 = trainable (mask), bit 9 = mirror-tied (mirror-ties.ts),
+ * bit 10 = tie sign negative, bits 11-31 = tie partner (index in the job).
+ * The tie offset is PState word 7.
  */
-export function packParamInfo(param: Parameterization, mask?: ArrayLike<boolean>): Uint32Array {
+export function packParamInfo(param: Parameterization, mask?: ArrayLike<boolean>, ties?: ParamTies | null): Uint32Array {
   const out = new Uint32Array(param.size);
+  const m0 = ties && mask ? expandTieMask(ties, mask) : mask;
+  if (ties && param.size > TIE_MAX_PARAMS) throw new Error('packParamInfo: too many parameters for mirror ties');
   for (const s of param.specs) {
     for (let j = 0; j < s.size; j++) {
       const i = s.index + j;
-      const m = !mask || mask[i] ? 1 : 0;
-      out[i] = KIND_CODE[s.kind] | (s.size << 2) | (j << 5) | (m << 8);
+      const m = !m0 || m0[i] ? 1 : 0;
+      let w = KIND_CODE[s.kind] | (s.size << 2) | (j << 5) | (m << 8);
+      if (ties && (ties.partner[i] !== i || ties.sign[i] !== 1)) w |= (1 << 9) | ((ties.sign[i] < 0 ? 1 : 0) << 10) | (ties.partner[i] << 11);
+      out[i] = w >>> 0;
     }
   }
   return out;
 }
 
-export function unpackParamInfo(word: number): { kind: number; size: number; offset: number; mask: boolean } {
-  return { kind: word & 3, size: (word >> 2) & 7, offset: (word >> 5) & 7, mask: ((word >> 8) & 1) === 1 };
+export function unpackParamInfo(word: number): { kind: number; size: number; offset: number; mask: boolean; tied: boolean; tieNeg: boolean; partner: number } {
+  return {
+    kind: word & 3, size: (word >> 2) & 7, offset: (word >> 5) & 7, mask: ((word >> 8) & 1) === 1,
+    tied: ((word >> 9) & 1) === 1, tieNeg: ((word >> 10) & 1) === 1, partner: word >>> 11,
+  };
 }
 
-/** Initial PState block of one job: x, nat = rawToNatural(x), m = v = 0, best = x, step. */
-export function packParamState(param: Parameterization, raw: ArrayLike<number>, stepScale: ArrayLike<number>): Float32Array {
+/** Initial PState block of one job: x, nat = rawToNatural(x), m = v = 0, best = x, step, tie offset. */
+export function packParamState(param: Parameterization, raw: ArrayLike<number>, stepScale: ArrayLike<number>, ties?: ParamTies | null): Float32Array {
   const nat = rawToNatural(param, raw);
   const out = new Float32Array(param.size * PSTATE_WORDS);
   for (let i = 0; i < param.size; i++) {
@@ -87,6 +100,7 @@ export function packParamState(param: Parameterization, raw: ArrayLike<number>, 
     out[o + 1] = nat[i];
     out[o + 4] = raw[i];
     out[o + 5] = stepScale[i];
+    if (ties) out[o + 7] = ties.offset[i];
   }
   return out;
 }

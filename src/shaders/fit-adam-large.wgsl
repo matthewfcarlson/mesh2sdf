@@ -32,7 +32,8 @@ struct JState { it: u32, sinceBest: u32, done: u32, iterations: u32, best: f32, 
 @group(0) @binding(0) var<storage, read> jobs: array<Job>;
 @group(0) @binding(1) var<storage, read> partials: array<f32>;
 @group(0) @binding(2) var<storage, read_write> pstate: array<PState>;
-// bits 0-1 kind (0 free, 1 log, 2 quat, 3 normal), 2-4 group size, 5-7 offset in group, 8 mask
+// bits 0-1 kind (0 free, 1 log, 2 quat, 3 normal), 2-4 group size, 5-7 offset in group, 8 mask,
+// 9 mirror-tied, 10 tie sign negative, 11-31 tie partner (index in the job)
 @group(0) @binding(3) var<storage, read> pinfo: array<u32>;
 @group(0) @binding(4) var<storage, read_write> jstate: array<JState>;
 @group(0) @binding(5) var<storage, read_write> gradOut: array<f32>;
@@ -94,9 +95,11 @@ fn adam_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
   let improved = wImproved; // visible after the barrier in workgroupUniformLoad
 
   // Raw gradient (chain rule through exp / normalisation), best tracking, Adam
-  // step, renormalisation and rawToNatural, one parameter group (a scalar, a
-  // quaternion or a plane normal) per thread: no per-job workgroup arrays, so
-  // the parameter count is unbounded.
+  // step, mirror-tie projection, renormalisation and rawToNatural, one
+  // parameter group (a scalar, a quaternion or a plane normal) per thread: no
+  // per-job workgroup arrays, so the parameter count is unbounded. The phases
+  // exchange data through storage (gradOut, PState.x, PState.pad0) with
+  // storage barriers, since mirror ties couple parameters of different groups.
   let it = f32(st.it);
   let lr = job.lrEnd + 0.5 * (job.lr0 - job.lrEnd) * (1.0 + cos(3.14159265358979 * it / f32(max(job.iters, 1u))));
   let c1 = 1.0 - pow(job.b1, it + 1.0);
@@ -132,25 +135,52 @@ fn adam_main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) w
       for (var k = 0u; k < size; k++) { gr[k] = (gn[k] - pstate[po + i + k].nat * d) / l; }
     }
     for (var k = 0u; k < size; k++) { gradOut[po + i + k] = gr[k]; }
-    if (MODE == 0u) { continue; }
+  }
+  if (MODE == 0u) { return; }
+  storageBarrier();
 
-    var xs = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    for (var k = 0u; k < size; k++) {
-      let infoK = pinfo[po + i + k];
-      var ps = pstate[po + i + k];
-      if (improved != 0u) { ps.best = ps.x; }
-      if (stop == 0u && ((infoK >> 8u) & 1u) != 0u) {
-        ps.m = job.b1 * ps.m + (1.0 - job.b1) * gr[k];
-        ps.v = job.b2 * ps.v + (1.0 - job.b2) * gr[k] * gr[k];
-        let step = (lr * (ps.m / c1)) / (sqrt(ps.v / c2) + job.eps);
-        ps.x = ps.x - step * ps.step;
+  // Adam step (gradients projected onto the mirror-tied subspace: g -> (g + s g_partner) / 2)
+  for (var i = lid; i < P; i += WG) {
+    let info = pinfo[po + i];
+    var ps = pstate[po + i];
+    if (improved != 0u) { ps.best = ps.x; }
+    if (stop == 0u && ((info >> 8u) & 1u) != 0u) {
+      var gr = gradOut[po + i];
+      if (((info >> 9u) & 1u) != 0u) {
+        let sg = select(1.0, -1.0, ((info >> 10u) & 1u) != 0u);
+        gr = 0.5 * (gr + sg * gradOut[po + (info >> 11u)]);
       }
-      pstate[po + i + k] = ps;
-      xs[k] = ps.x;
+      ps.m = job.b1 * ps.m + (1.0 - job.b1) * gr;
+      ps.v = job.b2 * ps.v + (1.0 - job.b2) * gr * gr;
+      let step = (lr * (ps.m / c1)) / (sqrt(ps.v / c2) + job.eps);
+      ps.x = ps.x - step * ps.step;
     }
-    if (stop != 0u) { continue; }
+    pstate[po + i] = ps;
+  }
+  if (stop != 0u) { return; }
+  storageBarrier();
 
-    // normalizeRaw: unit quaternion / normal blocks, then rawToNatural
+  // mirror ties: x -> (x + s x_partner + offset) / 2 (offset in PState.pad1), into pad0
+  for (var i = lid; i < P; i += WG) {
+    let info = pinfo[po + i];
+    var x = pstate[po + i].x;
+    if (((info >> 9u) & 1u) != 0u) {
+      let sg = select(1.0, -1.0, ((info >> 10u) & 1u) != 0u);
+      x = 0.5 * (x + sg * pstate[po + (info >> 11u)].x + pstate[po + i].pad1);
+    }
+    pstate[po + i].pad0 = x;
+  }
+  storageBarrier();
+
+  // normalizeRaw: unit quaternion / normal blocks, then rawToNatural
+  for (var i = lid; i < P; i += WG) {
+    let info = pinfo[po + i];
+    let kind = info & 3u;
+    if (((info >> 5u) & 7u) != 0u) { continue; } // not a group leader
+    var size = 1u;
+    if (kind >= 2u) { size = (info >> 2u) & 7u; }
+    var xs = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    for (var k = 0u; k < size; k++) { xs[k] = pstate[po + i + k].pad0; }
     if (kind >= 2u) {
       var l = 0.0;
       for (var k = 0u; k < size; k++) { l += xs[k] * xs[k]; }

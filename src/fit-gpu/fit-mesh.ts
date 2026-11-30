@@ -106,7 +106,7 @@ async function runBatchGpu(refiner: GpuRefiner, reg: SampleRegistry, req: BatchR
     const o = flat[k].job.opts;
     return {
       param: items[k].param, raw, samples: items[k].samples, outer: items[k].outer,
-      options: { iterations: o.iterations, lr: o.lr, lengthScale: o.lengthScale, patience: o.patience, tolerance: o.tolerance, asymmetry: o.asymmetry, mask: o.mask },
+      options: { iterations: o.iterations, lr: o.lr, lengthScale: o.lengthScale, patience: o.patience, tolerance: o.tolerance, asymmetry: o.asymmetry, mask: o.mask, ties: o.ties },
     };
   };
   const ats = [...new Set(req.filter((g) => g.reject).map((g) => g.reject!.at))];
@@ -141,6 +141,7 @@ async function runBatchGpu(refiner: GpuRefiner, reg: SampleRegistry, req: BatchR
       for (let r = 0; r < rs[k]; r++) {
         const x = Float64Array.from(res[k].raw);
         for (let i = 0; i < x.length; i++) if (!f.job.opts.mask || f.job.opts.mask[i]) x[i] += gauss(rng) * jitter * stepScale[i];
+        // (ties: the refiner projects the jittered start)
         extra.push({ k, job: toGpu(k, x) });
       }
     });

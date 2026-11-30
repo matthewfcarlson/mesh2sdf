@@ -55,6 +55,7 @@ import { downsampleField } from './downsample';
 import { makeObjective, refine, type RefineResult } from './optimize';
 import { attachNormals, normalErrorOnField, type NormalErrorStats, type NormalTermOptions } from './normal-loss';
 import { ALL_GENERATORS, proposeFromPeaks, proposeFromRegions, type ProposalGenerator } from './proposals';
+import { mirrorTies, tiedLinkPartners, type ParamTies } from './mirror-ties';
 import { detectSymmetry, fitFrozenMirrored, mirroredSamples, mirrorNode, offsetFromPlane, withReflections, type MirrorPlane } from './symmetry';
 import { GRID_FAR_WEIGHT, gridPoints, HYBRID_VOLUME_WEIGHT, normalizeSampling, referenceNormals, selectSamples, voxelCenter, voxelSizeOf, type ReferenceField, type SampleMode, type SampleOptions, type SampleSet } from './samples';
 import type { Mesh } from '../mesh/types';
@@ -319,6 +320,15 @@ export interface FitOptions {
    * symmetric. Default false.
    */
   mirrorPairsOnly?: boolean;
+  /**
+   * With a mirror plane: tie mirrored link pairs (and on-plane links to
+   * themselves) exactly in every all-parameter and local refine, so one set
+   * of parameters is optimised and the partner is its reflection
+   * (mirror-ties.ts). Pairs are detected from the current values (within
+   * 1.5 voxels) and snapped at the start of each refine. 'pairs': only
+   * mirrored pairs (on-plane links refine freely). Default false.
+   */
+  tieMirror?: boolean | 'pairs';
   /** History reported for `initialTree` */
   initialHistory?: FitStep[];
   /**
@@ -416,6 +426,12 @@ export const CLEAN_MIN_BUDGET = 16;
 export const CLEAN_MAX_BUDGET = 48;
 /** Clean recipe (RESEARCH.md 2026-11-29 "clean fits"): organic kinds, ellipsoid init, roughness / size / symmetry priors. */
 export const CLEAN_KINDS: PrimitiveKind[] = ['sphere', 'ellipsoid', 'capsule'];
+/**
+ * From this budget the clean recipe ties on-plane links too (tieMirror true);
+ * below it only mirrored pairs ('pairs'): at 16 the fully tied fit lost an
+ * ear on one seed (RESEARCH.md 2026-11-29 tied mirror pairs).
+ */
+export const CLEAN_TIE_ALL_BUDGET = 24;
 /** Most primitives of the clean recipe's ellipsoid init (more k-means clusters fragment thin parts) */
 export const CLEAN_INIT_MAX = 18;
 
@@ -424,7 +440,8 @@ export const CLEAN_INIT_MAX = 18;
  * with CLEAN_MIN_BUDGET <= maxPrimitives <= CLEAN_MAX_BUDGET: primitives
  * CLEAN_KINDS, init 'ellipsoids' with min(18, round(0.75 maxPrimitives))
  * primitives, smooth-only extension (extendSmooth 1, smoothUnion [1.5, 3]),
- * replacePasses 0, roughnessWeight 0.3, minPrimitiveSize 2, mirrorPairsOnly.
+ * replacePasses 0, roughnessWeight 0.3, minPrimitiveSize 2, mirrorPairsOnly, and
+ * tieMirror (true from CLEAN_TIE_ALL_BUDGET, 'pairs' below it).
  * Each option only when the caller left it undefined. Other budgets (and
  * clean: false) return the same options object.
  */
@@ -442,6 +459,7 @@ export function resolveCleanDefaults(options: FitOptions): FitOptions {
     roughnessWeight: options.roughnessWeight ?? 0.3,
     minPrimitiveSize: options.minPrimitiveSize ?? 2,
     mirrorPairsOnly: options.mirrorPairsOnly ?? true,
+    tieMirror: options.tieMirror ?? (n >= CLEAN_TIE_ALL_BUDGET ? true : 'pairs'),
   };
 }
 
@@ -882,12 +900,29 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   /** Job options of an all-parameter refine (`iterations` refineIterations). */
   const fullJobOpts = (extra: Partial<JobOptions> = {}): JobOptions =>
     ({ iterations: refineIters, lr, lengthScale: extent, patience: 30, tolerance: 1e-4, ...extra });
+  // Mirror plane for paired proposals in the extension and for tied refines.
+  const mirror: MirrorPlane | null = resolveMirror(field, options.symmetry ?? 'auto');
+  const tieOn = !!mirror && !!options.tieMirror;
+  /** Mirror ties of a refine start (null when off or nothing pairs up). */
+  const tiesOf = (start: SdfNode | { param: RefineResult['param']; raw: ArrayLike<number> }): ParamTies | null => {
+    if (!tieOn) return null;
+    const { param, raw } = 'type' in start ? parameterize(start) : start;
+    return mirrorTies(param, raw, mirror!, { tol: 1.5 * vs, selfs: options.tieMirror !== 'pairs' });
+  };
+  /** Mirror partner link of each link of a chain under the ties (null when off). */
+  const linkPartners = (links: Link[]): Int32Array | null => {
+    if (!tieOn) return null;
+    const t = tiesOf(linksToTree(links));
+    return t ? tiedLinkPartners(t, links.length) : null;
+  };
   /** An all-parameter refine job (CPU: refine(start, set, {...common, ...cpuExtra})). */
   const fullJob = (
     start: SdfNode | { param: RefineResult['param']; raw: Float64Array }, set: SampleSet, extra: Partial<JobOptions> & { normalTerm?: NormalTermOptions } = {}
   ): FitJob => {
     const tree = 'type' in start ? start : decode(start.param, start.raw);
-    const { normalTerm: nt, ...jobExtra } = extra;
+    const { normalTerm: nt, ...jobExtra0 } = extra;
+    const ties = jobExtra0.ties !== undefined ? jobExtra0.ties : tiesOf(start);
+    const jobExtra = ties ? { ...jobExtra0, ties } : jobExtra0;
     return {
       kind: 'full', tree, start: 'type' in start ? undefined : start, samples: set, opts: fullJobOpts(jobExtra),
       cpu: () => {
@@ -1172,8 +1207,6 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     return best;
   }
 
-  // Mirror plane for paired proposals in the extension.
-  const mirror: MirrorPlane | null = resolveMirror(field, options.symmetry ?? 'auto');
   // Large-budget mode (ScaleOptions)
   const scaleOn = options.scale === undefined ? maxPrims > SCALE_AUTO_BUDGET : options.scale !== false;
   const so: ScaleOptions = typeof options.scale === 'object' ? options.scale : {};
@@ -1214,6 +1247,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     const width = Math.max(1, options.extendWidth ?? 3);
     const curSph = links.map((l) => nodeSphere(l.node));
     const model = Float64Array.from(makeEvaluator(cur.param, samples).forward(cur.raw));
+    const curPartners = linkPartners(links);
     const minGap = (a: Sphere[], b: Sphere) => Math.min(...a.map((x) => sphereGap(x, b)));
     // Regions: separated groups of candidates (the best fit first, then alternatives that overlap it).
     interface Region { fits: ScaleFit[]; sph: Sphere[]; neigh: number[] }
@@ -1231,8 +1265,10 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       if (regions.length >= sc.batch || used + f.nodes.length > room) continue;
       // nearest existing links not claimed by an earlier region
       const claimed = new Set(regions.flatMap((r) => r.neigh));
-      const neigh = links.map((_, i) => i).filter((i) => !claimed.has(i))
+      const near0 = links.map((_, i) => i).filter((i) => !claimed.has(i))
         .sort((a, b) => minGap(sph, curSph[a]) - minGap(sph, curSph[b])).slice(0, sc.neighbours);
+      // tied refines: a neighbour's mirror partner moves with it, so it is a neighbour too
+      const neigh = curPartners ? [...new Set(near0.flatMap((i) => (curPartners[i] >= 0 && !claimed.has(curPartners[i]) ? [i, curPartners[i]] : [i])))] : near0;
       regions.push({ fits: [f], sph, neigh });
       used += f.nodes.length;
     }
@@ -1355,7 +1391,9 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       const jobs: FitJob[] = [];
       const meta: RemovalCost[] = [];
       for (const c of top) {
-        const neigh = removalNeighbours(links, c.removal, sc.neighbours);
+        const neigh0 = removalNeighbours(links, c.removal, sc.neighbours);
+        const rp = linkPartners(c.removal.links);
+        const neigh = rp ? [...new Set(neigh0.flatMap((i) => (rp[i] >= 0 ? [i, rp[i]] : [i])))] : neigh0;
         const sph = [...c.removal.removed.map((i) => nodeSphere(links[i].node)), ...neigh.map((i) => nodeSphere(c.removal.links[i].node))];
         const idx = pointsNear(samples, model, sph, sc.margin);
         if (!idx.length || !neigh.length) continue;

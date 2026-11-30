@@ -6,6 +6,7 @@ import { decode, normalizeRaw, parameterize, type Parameterization } from './par
 import { compileProgram, finiteDifferenceGrad, type LossAsymmetry } from './program';
 import { makeRng, type SampleSet } from './samples';
 import { NormalObjective, type NormalTermOptions } from './normal-loss';
+import { expandTieMask, projectTieGrad, projectTies, type ParamTies } from './mirror-ties';
 
 export interface AdamOptions {
   iterations?: number;
@@ -27,6 +28,12 @@ export interface AdamOptions {
   project?: (x: Float64Array) => void;
   /** Stop early when this returns true (iteration, loss at that iteration) */
   abort?: (iteration: number, loss: number) => boolean;
+  /**
+   * Mirror ties (mirror-ties.ts): the start, every gradient and every step
+   * are projected onto the tied (mirror-symmetric) parameters, before
+   * `project`; a masked-in parameter makes its partner trainable too.
+   */
+  ties?: ParamTies | null;
 }
 
 export interface AdamResult {
@@ -49,11 +56,15 @@ export function adam(
   const patience = options.patience ?? Infinity, tol = options.tolerance ?? 1e-4;
   const n = x0.length;
   const x = Float64Array.from(x0);
+  const ties = options.ties ?? null;
+  const mask = ties && options.mask ? expandTieMask(ties, options.mask) : options.mask;
+  if (ties) { projectTies(ties, x); options.project?.(x); }
   const g = new Float64Array(n), m = new Float64Array(n), v = new Float64Array(n);
   let best = Infinity, bestX = Float64Array.from(x), sinceBest = 0, it = 0;
   const history: number[] = [];
   for (; it < iters; it++) {
     const L = f(x, g);
+    if (ties) projectTieGrad(ties, g);
     history.push(L);
     if (L < best * (1 - tol)) sinceBest = 0;
     else sinceBest++;
@@ -65,12 +76,13 @@ export function adam(
     const lr = lrEnd + 0.5 * (lr0 - lrEnd) * (1 + Math.cos((Math.PI * it) / iters));
     const c1 = 1 - b1 ** (it + 1), c2 = 1 - b2 ** (it + 1);
     for (let i = 0; i < n; i++) {
-      if (options.mask && !options.mask[i]) continue;
+      if (mask && !mask[i]) continue;
       m[i] = b1 * m[i] + (1 - b1) * g[i];
       v[i] = b2 * v[i] + (1 - b2) * g[i] * g[i];
       const step = (lr * (m[i] / c1)) / (Math.sqrt(v[i] / c2) + eps);
       x[i] -= step * (options.stepScale ? options.stepScale[i] : 1);
     }
+    if (ties) projectTies(ties, x);
     options.project?.(x);
   }
   const Lf = f(x, g);

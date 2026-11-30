@@ -20,6 +20,7 @@ import { compileProgram, type CompiledProgram, type LossAsymmetry } from '../fit
 import { decode, normalizeRaw, parameterize, type Parameterization } from '../fit/params';
 import { stepScaleFor, type RefineOptions, type RefineResult } from '../fit/optimize';
 import { makeRng, type SampleSet } from '../fit/samples';
+import { projectTies, type ParamTies } from '../fit/mirror-ties';
 import type { SdfNode } from '../rpn/tree';
 import {
   ADAM_SMALL_MAX_PARAMS, CHAIN_MAX_LINKS, CHAIN_MIN_LINKS, FLT_BIG, GPU_WG, INSTRUCTION_WORDS, JOB_WORDS, JSTATE_WORDS, OUTER_MODE, PSTATE_WORDS,
@@ -51,6 +52,8 @@ export interface GpuJobOptions {
   mask?: ArrayLike<boolean>;
   lengthScale?: number;
   asymmetry?: LossAsymmetry;
+  /** Mirror ties (src/fit/mirror-ties.ts): start, gradients and steps projected onto the tied parameters */
+  ties?: ParamTies | null;
 }
 
 /**
@@ -270,11 +273,15 @@ export class GpuRefiner {
       if (!set) throw new Error(`GpuRefiner: job ${k} refers to missing sample set ${job.samples}`);
       const raw = Float64Array.from(job.raw);
       if (raw.length !== prog.param.size) throw new Error(`GpuRefiner: job ${k} raw length ${raw.length} != ${prog.param.size}`);
-      if (normalize) normalizeRaw(prog.param, raw);
+      const ties = job.options?.ties ?? null;
+      if (normalize) {
+        if (ties) projectTies(ties, raw);
+        normalizeRaw(prog.param, raw);
+      }
       const ch = chains[k];
       code.set(ch ? packChainProgram(ch, codeOff) : packInstructions(prog), codeOff * INSTRUCTION_WORDS);
-      pstate.set(packParamState(prog.param, raw, stepScaleFor(prog.param, o.lengthScale)), pOff * PSTATE_WORDS);
-      pinfo.set(packParamInfo(prog.param, o.mask), pOff);
+      pstate.set(packParamState(prog.param, raw, stepScaleFor(prog.param, o.lengthScale), ties), pOff * PSTATE_WORDS);
+      pinfo.set(packParamInfo(prog.param, o.mask, ties), pOff);
       const wgCount = Math.max(1, Math.ceil(set.count / (GPU_WG * spt)));
       maxWg = Math.max(maxWg, wgCount);
       const settings: JobSettings = {

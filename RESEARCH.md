@@ -1811,3 +1811,78 @@ subdivided box > 3x the area-only ratio; residual feature and density follow
 a shifted sphere's error; importanceBias 1 keeps the per-point weight; a fit
 with curvature + residual redraws runs and emits `resample`). `npm test` and
 `npm run typecheck` pass. Unverified: the browser app (no UI control added).
+
+## 2026-11-29: tied mirror pairs in the refines (status)
+
+User complaint: small features (eye sockets, brow pieces) come out
+one-sided because only the extension's pair fits were tied; every refine
+after that moved the two halves independently on the (slightly asymmetric)
+samples. **Result: `FitOptions.tieMirror` ties mirrored links exactly in
+every all-parameter and local refine (CPU and GPU); it is now on in the clean
+recipe (all links from 24 primitives, pairs only at 16-23).** Fits are
+exactly symmetric per link and Chamfer is equal or better at 16-48.
+
+**How** (`src/fit/mirror-ties.ts`): the mirror plane maps the parameter
+vector to another one by an affine involution M x = S x + o (pair blocks
+swapped; translation t_a -> 2c - t_a; quaternion q -> s e_a q e_k, a signed
+permutation, with k any local axis the primitive is symmetric under; sizes
+and the pair's blend widths copied; on-plane links map to themselves). S is
+symmetric, so P = (I + M) / 2 is the orthogonal projection onto the
+symmetric parameters. The start, every gradient (g -> (g + S g) / 2) and
+every Adam step are projected; per-coordinate Adam then is exactly Adam on
+the shared parameters (tied coordinates have equal |g|, so equal moments).
+Pairs are detected from the current values (same op and structure,
+translation within 1.5 voxels of the reflection, size log-ratio < 0.4,
+|<q', q>| >= 0.95), so the projection of the start snaps nearly mirrored
+pairs. Local refines (scale mode, prune) add each neighbour's partner to the
+free set and its region to the sample subset; masks are expanded to
+partners. GPU: info-word bits 9-31 hold the tie (flag, sign, partner) and
+PState word 7 the offset; `fit-adam.wgsl` and `fit-adam-large.wgsl` project
+the gradient and the step (the large kernel now runs in phases with storage
+barriers). Note: a smooth chain is only nearly symmetric off the surface even
+with exactly mirrored links (the polynomial blends are not associative).
+
+**Comparison** (suzanne, `scripts/fit-smooth-look.ts --variants t0,t1[,t2]
+--seeds 1,2,3 --ref`, clean recipe otherwise, GPU under Node + Dawn, 48^3,
+hybrid samples; vox32; mean of 3 seeds; t0 = untied (before), t1 = all
+links tied, t2 = pairs only; sheets `build/ties/suzanne-b<budget>[p]/`):
+
+| budget | variant | prims | time s | Chamfer | Haus | P | R | normal p90 | rough | comps | asym |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 16 | t0 | 16.0 | 2.7 | 0.182±0.005 | 1.60 | 0.165 | 0.200 | 50.4 | 0.107 | 1.0 | 0.074 |
+| 16 | t1 | 16.0 | 1.8 | 0.185±0.004 | 1.55 | 0.167 | 0.205 | 53.2 | 0.120 | 2.3 | 0.009 |
+| 16 | t2 | 15.7 | 1.9 | 0.179±0.003 | 1.64 | 0.162 | 0.196 | 49.6 | 0.112 | 1.0 | 0.042 |
+| 24 | t0 | 24.0 | 5.4 | 0.167±0.002 | 1.60 | 0.152 | 0.182 | 49.2 | 0.114 | 1.0 | 0.069 |
+| 24 | t1 | 22.3 | 3.0 | 0.161±0.008 | 1.47 | 0.146 | 0.175 | 48.6 | 0.116 | 1.0 | 0.000 |
+| 24 | t2 | 23.7 | 2.6 | 0.166±0.005 | 1.55 | 0.151 | 0.181 | 49.8 | 0.115 | 1.0 | 0.020 |
+| 48 | t0 | 37.3 | 9.8 | 0.151±0.010 | 1.41 | 0.140 | 0.162 | 48.5 | 0.141 | 1.0 | 0.088 |
+| 48 | t1 | 34.0 | 7.0 | 0.141±0.007 | 1.09 | 0.129 | 0.152 | 47.0 | 0.132 | 1.0 | 0.000 |
+| 48 | t2 | 37.7 | 6.5 | 0.143±0.005 | 1.07 | 0.134 | 0.153 | 47.4 | 0.140 | 1.0 | 0.022 |
+
+**Reading.**
+- 24 and 48: full ties win on every measure that matters: Chamfer -4 / -7 %,
+  Hausdorff -8 / -23 %, roughness equal / lower, asymmetry 0, and ~1.4-1.8x
+  faster (fewer, more decisive accepts). The stills are visibly symmetric
+  (both brows, both cheeks, ears equal); at 48 the brow becomes two
+  symmetric horn-like capsules instead of one-sided blobs.
+- 16: full ties lost an ear on seed 1 (each ear split into two floating
+  ellipsoids: 5 components). Untied, the init's on-plane ellipsoids drift
+  sideways (one moved 0.43 off the plane) and patch features; tied to the
+  plane they cannot, and the fit compensated badly. Pairs only (t2) avoids
+  it and is the best variant at 16 (Chamfer -2 %, 1 component).
+- The asymmetry measure is 0 with full ties and 0.02-0.04 with pairs only
+  (vs 0.07-0.09 untied).
+
+**Decision.** Clean recipe default: `tieMirror: true` for 24..48,
+`'pairs'` for 16..23 (`CLEAN_TIE_ALL_BUDGET`). Not on for budgets > 48
+(large-budget path, not measured here) or < 16 (fit-baseline fingerprint
+unchanged by construction: ties are only built when the option is set).
+Checks: `tests/fit-mirror-ties.test.ts` (quaternion map involutive and equal
+to mirrorNode; pair / on-plane detection, projection exact and idempotent;
+refine keeps pairs mirrored on asymmetric samples while the untied refine
+drifts; the projected gradient equals central differences along tied
+directions; mask expansion; a tied fit is exactly symmetric per link; the
+defaults), `tests/gpu/mirror-ties.gpu.test.ts` (Dawn: tied Adam matches the
+CPU step for step in the small kernel, and keeps ties in the large kernel
+with 60 pairs / > 1024 parameters); `npm test`, `npm run test:gpu`,
+`npm run typecheck` pass. Unverified: the browser app.

@@ -73,3 +73,15 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### Not tried
 - Fixed-scale (Hessian) curvature, feature emphasis only in the proposals (not the loss), larger clamps, redraw only the search subset.
+
+## 2026-11-29 (night): tied mirror pairs
+
+### What worked
+- Exact mirror ties (one parameter set per pair, partner by reflection, as a projection inside Adam on CPU and GPU) made suzanne fits at 24 and 48 symmetric and better on Chamfer (-4 / -7 %) and Hausdorff, and faster.
+
+### What did not
+- Tying the on-plane primitives to the plane as well broke a budget-16 fit (seed 1): the ears split into floating ellipsoids. Untied, the init's "on-plane" ellipsoids had been drifting sideways to patch features; forced onto the plane they could not. Pairs-only ties at 16-23 avoid it. One seed, so the 16 / 24 split is a judgement call on thin data.
+- First version of the tests asserted that the whole smooth chain is exactly symmetric; it is not (polynomial smooth unions are not associative), only the links are. Test fixed to check per link.
+
+### What the user would still dislike
+- At 48 the brow comes out as two symmetric horn-like capsules: symmetric now, but still not a clean brow. Eyes and snout are still soft blobs (task 2 looks at sharper kinds).

@@ -21,6 +21,7 @@ import type { LossAsymmetry } from './program';
 import type { Parameterization } from './params';
 import type { RefineResult } from './optimize';
 import type { SampleSet } from './samples';
+import type { ParamTies } from './mirror-ties';
 
 /**
  * Frozen rest of the model around a 'frozen' job's program, per sample
@@ -45,6 +46,8 @@ export interface JobOptions {
   seed?: number;
   /** 'full' jobs: only parameters with mask[i] true are updated */
   mask?: ArrayLike<boolean>;
+  /** 'full' jobs: mirror ties (mirror-ties.ts), parameters kept exactly mirror-symmetric */
+  ties?: ParamTies | null;
 }
 
 export interface JobResult {

@@ -8,7 +8,7 @@
  * Variants: a current defaults; old = { clean: false } (defaults before the clean recipe); b..f smooth-look
  * kind / blend sets; p / q prune on / off; c1 / c2 / cr1 / r1 / c1b / cr1b shell importance sampling (curvature /
  * residual / biased, defaults otherwise); s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
- * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48).
+ * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 mirror ties off / on.
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
@@ -80,6 +80,10 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   g2: { ...INIT18, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true, smoothUnion: [3, 6], extendSmooth: 2 },
   s5: { ...ORG, roughnessWeight: 0.1, minPrimitiveSize: 2 },
   s4: { primitives: SOFT, extendSmooth: 1, smoothUnion: [1.5, 3], conservativeWeight: 20 },
+  // exactly tied mirrored pairs in every refine (RESEARCH.md 2026-11-29 tied mirror pairs)
+  t0: { tieMirror: false },
+  t1: { tieMirror: true },
+  t2: { tieMirror: 'pairs' },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
