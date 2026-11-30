@@ -10,24 +10,31 @@
  *   ellipsoid  from every box proposal: radii = the box half extents (the
  *              inscribed ellipsoid; candidate fits grow it)
  *   capsule    from every cylinder proposal: same radius and total length
+ *   roundCone  from every cylinder proposal: a capsule of the same length
+ *              tapered to CONE_TAPER of the radius at its +Y end (the
+ *              refine picks the taper and its direction)
+ *   roundCylinder from every cylinder proposal: same outer radius and half
+ *              height, edges rounded by ROUND_FRACTION of the smaller
  * so a kind list with extra kinds gets each such proposal in its original
  * form (if that kind is enabled too) followed by its variants. Without extra
  * kinds the proposals are passed through unchanged (bit-identical fits).
  */
 
-import { capsule, ellipsoid, roundBox, type SdfNode } from '../rpn/tree';
+import { capsule, ellipsoid, roundBox, roundCone, roundCylinder, type SdfNode } from '../rpn/tree';
 
-export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid';
+export type PrimitiveKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid' | 'roundCone' | 'roundCylinder';
 
 /** Default kinds of FitOptions.primitives. */
 export const DEFAULT_KINDS: PrimitiveKind[] = ['sphere', 'box', 'cylinder', 'torus', 'plane'];
 /** Kinds seeded from other kinds' proposals. */
-export const EXTRA_KINDS: PrimitiveKind[] = ['roundBox', 'capsule', 'ellipsoid'];
+export const EXTRA_KINDS: PrimitiveKind[] = ['roundBox', 'capsule', 'ellipsoid', 'roundCone', 'roundCylinder'];
 /** Kinds the residual-peak proposer handles (besides the extra kinds derived from them). */
 export const PEAK_KINDS: PrimitiveKind[] = ['sphere', 'box', 'cylinder', ...EXTRA_KINDS];
 
 /** Rounding radius of a seeded roundBox, as a fraction of the box's smallest half extent. */
 export const ROUND_FRACTION = 0.25;
+/** End radius ratio of a seeded roundCone. */
+export const CONE_TAPER = 0.6;
 
 export const hasExtraKinds = (kinds: readonly string[]): boolean => kinds.some((k) => (EXTRA_KINDS as string[]).includes(k));
 
@@ -35,7 +42,7 @@ export const hasExtraKinds = (kinds: readonly string[]): boolean => kinds.some((
 export function generatorKinds<K extends string>(kinds: readonly K[]): K[] {
   const out = new Set<string>(kinds);
   if (out.has('roundBox') || out.has('ellipsoid')) out.add('box');
-  if (out.has('capsule')) out.add('cylinder');
+  if (out.has('capsule') || out.has('roundCone') || out.has('roundCylinder')) out.add('cylinder');
   return [...out] as K[];
 }
 
@@ -63,6 +70,12 @@ function variants(node: SdfNode, kinds: Set<string>): { prefix: string; node: Sd
   });
   add('ellipsoid', (l) => (l.type === 'box' ? ellipsoid(l.h[0], l.h[1], l.h[2]) : null));
   add('capsule', (l) => (l.type === 'cylinder' ? capsule(l.r, Math.max(l.halfHeight - l.r, 0.25 * l.r)) : null));
+  add('roundCone', (l) => (l.type === 'cylinder' ? roundCone(l.r, CONE_TAPER * l.r, Math.max(l.halfHeight - l.r, 0.25 * l.r)) : null));
+  add('roundCylinder', (l) => {
+    if (l.type !== 'cylinder') return null;
+    const rr = ROUND_FRACTION * Math.min(l.r, l.halfHeight);
+    return roundCylinder(l.r - rr, l.halfHeight - rr, rr);
+  });
   return out;
 }
 

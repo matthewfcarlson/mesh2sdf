@@ -23,6 +23,10 @@
  *                                          to >= -min(r) inside; exact zero set, <= the true
  *                                          distance outside, not 1-Lipschitz, so the culling
  *                                          bounds treat it as unbounded)
+ *     ROUND_CONE    r1, r2, halfHeight    (tapered capsule on Y: sphere r1 at y = -halfHeight, r2 at
+ *                                          +halfHeight and their hull; exact)
+ *     ROUND_CYLINDER r, halfHeight, rr    (cylinder(p, r, halfHeight) - rr: a rounded disc; outer radius
+ *                                          r + rr, outer half height halfHeight + rr; exact)
  *     UNION/INTERSECT/SUBTRACT            (pop b, pop a, push combined; SUBTRACT = a minus b)
  *     SMOOTH_UNION  k                     (polynomial smooth min, blend width k)
  *     SMOOTH_SUBTRACT k                   (a minus b with the same polynomial blend: -smin(-a, b, k))
@@ -70,6 +74,8 @@ export const Op = {
   ROUND_BOX: 0x06,
   CAPSULE: 0x07,
   ELLIPSOID: 0x08,
+  ROUND_CONE: 0x09,
+  ROUND_CYLINDER: 0x0a,
   UNION: 0x10,
   INTERSECT: 0x11,
   SUBTRACT: 0x12,
@@ -82,6 +88,6 @@ export const Op = {
 } as const;
 
 /** Last primitive (leaf) opcode: leaves are SPHERE..LAST_LEAF_OP. */
-export const LAST_LEAF_OP = 0x08;
+export const LAST_LEAF_OP = 0x0a;
 
 export type OpCode = (typeof Op)[keyof typeof Op];

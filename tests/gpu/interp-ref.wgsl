@@ -70,6 +70,8 @@ const OP_PLANE: u32 = 5u;
 const OP_ROUND_BOX: u32 = 6u;
 const OP_CAPSULE: u32 = 7u;
 const OP_ELLIPSOID: u32 = 8u;
+const OP_ROUND_CONE: u32 = 9u;
+const OP_ROUND_CYLINDER: u32 = 10u;
 const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
@@ -79,6 +81,20 @@ const OP_TRANSLATE: u32 = 0x20u;
 const OP_ROTATE: u32 = 0x21u;
 const OP_SCALE: u32 = 0x22u;
 const OP_POP_XFORM: u32 = 0x2fu;
+
+// Round cone on Y (src/rpn/math.ts primRoundCone): spheres r1 at y = -hh, r2 at +hh and their hull.
+fn round_cone_d(p: vec3f, r1: f32, r2: f32, hh: f32) -> f32 {
+    let h = 2.0 * hh;
+    let x = length(p.xz);
+    let y = p.y + hh;
+    let b = (r1 - r2) / h;
+    if (!(abs(b) < 1.0)) { return min(length(vec2f(x, y)) - r1, length(vec2f(x, y - h)) - r2); }
+    let a = sqrt(1.0 - b * b);
+    let k = a * y - b * x;
+    if (k < 0.0) { return length(vec2f(x, y)) - r1; }
+    if (k > a * h) { return length(vec2f(x, y - h)) - r2; }
+    return a * x + b * y - r1;
+}
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     if (!(k > 0.0)) { return min(a, b); }
@@ -133,6 +149,11 @@ fn prim_dist(op: u32, p: vec3f, r0: vec4f, r1: vec4f) -> f32 {
         let m = -min(r.x, min(r.y, r.z));
         if (!(k1 > 0.0)) { return m; }
         return max(k0 * (k0 - 1.0) / k1, m);
+    } else if (op == OP_ROUND_CONE) {
+        return round_cone_d(p, r0.y, r0.z, r0.w);
+    } else if (op == OP_ROUND_CYLINDER) {
+        let d = vec2f(length(p.xz) - r0.y, abs(p.y) - r0.z);
+        return min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0))) - r0.w;
     }
     return dot(p, vec3f(r0.y, r0.z, r0.w)) - r1.x;
 }
@@ -152,7 +173,7 @@ fn sdf_d(p_world: vec3f) -> f32 {
         let r0 = program[2u * i];
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
-        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
+        if (op >= OP_SPHERE && op <= OP_ROUND_CYLINDER) {
             if (vsp >= MAX_DEPTH) { return nan_f32(); }
             var gs = 1.0;
             if (leaf == u.grow_prim) { gs = max(u.grow_amount, 1e-3); }
@@ -219,7 +240,7 @@ fn sdf(p_world: vec3f) -> Sample {
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
 
-        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
+        if (op >= OP_SPHERE && op <= OP_ROUND_CYLINDER) {
             if (vsp >= MAX_DEPTH) { bad = true; break; }
             // Grow-in animation: scale this primitive about its local origin.
             var gs = 1.0;

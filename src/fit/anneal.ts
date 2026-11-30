@@ -23,7 +23,7 @@
 
 import { encodeRPN } from '../rpn/encode';
 import {
-  box, capsule, cylinder, ellipsoid, rotate, roundBox, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
+  box, capsule, cylinder, ellipsoid, rotate, roundBox, roundCone, roundCylinder, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
 import { decode, nodeLayout, parameterize, children } from './params';
 import { refine, stepScaleFor, type RefineResult } from './optimize';
@@ -199,6 +199,8 @@ function primSize(p: SdfNode): number {
     case 'roundBox': return (p.h[0] + p.h[1] + p.h[2]) / 3 + p.r;
     case 'capsule': return (p.r + p.halfHeight + p.r) / 2;
     case 'ellipsoid': return (p.r[0] + p.r[1] + p.r[2]) / 3;
+    case 'roundCone': return (p.r1 + p.r2 + 2 * p.halfHeight) / 3;
+    case 'roundCylinder': return (p.r + p.halfHeight) / 2 + p.rr;
     default: return 0;
   }
 }
@@ -211,6 +213,9 @@ function primOfKind(kind: string, s: number, like?: SdfNode): SdfNode {
     case 'roundBox': return like?.type === 'box' ? roundBox(0.75 * like.h[0], 0.75 * like.h[1], 0.75 * like.h[2], 0.25 * Math.min(...like.h)) : roundBox(0.75 * s, 0.75 * s, 0.75 * s, 0.25 * s);
     case 'capsule': return like?.type === 'cylinder' ? capsule(like.r, Math.max(like.halfHeight - like.r, 0.25 * like.r)) : capsule(0.5 * s, 0.5 * s);
     case 'ellipsoid': return like?.type === 'box' ? ellipsoid(...like.h) : ellipsoid(s, s, s);
+    case 'roundCone': return like?.type === 'cylinder' ? roundCone(like.r, 0.6 * like.r, Math.max(like.halfHeight - like.r, 0.25 * like.r)) : roundCone(0.5 * s, 0.3 * s, 0.5 * s);
+    case 'roundCylinder': return like?.type === 'cylinder'
+      ? roundCylinder(0.75 * like.r, Math.max(like.halfHeight - 0.25 * like.r, 0.1 * like.r), 0.25 * like.r) : roundCylinder(0.75 * s, 0.2 * s, 0.25 * s);
     default: return torus(0.7 * s, 0.3 * s);
   }
 }
@@ -306,6 +311,8 @@ export function proposeMove(links: Link[], move: AnnealMove, ctx: MoveContext, r
           case 'roundBox': return roundBox(p.h[0] + g, p.h[1] + g, p.h[2] + g, p.r);
           case 'capsule': return capsule(p.r + g / 2, p.halfHeight + g);
           case 'ellipsoid': return ellipsoid(p.r[0] + g, p.r[1] + g, p.r[2] + g);
+          case 'roundCone': return roundCone(p.r1 + g / 2, p.r2 + g / 2, p.halfHeight + g);
+          case 'roundCylinder': return roundCylinder(p.r + g / 2, p.halfHeight + g, p.rr);
           default: return p;
         }
       };
@@ -393,7 +400,9 @@ export function proposeMove(links: Link[], move: AnnealMove, ctx: MoveContext, r
         const shrink = (p: SdfNode): SdfNode => p.type === 'sphere' ? sphere(p.r * 0.7) : p.type === 'box' ? box(p.h[0] * 0.7, p.h[1] * 0.7, p.h[2] * 0.7)
           : p.type === 'cylinder' ? cylinder(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'torus' ? torus(p.major * 0.7, p.minor * 0.7)
             : p.type === 'roundBox' ? roundBox(p.h[0] * 0.7, p.h[1] * 0.7, p.h[2] * 0.7, p.r * 0.7)
-              : p.type === 'capsule' ? capsule(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'ellipsoid' ? ellipsoid(p.r[0] * 0.7, p.r[1] * 0.7, p.r[2] * 0.7) : p;
+              : p.type === 'capsule' ? capsule(p.r * 0.7, p.halfHeight * 0.7) : p.type === 'ellipsoid' ? ellipsoid(p.r[0] * 0.7, p.r[1] * 0.7, p.r[2] * 0.7)
+                : p.type === 'roundCone' ? roundCone(p.r1 * 0.7, p.r2 * 0.7, p.halfHeight * 0.7)
+                  : p.type === 'roundCylinder' ? roundCylinder(p.r * 0.7, p.halfHeight * 0.7, p.rr * 0.7) : p;
         const half = translate(rotate(shrink(tr.prim), ...tr.q), ...t);
         L.splice(i, 1, { ...links[i], node: half }, { op: i === 0 ? 'union' : links[i].op, k: i === 0 ? kDefault : links[i].k, node: mirrorNode(half, m) });
         out = { move, links: L, prefit: [i, i + 1] };

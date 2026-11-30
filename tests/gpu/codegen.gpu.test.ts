@@ -158,6 +158,19 @@ describe.skipIf(!gpu)('compiled shader vs interpreter (random programs)', () => 
     }
   });
 
+  it('roundCone / roundCylinder trees and chains (inline + buffer)', async () => {
+    const r = rng(78);
+    for (const mode of ['inline', 'buffer'] as const) {
+      for (let k = 0; k < 8; k++) {
+        const tree = k % 2 ? randomTree(r, 4, true, true) : randomChain(r, 8 + Math.floor(r() * 56), 1, true, true);
+        const pts = randomPoints(r, N, 1.3);
+        const leaves = encodeRPN(tree).data.filter((_, i) => i % INSTRUCTION_FLOATS === 0).filter((op) => op >= 1 && op <= LAST_LEAF_OP).length;
+        const res = await parity(tree, pts, mode, { highlight: Math.floor(r() * leaves), growPrimitive: Math.floor(r() * leaves), growAmount: 0.3 + 0.7 * r() });
+        expectParity(res);
+      }
+    }
+  });
+
   it('map() matches sdf-eval.wgsl (SdfEvaluator) on a grid', async () => {
     const { device } = gpu!;
     const r = rng(3);

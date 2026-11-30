@@ -25,6 +25,8 @@ const OP_PLANE: u32 = 5u;
 const OP_ROUND_BOX: u32 = 6u;
 const OP_CAPSULE: u32 = 7u;
 const OP_ELLIPSOID: u32 = 8u;
+const OP_ROUND_CONE: u32 = 9u;
+const OP_ROUND_CYLINDER: u32 = 10u;
 const OP_UNION: u32 = 0x10u;
 const OP_INTERSECT: u32 = 0x11u;
 const OP_SUBTRACT: u32 = 0x12u;
@@ -52,6 +54,20 @@ fn ellipsoid_d(p: vec3f, r: vec3f) -> f32 {
 
 fn capsule_d(p: vec3f, r: f32, hh: f32) -> f32 {
     return length(vec3f(p.x, max(abs(p.y) - hh, 0.0), p.z)) - r;
+}
+
+// Round cone on Y (src/rpn/math.ts primRoundCone): spheres r1 at y = -hh, r2 at +hh and their hull.
+fn round_cone_d(p: vec3f, r1: f32, r2: f32, hh: f32) -> f32 {
+    let h = 2.0 * hh;
+    let x = length(p.xz);
+    let y = p.y + hh;
+    let b = (r1 - r2) / h;
+    if (!(abs(b) < 1.0)) { return min(length(vec2f(x, y)) - r1, length(vec2f(x, y - h)) - r2); }
+    let a = sqrt(1.0 - b * b);
+    let k = a * y - b * x;
+    if (k < 0.0) { return length(vec2f(x, y)) - r1; }
+    if (k > a * h) { return length(vec2f(x, y - h)) - r2; }
+    return a * x + b * y - r1;
 }
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
@@ -87,7 +103,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let op = u32(r0.x + 0.5);
         if (op == OP_END) { break; }
 
-        if (op >= OP_SPHERE && op <= OP_ELLIPSOID) {
+        if (op >= OP_SPHERE && op <= OP_ROUND_CYLINDER) {
             if (vsp >= MAX_DEPTH) { bad = true; break; }
             var v = 0.0;
             if (op == OP_SPHERE) {
@@ -107,6 +123,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                 v = capsule_d(p, r0.y, r0.z);
             } else if (op == OP_ELLIPSOID) {
                 v = ellipsoid_d(p, vec3f(r0.y, r0.z, r0.w));
+            } else if (op == OP_ROUND_CONE) {
+                v = round_cone_d(p, r0.y, r0.z, r0.w);
+            } else if (op == OP_ROUND_CYLINDER) {
+                let d = vec2f(length(p.xz) - r0.y, abs(p.y) - r0.z);
+                v = min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0))) - r0.w;
             } else {
                 v = dot(p, vec3f(r0.y, r0.z, r0.w)) - r1.x;
             }

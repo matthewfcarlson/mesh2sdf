@@ -423,6 +423,18 @@ function leafBound(n: SdfNode): { r: number; vol: number } {
     }
     case 'capsule': return { r: n.halfHeight + n.r, vol: 2 * Math.PI * n.r * n.r * n.halfHeight + (4 / 3) * Math.PI * n.r ** 3 };
     case 'ellipsoid': return { r: Math.max(...n.r), vol: (4 / 3) * Math.PI * n.r[0] * n.r[1] * n.r[2] };
+    case 'roundCone': {
+      // frustum between the two spheres plus the spheres (approximate volume)
+      const { r1, r2, halfHeight: hh } = n;
+      return { r: hh + Math.max(r1, r2), vol: (2 * Math.PI * hh * (r1 * r1 + r1 * r2 + r2 * r2)) / 3 + (2 / 3) * Math.PI * (r1 ** 3 + r2 ** 3) };
+    }
+    case 'roundCylinder': {
+      const { r, halfHeight: hh, rr } = n;
+      // core cylinder + side slab + top / bottom discs + rounded rim (Pappus) (exact)
+      const vol = 2 * Math.PI * r * r * hh + 2 * Math.PI * (2 * r * rr + rr * rr) * hh + 2 * Math.PI * r * r * rr
+        + Math.PI * Math.PI * rr * rr * r + (4 / 3) * Math.PI * rr ** 3;
+      return { r: Math.hypot(r, hh) + rr, vol };
+    }
     default: return { r: 0, vol: 0 };
   }
 }
@@ -573,6 +585,8 @@ const leafRow = (n: SdfNode): number[] => {
     case 'roundBox': return [Op.ROUND_BOX, ...n.h, n.r];
     case 'capsule': return [Op.CAPSULE, n.r, n.halfHeight];
     case 'ellipsoid': return [Op.ELLIPSOID, ...n.r];
+    case 'roundCone': return [Op.ROUND_CONE, n.r1, n.r2, n.halfHeight];
+    case 'roundCylinder': return [Op.ROUND_CYLINDER, n.r, n.halfHeight, n.rr];
     default: throw new Error('not a leaf');
   }
 };
@@ -732,6 +746,8 @@ function rowsToTree(rows: number[][]): SdfNode {
       case Op.ROUND_BOX: vals.push({ type: 'roundBox', h: [r[1], r[2], r[3]], r: r[4] }); break;
       case Op.CAPSULE: vals.push({ type: 'capsule', r: r[1], halfHeight: r[2] }); break;
       case Op.ELLIPSOID: vals.push({ type: 'ellipsoid', r: [r[1], r[2], r[3]] }); break;
+      case Op.ROUND_CONE: vals.push({ type: 'roundCone', r1: r[1], r2: r[2], halfHeight: r[3] }); break;
+      case Op.ROUND_CYLINDER: vals.push({ type: 'roundCylinder', r: r[1], halfHeight: r[2], rr: r[3] }); break;
       case Op.UNION: case Op.INTERSECT: case Op.SUBTRACT: {
         const b = vals.pop()!, a = vals.pop()!;
         vals.push({ type: r[0] === Op.UNION ? 'union' : r[0] === Op.INTERSECT ? 'intersect' : 'subtract', a, b });

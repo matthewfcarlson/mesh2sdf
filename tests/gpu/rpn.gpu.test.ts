@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import {
   FieldComparator, SdfEvaluator, computeLoss, encodeRPN, evaluateOnGrid, uploadReferenceTexture,
   sphere, box, cylinder, torus, plane, union, subtract, intersect, smoothUnion, smoothSubtract, translate, rotateAxisAngle, scale,
-  roundBox, capsule, ellipsoid, type SdfNode,
+  roundBox, capsule, ellipsoid, roundCone, roundCylinder, type SdfNode,
 } from '../../src/rpn';
 import { INSTRUCTION_FLOATS } from '../../src/rpn/opcodes';
 import { computeDistanceField, readDistanceFieldData } from '../../src/sdf/distance-field';
@@ -49,6 +49,8 @@ const programs: Record<string, SdfNode> = {
   depth_16_smooth_subtract: smoothChain16(),
   extra_kinds: smoothUnion(subtract(rot(roundBox(0.5, 0.3, 0.4, 0.12), 1, 2, 0, 0.5), translate(capsule(0.15, 0.6), 0.2, 0, 0)),
     scale(translate(rot(ellipsoid(0.5, 0.25, 0.35), 0, 1, 1, 0.7), 0.4, 0.3, 0), 1.2), 0.2),
+  sharp_kinds: smoothUnion(subtract(rot(roundCylinder(0.6, 0.12, 0.08), 1, 2, 0, 0.5), translate(roundCone(0.25, 0.08, 0.5), 0.2, 0, 0)),
+    scale(translate(rot(roundCone(0.08, 0.3, 0.2), 0, 1, 1, 0.7), 0.4, 0.3, 0), 1.2), 0.2),
 };
 const bounds = { min: { x: -1.7, y: -1.5, z: -1.6 }, max: { x: 1.3, y: 1.5, z: 1.4 } };
 
@@ -123,7 +125,7 @@ describe.skipIf(!gpu)('sdf-compare.wgsl vs computeLoss', () => {
 });
 
 describe.skipIf(!gpu)('raymarch.wgsl sdf() parity (probeRaymarchSdf)', () => {
-  it.each(['smooth_subtract_basic', 'nested_transforms', 'mixed_booleans', 'depth_16', 'extra_kinds'])('%s matches sdf-eval and the CPU owner mirror', async (name) => {
+  it.each(['smooth_subtract_basic', 'nested_transforms', 'mixed_booleans', 'depth_16', 'extra_kinds', 'sharp_kinds'])('%s matches sdf-eval and the CPU owner mirror', async (name) => {
     const res = 14;
     const enc = encodeRPN(programs[name]);
     const vs = (bounds.max.x - bounds.min.x) / res;

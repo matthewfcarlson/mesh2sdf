@@ -1886,3 +1886,86 @@ defaults), `tests/gpu/mirror-ties.gpu.test.ts` (Dawn: tied Adam matches the
 CPU step for step in the small kernel, and keeps ties in the large kernel
 with 60 pairs / > 1024 parameters); `npm test`, `npm run test:gpu`,
 `npm run typecheck` pass. Unverified: the browser app.
+
+## 2026-11-29: round cone and rounded cylinder kinds (status)
+
+Question: do sharper primitive kinds help the soft eyes / snout / ear rims?
+**Answer: implemented end to end (opt-in), but in the clean recipe the fitter
+hardly uses them (0-2 of 24 primitives) and the quality suite shows no clear
+win without extra primitives; they stay opt-in.**
+
+**What was added** (free opcodes 0x09 / 0x0a, `LAST_LEAF_OP` 0x0a):
+- `ROUND_CONE` r1, r2, halfHeight (tapered capsule on Y: spheres r1 at
+  y = -hh and r2 at +hh and their hull; iq's sdRoundCone, centred). Exact;
+  when one sphere contains the other (|r1 - r2| >= 2 hh) it is that sphere
+  (min of both), which keeps it continuous. Bounding radius hh + max(r1, r2).
+- `ROUND_CYLINDER` r, halfHeight, rr (cylinder(p, r, hh) - rr: a rounded
+  disc / puck / lens-like plate). Exact; radius hypot(r, hh) + rr.
+- Both exact, so normal culling everywhere (chain links, fit-eval
+  `linkBound`, codegen plan, render cull grid). Wired through tree builders,
+  encoder, `evaluateTree` / `evaluateRPN` / `evaluateLeafOp`, params
+  (all log), `BatchEvaluator` forward + analytic adjoints incl. point
+  gradients (`roundConeGrad`), GPU `fit-eval.wgsl` (forward / backward /
+  bounds), `sdf-eval.wgsl`, `raymarch.wgsl`, `raymarch-grid.wgsl`, the test
+  `interp-ref.wgsl`, codegen WGSL / GLSL (helpers only when present),
+  describe / tree view / fly-in physics / anneal moves, mirror ties (the cone
+  is tied only with x / z local flips: it is not symmetric along its axis).
+- Seeding (`kinds.ts`): every cylinder proposal also yields a roundCone (a
+  capsule of the same length tapered to 0.6 r at +Y; the refine picks the
+  taper and direction) and a roundCylinder (same outer size, edges rounded by
+  0.25 min(r, hh)).
+
+**Checks.** `tests/sharp-kinds.test.ts`: round cone vs swept spheres
+(outside within 2e-5, inside at least as deep), capsule and degenerate cases;
+round cylinder = cylinder - rr; RPN == tree; decode; analytic gradient ==
+central differences (also at 40 random poses incl. scale); ChainEvaluator
+bit-identical on 60-link chains with the new kinds; link spheres are lower
+bounds; codegen plan (culled) and generated WGSL / GLSL (Node interpreter)
+== `evaluateRPN`; cull grid exact; proposal variants; mirror ties for cones;
+a tapered target fitted with a round cone at < half the capsule loss.
+**Dawn parity** (`npm run test:gpu`, all 131 pass): fit-eval forward +
+gradient (`round_cone`, `round_cone_degenerate`, `round_cylinder`,
+`sharp_mixed`), chain mode with the new kinds (hard 64, smooth 96),
+sdf-eval / raymarch probe (`sharp_kinds`), codegen vs interpreter (random
+trees and chains with the new kinds, inline + buffer).
+
+**Comparison** (`scripts/fit-smooth-look.ts --variants a,k1,k2,k3 --seeds
+1,2 --ref`, defaults = clean recipe with mirror ties; k1 + roundCone, k2 +
+roundCylinder, k3 both; GPU under Node + Dawn, 48^3; vox32; sheets
+`build/kinds/<mesh>-b<budget>/`):
+
+| mesh | budget | variant | prims | time s | Chamfer | Haus | P | R | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 24 | a | 24.0 | 3.5 | 0.155±0.001 | 1.36 | 0.142 | 0.168 | 48.2 | 0.123 | 1.0 |
+| suzanne | 24 | k1 | 24.0 | 2.7 | 0.155±0.001 | 1.35 | 0.142 | 0.168 | 48.3 | 0.121 | 1.0 |
+| suzanne | 24 | k2 | 24.0 | 2.8 | 0.154±0.002 | 1.34 | 0.142 | 0.167 | 47.9 | 0.122 | 1.0 |
+| suzanne | 24 | k3 | 24.0 | 2.8 | 0.158±0.004 | 1.33 | 0.144 | 0.171 | 48.1 | 0.126 | 1.0 |
+| bunny | 24 | a | 24.0 | 3.9 | 0.157±0.004 | 1.66 | 0.157 | 0.157 | 35.1 | 0.094 | 1.5 |
+| bunny | 24 | k1 | 24.0 | 4.2 | 0.159±0.006 | 1.67 | 0.160 | 0.158 | 36.0 | 0.093 | 1.5 |
+| bunny | 24 | k2 | 24.0 | 3.8 | 0.161±0.003 | 1.68 | 0.162 | 0.160 | 36.5 | 0.093 | 1.0 |
+| bunny | 24 | k3 | 23.0 | 3.8 | 0.162±0.003 | 1.68 | 0.163 | 0.161 | 35.7 | 0.093 | 1.5 |
+| teapot | 24 | a | 22.0 | 3.4 | 0.096±0.000 | 1.31 | 0.087 | 0.106 | 33.9 | 0.066 | 2.0 |
+| teapot | 24 | k1 | 22.0 | 3.4 | 0.093±0.004 | 1.22 | 0.084 | 0.102 | 31.6 | 0.066 | 2.0 |
+| teapot | 24 | k2 | 23.0 | 3.2 | 0.095±0.002 | 1.79 | 0.084 | 0.105 | 35.0 | 0.076 | 2.0 |
+| teapot | 24 | k3 | 23.0 | 3.3 | 0.095±0.002 | 1.79 | 0.084 | 0.105 | 35.0 | 0.076 | 2.0 |
+| suzanne | 48 | a | 27.0 | 4.2 | 0.146±0.002 | 1.12 | 0.135 | 0.157 | 47.6 | 0.128 | 1.0 |
+| suzanne | 48 | k1 | 28.5 | 5.0 | 0.144±0.001 | 1.14 | 0.134 | 0.155 | 47.1 | 0.131 | 1.0 |
+| suzanne | 48 | k2 | 37.5 | 11.2 | 0.141±0.005 | 1.08 | 0.130 | 0.151 | 46.5 | 0.132 | 1.0 |
+| suzanne | 48 | k3 | 41.5 | 7.8 | 0.134±0.001 | 1.04 | 0.125 | 0.143 | 46.0 | 0.148 | 1.0 |
+
+**Reading.** The ellipsoid init places most of the shape; the new kinds can
+only enter through the extension, where they won 0-2 slots at 24 (bunny
+uses a disc or two, teapot seed 2 four discs). At 24 every difference is
+within the seed noise except teapot k1 (Chamfer -3 %, Hausdorff -7 %, normal
+p90 -2.3 deg) and teapot k2 / k3 (Hausdorff +37 %, rougher). At 48 the
+discs let the extension continue (37-42 instead of 27 primitives), so
+Chamfer drops (-3 to -8 %) but roughness rises (0.128 -> 0.148 for k3): the
+stills show eye sockets and an ear-cup hollow cut with discs, i.e. more
+detail and more pieces, not cleaner shapes. **Decision: opt-in**
+(`primitives: [...CLEAN_KINDS, 'roundCone']` is the safe addition; discs are
+for budgets where more pieces are wanted). To make them matter for eyes /
+snout the init would have to propose them (e.g. fit a cone / disc to a
+k-means cluster when its covariance says so); not tried.
+Unverified: the browser app (tree-view icons for the new kinds, the raymarch
+view in a browser, exported pages with the new kinds; the Shadertoy GLSL is
+only checked by the Node interpreter).

@@ -63,7 +63,7 @@
  */
 
 import type { SdfNode } from './tree';
-import { primCapsule, primEllipsoid, primRoundBox, rotateInv, type V3 } from './math';
+import { primCapsule, primEllipsoid, primRoundBox, primRoundCone, primRoundCylinder, rotateInv, type V3 } from './math';
 
 export class CodegenError extends Error {
   constructor(message: string) {
@@ -74,7 +74,7 @@ export class CodegenError extends Error {
 
 export type ShaderLanguage = 'wgsl' | 'glsl';
 export type ParamMode = 'inline' | 'buffer';
-export type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid';
+export type LeafKind = 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid' | 'roundCone' | 'roundCylinder';
 export type BoolOp = 'union' | 'intersect' | 'subtract' | 'smoothUnion' | 'smoothSubtract';
 
 export interface CodegenOptions {
@@ -254,6 +254,8 @@ export function lowerTree(root: SdfNode): { ir: IR; leaves: IRLeaf[] } {
           case 'roundBox': kind = 'roundBox'; prm = [S * n.h[0], S * n.h[1], S * n.h[2], S * n.r]; radius = Math.hypot(prm[0], prm[1], prm[2]) + Math.abs(prm[3]); break;
           case 'capsule': kind = 'capsule'; prm = [S * n.r, S * n.halfHeight, 0, 0]; radius = Math.abs(prm[0]) + Math.abs(prm[1]); break;
           case 'ellipsoid': kind = 'ellipsoid'; prm = [S * n.r[0], S * n.r[1], S * n.r[2], 0]; radius = Infinity; break;
+          case 'roundCone': kind = 'roundCone'; prm = [S * n.r1, S * n.r2, S * n.halfHeight, 0]; radius = Math.abs(prm[2]) + Math.max(Math.abs(prm[0]), Math.abs(prm[1])); break;
+          case 'roundCylinder': kind = 'roundCylinder'; prm = [S * n.r, S * n.halfHeight, S * n.rr, 0]; radius = Math.hypot(prm[0], prm[1]) + Math.abs(prm[2]); break;
           default: throw new CodegenError(`unknown node type ${(n as { type: string }).type}`);
         }
         prm.forEach((v) => finite(v, `${kind} parameter`));
@@ -424,7 +426,7 @@ export function countLeaves(n: IR): number {
 
 export const LEAF_VEC4 = 5;
 const OP_CODE: Record<BoolOp, number> = { union: 0x10, intersect: 0x11, subtract: 0x12, smoothUnion: 0x13, smoothSubtract: 0x14 };
-const KIND_CODE: Record<LeafKind, number> = { sphere: 1, box: 2, cylinder: 3, torus: 4, plane: 5, roundBox: 6, capsule: 7, ellipsoid: 8 };
+const KIND_CODE: Record<LeafKind, number> = { sphere: 1, box: 2, cylinder: 3, torus: 4, plane: 5, roundBox: 6, capsule: 7, ellipsoid: 8, roundCone: 9, roundCylinder: 10 };
 /** Cull radius stored for unbounded leaves (never culled). */
 const NO_CULL_RADIUS = 1e30;
 
@@ -535,6 +537,8 @@ export function structureSignature(n: SdfNode): string {
     case 'roundBox': return 'rb';
     case 'capsule': return 'ca';
     case 'ellipsoid': return 'el';
+    case 'roundCone': return 'rc';
+    case 'roundCylinder': return 'ry';
     default: return n.type[0] + (n.type === 'cylinder' ? 'y' : '');
   }
 }
@@ -612,6 +616,21 @@ function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['gro
       'return max(k0 * (k0 - 1.0) / k1, m);',
     ]);
   }
+  if (o.kinds.has('roundCone')) {
+    // src/rpn/math.ts primRoundCone (exact; one sphere when it contains the other)
+    fn('m2s_rcone', [['q', V3], ['r1', F], ['r2', F], ['hh', F]], F, [
+      D.let('h', F, '2.0 * hh'),
+      D.let('x', F, 'length(q.xz)'),
+      D.let('y', F, 'q.y + hh'),
+      D.let('b', F, '(r1 - r2) / h'),
+      `if (!(abs(b) < 1.0)) { return min(length(${V2}(x, y)) - r1, length(${V2}(x, y - h)) - r2); }`,
+      D.let('a', F, 'sqrt(1.0 - b * b)'),
+      D.let('k', F, 'a * y - b * x'),
+      `if (k < 0.0) { return length(${V2}(x, y)) - r1; }`,
+      `if (k > a * h) { return length(${V2}(x, y - h)) - r2; }`,
+      'return a * x + b * y - r1;',
+    ]);
+  }
   if (o.buffer || o.tables) {
     fn('m2s_xf', [['p', V3], ['a', V4], ['b', V4], ['c', V4]], V3, [
       D.let('d', V3, `p - ${V3}(a.w, b.w, c.w)`),
@@ -637,6 +656,8 @@ function helperSource(D: Dialect, o: { owner: boolean; grow: CodegenOptions['gro
     if (o.kinds.has('roundBox')) cases.push([6, 'return m2s_box(q, k.xyz * g) - k.w * g;']);
     if (o.kinds.has('capsule')) cases.push([7, 'return m2s_capsule(q, k.x * g, k.y * g);']);
     if (o.kinds.has('ellipsoid')) cases.push([8, 'return m2s_ellipsoid(q, k.xyz * g);']);
+    if (o.kinds.has('roundCone')) cases.push([9, 'return m2s_rcone(q, k.x * g, k.y * g, k.z * g);']);
+    if (o.kinds.has('roundCylinder')) cases.push([10, 'return m2s_cyl(q, k.x * g, k.y * g) - k.z * g;']);
     const sw = D.lang === 'wgsl'
       ? [`switch (${toU(`${P}[o + 4u].z`)}) {`, ...cases.map(([c, r]) => `    case ${c}u: { ${r} }`), '    default: { return dot(q, k.xyz) - k.w * g; }', '}']
       : [`switch (${toU(`${P}[o + 4u].z`)}) {`, ...cases.map(([c, r]) => `    case ${c}u: ${r}`), '    default: return dot(q, k.xyz) - k.w * g;', '}', 'return 1e9;'];
@@ -739,6 +760,8 @@ export function compileSdf(tree: SdfNode, options: CodegenOptions = {}): Compile
       case 'roundBox': e = `m2s_box(${q}, ${sc(pr ? `${pr}.xyz` : `${V3}(${num(0)}, ${num(1)}, ${num(2)})`)}) - ${sc(num(3))}`; break;
       case 'capsule': e = `m2s_capsule(${q}, ${sc(num(0))}, ${sc(num(1))})`; break;
       case 'ellipsoid': e = `m2s_ellipsoid(${q}, ${sc(pr ? `${pr}.xyz` : `${V3}(${num(0)}, ${num(1)}, ${num(2)})`)})`; break;
+      case 'roundCone': e = `m2s_rcone(${q}, ${sc(num(0))}, ${sc(num(1))}, ${sc(num(2))})`; break;
+      case 'roundCylinder': e = `m2s_cyl(${q}, ${sc(num(0))}, ${sc(num(1))}) - ${sc(num(2))}`; break;
     }
     const d = `d${i}`;
     out.push(ind + D.let(d, F, e));
@@ -992,6 +1015,8 @@ export function evaluateLeaf(leaf: IRLeaf, p: V3, g = 1): number {
     case 'roundBox': return primRoundBox(q, [a * g, b * g, c * g], e * g);
     case 'capsule': return primCapsule(q, a * g, b * g);
     case 'ellipsoid': return primEllipsoid(q, [a * g, b * g, c * g]);
+    case 'roundCone': return primRoundCone(q, a * g, b * g, c * g);
+    case 'roundCylinder': return primRoundCylinder(q, a * g, b * g, c * g);
   }
 }
 

@@ -69,6 +69,8 @@ export function nodeLayout(n: SdfNode): LayoutEntry[] {
       { field: 'halfHeight', kind: 'log', size: 1, units: 'scalar' },
     ];
     case 'ellipsoid': return [0, 1, 2].map((i) => ({ field: `r${i}`, kind: 'log' as const, size: 1, units: 'scalar' as const }));
+    case 'roundCone': return ['r1', 'r2', 'halfHeight'].map((field) => ({ field, kind: 'log' as const, size: 1, units: 'scalar' as const }));
+    case 'roundCylinder': return ['r', 'halfHeight', 'rr'].map((field) => ({ field, kind: 'log' as const, size: 1, units: 'scalar' as const }));
     case 'union': case 'intersect': case 'subtract': return [];
     case 'smoothUnion': case 'smoothSubtract': return [{ field: 'k', kind: 'log', size: 1, units: 'scalar' }];
     case 'translate': return [0, 1, 2].map((i) => ({ field: `t${i}`, kind: 'free' as const, size: 1, units: 'length' as const }));
@@ -88,6 +90,8 @@ function nodeValues(n: SdfNode): number[] {
     case 'roundBox': return [...n.h, n.r];
     case 'capsule': return [n.r, n.halfHeight];
     case 'ellipsoid': return [...n.r];
+    case 'roundCone': return [n.r1, n.r2, n.halfHeight];
+    case 'roundCylinder': return [n.r, n.halfHeight, n.rr];
     case 'union': case 'intersect': case 'subtract': return [];
     case 'smoothUnion': case 'smoothSubtract': return [n.k];
     case 'translate': return [...n.t];
@@ -207,6 +211,8 @@ export function decode(param: Parameterization, raw: ArrayLike<number>): SdfNode
       case 'roundBox': return { type: 'roundBox', h: [v[0], v[1], v[2]], r: v[3] };
       case 'capsule': return { type: 'capsule', r: v[0], halfHeight: v[1] };
       case 'ellipsoid': return { type: 'ellipsoid', r: [v[0], v[1], v[2]] };
+      case 'roundCone': return { type: 'roundCone', r1: v[0], r2: v[1], halfHeight: v[2] };
+      case 'roundCylinder': return { type: 'roundCylinder', r: v[0], halfHeight: v[1], rr: v[2] };
       case 'union': case 'intersect': case 'subtract': {
         const a = walk(n.a);
         return { type: n.type, a, b: walk(n.b) };

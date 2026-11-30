@@ -12,7 +12,7 @@
  * directly in cells with lo >= farThreshold.
  *
  * INTERVALS. Every leaf SDF here (sphere, box, cylinder, torus, rounded box,
- * capsule, unit plane; programs with an ellipsoid, whose estimate is not
+ * capsule, round cone, rounded cylinder, unit plane; programs with an ellipsoid, whose estimate is not
  * 1-Lipschitz, are not flattened and take the fallback) is 1-Lipschitz in its local frame, so with c = cell centre and
  * r = half-diagonal of the cell, for every p in the cell
  *     f_leaf(p) in [f_leaf(c) - r / S, f_leaf(c) + r / S]

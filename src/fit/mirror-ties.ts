@@ -85,8 +85,11 @@ export function quatMirrorMap(axis: number, flip: number): { perm: number[]; sig
 export function primitiveFlips(type: SdfNode['type']): number[] | null {
   switch (type) {
     case 'sphere': case 'box': case 'roundBox': case 'ellipsoid':
-    case 'cylinder': case 'capsule': case 'torus':
+    case 'cylinder': case 'capsule': case 'torus': case 'roundCylinder':
       return [0, 1, 2];
+    case 'roundCone':
+      // axis along local Y, not symmetric under y -> -y
+      return [0, 2];
     default:
       return null;
   }

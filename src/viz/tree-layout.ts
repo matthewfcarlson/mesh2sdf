@@ -24,7 +24,7 @@
 import type { SdfNode } from '../rpn/tree';
 
 export type LayoutKind = 'union' | 'intersect' | 'subtract' | 'smoothUnion' | 'smoothSubtract'
-  | 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid' | 'group';
+  | 'sphere' | 'box' | 'cylinder' | 'torus' | 'plane' | 'roundBox' | 'capsule' | 'ellipsoid' | 'roundCone' | 'roundCylinder' | 'group';
 
 export interface Chip { type: 'translate' | 'rotate' | 'scale'; text: string }
 
@@ -123,6 +123,8 @@ function primDetail(n: SdfNode): string {
     case 'roundBox': return `h ${fvec(n.h)}  r ${fmt(n.r)}`;
     case 'capsule': return `r ${fmt(n.r)}  hh ${fmt(n.halfHeight)}`;
     case 'ellipsoid': return `r ${fvec(n.r)}`;
+    case 'roundCone': return `r1 ${fmt(n.r1)}  r2 ${fmt(n.r2)}  hh ${fmt(n.halfHeight)}`;
+    case 'roundCylinder': return `r ${fmt(n.r)}  hh ${fmt(n.halfHeight)}  rr ${fmt(n.rr)}`;
     default: return '';
   }
 }

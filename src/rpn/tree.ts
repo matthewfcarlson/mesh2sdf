@@ -9,6 +9,8 @@ export type SdfNode =
   | { type: 'roundBox'; h: [number, number, number]; r: number }
   | { type: 'capsule'; r: number; halfHeight: number }
   | { type: 'ellipsoid'; r: [number, number, number] }
+  | { type: 'roundCone'; r1: number; r2: number; halfHeight: number }
+  | { type: 'roundCylinder'; r: number; halfHeight: number; rr: number }
   | { type: 'union' | 'intersect' | 'subtract'; a: SdfNode; b: SdfNode }
   | { type: 'smoothUnion'; a: SdfNode; b: SdfNode; k: number }
   | { type: 'smoothSubtract'; a: SdfNode; b: SdfNode; k: number }
@@ -26,6 +28,16 @@ export const roundBox = (hx: number, hy: number, hz: number, r: number): SdfNode
 export const capsule = (r: number, halfHeight: number): SdfNode => ({ type: 'capsule', r, halfHeight });
 /** Ellipsoid with radii (rx, ry, rz); approximate distance, see opcodes.ts. */
 export const ellipsoid = (rx: number, ry: number, rz: number): SdfNode => ({ type: 'ellipsoid', r: [rx, ry, rz] });
+/**
+ * Round cone (tapered capsule) along Y: spheres of radius r1 at y = -halfHeight
+ * and r2 at y = +halfHeight and their convex hull. Exact distance.
+ */
+export const roundCone = (r1: number, r2: number, halfHeight: number): SdfNode => ({ type: 'roundCone', r1, r2, halfHeight });
+/**
+ * Rounded cylinder (disc / puck) along Y: cylinder of radius r and half height
+ * halfHeight rounded by rr (outer radius r + rr, outer half height halfHeight + rr). Exact distance.
+ */
+export const roundCylinder = (r: number, halfHeight: number, rr: number): SdfNode => ({ type: 'roundCylinder', r, halfHeight, rr });
 /** Plane with (not necessarily unit) normal; d = dot(n,p) - offset. */
 export function plane(nx: number, ny: number, nz: number, offset: number): SdfNode {
   const l = Math.hypot(nx, ny, nz);

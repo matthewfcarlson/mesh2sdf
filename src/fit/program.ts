@@ -51,6 +51,8 @@ const OP_BOX = Op.BOX;
 const OP_CAPSULE = Op.CAPSULE;
 const OP_ELLIPSOID = Op.ELLIPSOID;
 const OP_ROUND_BOX = Op.ROUND_BOX;
+const OP_ROUND_CONE = Op.ROUND_CONE;
+const OP_ROUND_CYLINDER = Op.ROUND_CYLINDER;
 const OP_CYLINDER = Op.CYLINDER;
 const OP_INTERSECT = Op.INTERSECT;
 const OP_PLANE = Op.PLANE;
@@ -88,6 +90,8 @@ export function compileProgram(param: Parameterization): CompiledProgram {
       case 'roundBox': return prim(OP_ROUND_BOX);
       case 'capsule': return prim(OP_CAPSULE);
       case 'ellipsoid': return prim(OP_ELLIPSOID);
+      case 'roundCone': return prim(OP_ROUND_CONE);
+      case 'roundCylinder': return prim(OP_ROUND_CYLINDER);
       case 'union': case 'intersect': case 'subtract': case 'smoothUnion': case 'smoothSubtract': {
         const [ca, cb] = children(n);
         const a = walk(ca, frame);
@@ -111,6 +115,49 @@ export function compileProgram(param: Parameterization): CompiledProgram {
   };
   const root = walk(param.template, 0);
   return { param, code, slotCount: slots, frameCount: frames, root };
+}
+
+const RC_SCRATCH = new Float64Array(6);
+
+/**
+ * Round cone (src/rpn/math.ts primRoundCone) at local point (x0, y0, z0):
+ * returns the distance and, with `out`, writes d/d(r1, r2, hh) and d/dp.
+ * With q = (rho, y), rho = |p.xz|, y = y0 + hh, h = 2 hh, b = (r1 - r2) / h,
+ * a = sqrt(1 - b^2): sphere 1 (|q| - r1), sphere 2 (|q - (0, h)| - r2) or the
+ * cone a rho + b y - r1, whose derivative in b is y - (b / a) rho.
+ */
+export function roundConeGrad(x0: number, y0: number, z0: number, r1: number, r2: number, hh: number, out: Float64Array | null): number {
+  const h = 2 * hh, rho = Math.sqrt(x0 * x0 + z0 * z0), y = y0 + hh;
+  const b = (r1 - r2) / h;
+  let branch: 1 | 2 | 3;
+  let a = 0;
+  if (!(Math.abs(b) < 1)) {
+    branch = Math.sqrt(rho * rho + y * y) - r1 <= Math.sqrt(rho * rho + (y - h) * (y - h)) - r2 ? 1 : 2;
+  } else {
+    a = Math.sqrt(1 - b * b);
+    const k = -b * rho + a * y;
+    branch = k < 0 ? 1 : k > a * h ? 2 : 3;
+  }
+  if (branch === 3) {
+    const d = a * rho + b * y - r1;
+    if (out) {
+      const D = y - (b / a) * rho;
+      out[0] = D / h - 1; out[1] = -D / h; out[2] = (-2 * b / h) * D + b;
+      if (rho > 0) { out[3] = (a * x0) / rho; out[5] = (a * z0) / rho; } else { out[3] = 0; out[5] = 0; }
+      out[4] = b;
+    }
+    return d;
+  }
+  const yy = branch === 1 ? y : y - h;
+  const L = Math.sqrt(rho * rho + yy * yy);
+  if (out) {
+    out[0] = branch === 1 ? -1 : 0; out[1] = branch === 2 ? -1 : 0;
+    if (L > 0) {
+      out[2] = (branch === 1 ? yy : -yy) / L;
+      out[3] = x0 / L; out[4] = yy / L; out[5] = z0 / L;
+    } else out[2] = out[3] = out[4] = out[5] = 0;
+  }
+  return L - (branch === 1 ? r1 : r2);
 }
 
 /**
@@ -278,15 +325,21 @@ export class BatchEvaluator {
           }
           break;
         }
-        case OP_CYLINDER: {
+        case OP_CYLINDER: case OP_ROUND_CYLINDER: {
           const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
-          const r = nat[p], hh = nat[p + 1];
+          const r = nat[p], hh = nat[p + 1], rr = I.op === OP_ROUND_CYLINDER ? nat[p + 2] : 0;
           for (let i = 0; i < N; i++) {
             const dx = Math.sqrt(X[i] * X[i] + Z[i] * Z[i]) - r, dy = Math.abs(Y[i]) - hh;
             const mx = dx > 0 ? dx : 0, my = dy > 0 ? dy : 0;
             const inner = dx > dy ? dx : dy;
-            o[i] = (inner < 0 ? inner : 0) + Math.sqrt(mx * mx + my * my);
+            o[i] = (inner < 0 ? inner : 0) + Math.sqrt(mx * mx + my * my) - rr;
           }
+          break;
+        }
+        case OP_ROUND_CONE: {
+          const X = fx[I.frame], Y = fy[I.frame], Z = fz[I.frame], o = vals[I.out];
+          const r1 = nat[p], r2 = nat[p + 1], hh = nat[p + 2];
+          for (let i = 0; i < N; i++) o[i] = roundConeGrad(X[i], Y[i], Z[i], r1, r2, hh, null);
           break;
         }
         case OP_TORUS: {
@@ -523,9 +576,29 @@ export class BatchEvaluator {
           g[p] += g0; g[p + 1] += g1; g[p + 2] += g2;
           break;
         }
-        case OP_CYLINDER: {
+        case OP_ROUND_CONE: {
+          const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
+          const r1 = nat[p], r2 = nat[p + 1], hh = nat[p + 2];
+          const G = RC_SCRATCH;
+          let g0 = 0, g1 = 0, g2 = 0;
+          for (let i = 0; i < N; i++) {
+            const a = A[i];
+            if (a === 0) continue;
+            roundConeGrad(X[i], Y[i], Z[i], r1, r2, hh, G);
+            g0 += a * G[0]; g1 += a * G[1]; g2 += a * G[2];
+            if (wantP) { GX[i] += a * G[3]; GY[i] += a * G[4]; GZ[i] += a * G[5]; }
+          }
+          g[p] += g0; g[p + 1] += g1; g[p + 2] += g2;
+          break;
+        }
+        case OP_CYLINDER: case OP_ROUND_CYLINDER: {
           const X = fx[f], Y = fy[f], Z = fz[f], A = adj[I.out];
           const r = nat[p], hh = nat[p + 1];
+          if (I.op === OP_ROUND_CYLINDER) {
+            let s = 0;
+            for (let i = 0; i < N; i++) s += A[i];
+            g[p + 2] -= s;
+          }
           let gr = 0, gh = 0;
           for (let i = 0; i < N; i++) {
             const a = A[i];

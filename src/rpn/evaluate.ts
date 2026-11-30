@@ -8,7 +8,7 @@ import type { EncodedRPN } from './encode';
 import { RPNError } from './encode';
 import type { SdfNode } from './tree';
 import {
-  primBox, primCapsule, primCylinder, primEllipsoid, primPlane, primRoundBox, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
+  primBox, primCapsule, primCylinder, primEllipsoid, primPlane, primRoundBox, primRoundCone, primRoundCylinder, primSphere, primTorus, rotateInv, smoothMin, smoothSubtract, type V3,
 } from './math';
 
 /** Distance of leaf opcode `op` with parameters a..d at local point p (plane for unknown leaf ops). */
@@ -21,6 +21,8 @@ export function evaluateLeafOp(op: number, p: V3, a: number, b: number, c: numbe
     case Op.ROUND_BOX: return primRoundBox(p, [a, b, c], d);
     case Op.CAPSULE: return primCapsule(p, a, b);
     case Op.ELLIPSOID: return primEllipsoid(p, [a, b, c]);
+    case Op.ROUND_CONE: return primRoundCone(p, a, b, c);
+    case Op.ROUND_CYLINDER: return primRoundCylinder(p, a, b, c);
     default: return primPlane(p, [a, b, c], d);
   }
 }
@@ -35,6 +37,8 @@ export function evaluateTree(n: SdfNode, p: V3): number {
     case 'roundBox': return primRoundBox(p, n.h, n.r);
     case 'capsule': return primCapsule(p, n.r, n.halfHeight);
     case 'ellipsoid': return primEllipsoid(p, n.r);
+    case 'roundCone': return primRoundCone(p, n.r1, n.r2, n.halfHeight);
+    case 'roundCylinder': return primRoundCylinder(p, n.r, n.halfHeight, n.rr);
     case 'union': return Math.min(evaluateTree(n.a, p), evaluateTree(n.b, p));
     case 'intersect': return Math.max(evaluateTree(n.a, p), evaluateTree(n.b, p));
     case 'subtract': return Math.max(evaluateTree(n.a, p), -evaluateTree(n.b, p));
@@ -90,6 +94,8 @@ export function evaluateRPN(program: EncodedRPN | Float32Array, point: V3): numb
       case Op.ROUND_BOX: push(primRoundBox(p, [a, b, c], d)); break;
       case Op.CAPSULE: push(primCapsule(p, a, b)); break;
       case Op.ELLIPSOID: push(primEllipsoid(p, [a, b, c])); break;
+      case Op.ROUND_CONE: push(primRoundCone(p, a, b, c)); break;
+      case Op.ROUND_CYLINDER: push(primRoundCylinder(p, a, b, c)); break;
       case Op.UNION: { const y = pop(), x = pop(); push(Math.min(x, y)); break; }
       case Op.INTERSECT: { const y = pop(), x = pop(); push(Math.max(x, y)); break; }
       case Op.SUBTRACT: { const y = pop(), x = pop(); push(Math.max(x, -y)); break; }

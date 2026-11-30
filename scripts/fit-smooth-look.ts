@@ -8,7 +8,8 @@
  * Variants: a current defaults; old = { clean: false } (defaults before the clean recipe); b..f smooth-look
  * kind / blend sets; p / q prune on / off; c1 / c2 / cr1 / r1 / c1b / cr1b shell importance sampling (curvature /
  * residual / biased, defaults otherwise); s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
- * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 mirror ties off / on.
+ * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 / t2 mirror ties off / on / pairs only;
+ * k1 / k2 / k3 + roundCone / roundCylinder / both.
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
@@ -84,6 +85,10 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   t0: { tieMirror: false },
   t1: { tieMirror: true },
   t2: { tieMirror: 'pairs' },
+  // sharper kinds on top of the clean recipe's sphere / ellipsoid / capsule (RESEARCH.md 2026-11-29 round cone / disc)
+  k1: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCone'] },
+  k2: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCylinder'] },
+  k3: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCone', 'roundCylinder'] },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).

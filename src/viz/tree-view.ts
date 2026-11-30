@@ -101,6 +101,8 @@ function icon(kind: string, g: SVGGElement, cx: number, cy: number): void {
     case 'roundBox': el('rect', { x: -6, y: -5, width: 12, height: 10, rx: 3 }, t); break;
     case 'capsule': el('rect', { x: -4, y: -7, width: 8, height: 14, rx: 4 }, t); break;
     case 'ellipsoid': el('ellipse', { rx: 7, ry: 4.5 }, t); el('ellipse', { rx: 7, ry: 1.6 }, t); break;
+    case 'roundCone': el('path', { d: 'M-5 3 A5 5 0 0 0 5 3 L2.5 -5 A2.5 2.5 0 0 0 -2.5 -5 Z' }, t); break;
+    case 'roundCylinder': el('rect', { x: -7, y: -3, width: 14, height: 6, rx: 3 }, t); break;
   }
 }
 

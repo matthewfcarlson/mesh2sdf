@@ -129,6 +129,8 @@ export function linkSphere(node: SdfNode, nat: ArrayLike<number>, geometric = fa
       case 'torus': prims++; res = [...o, s * (nat[i] + nat[i + 1])]; i += 2; return;
       case 'roundBox': prims++; res = [...o, s * (Math.hypot(nat[i], nat[i + 1], nat[i + 2]) + nat[i + 3])]; i += 4; return;
       case 'capsule': prims++; res = [...o, s * (nat[i] + nat[i + 1])]; i += 2; return;
+      case 'roundCone': prims++; res = [...o, s * (nat[i + 2] + Math.max(nat[i], nat[i + 1]))]; i += 3; return;
+      case 'roundCylinder': prims++; res = [...o, s * (Math.hypot(nat[i], nat[i + 1]) + nat[i + 2])]; i += 3; return;
       case 'ellipsoid':
         if (geometric) { prims++; res = [...o, s * Math.max(nat[i], nat[i + 1], nat[i + 2])]; } else prims += 2;
         i += 3;
@@ -379,6 +381,8 @@ export interface RandomChainOptions {
   extent?: number;
   /** Also draw roundBox / capsule / ellipsoid links; default false */
   extraKinds?: boolean;
+  /** Also draw roundCone / roundCylinder links (with extraKinds); default false */
+  sharpKinds?: boolean;
 }
 
 /** A random left-deep chain of n translated / rotated primitives (tests and benchmarks). */
@@ -387,12 +391,13 @@ export function randomChain(n: number, o: RandomChainOptions = {}): SdfNode {
   const ext = o.extent ?? 0.9;
   const u = (a: number, b: number) => a + (b - a) * rng();
   const link = (): SdfNode => {
-    const kind = Math.floor(rng() * (o.extraKinds ? 7 : 4));
+    const kind = Math.floor(rng() * (o.extraKinds ? (o.sharpKinds ? 9 : 7) : 4));
     const s = u(0.6, 1.4) * (0.5 / Math.cbrt(n));
     const prim = kind === 0 ? T.sphere(s) : kind === 1 ? T.box(s * u(0.4, 1.2), s * u(0.4, 1.2), s * u(0.4, 1.2))
       : kind === 2 ? T.cylinder(s * u(0.3, 0.8), s * u(0.5, 1.5)) : kind === 3 ? T.torus(s, s * u(0.2, 0.4))
         : kind === 4 ? T.roundBox(s * u(0.3, 0.9), s * u(0.3, 0.9), s * u(0.3, 0.9), s * u(0.1, 0.3))
-          : kind === 5 ? T.capsule(s * u(0.3, 0.7), s * u(0.3, 1.2)) : T.ellipsoid(s * u(0.4, 1.2), s * u(0.4, 1.2), s * u(0.4, 1.2));
+          : kind === 5 ? T.capsule(s * u(0.3, 0.7), s * u(0.3, 1.2)) : kind === 6 ? T.ellipsoid(s * u(0.4, 1.2), s * u(0.4, 1.2), s * u(0.4, 1.2))
+            : kind === 7 ? T.roundCone(s * u(0.3, 0.8), s * u(0.1, 0.5), s * u(0.3, 1.2)) : T.roundCylinder(s * u(0.4, 1), s * u(0.05, 0.3), s * u(0.05, 0.2));
     const rot = rng() < 0.8 ? T.rotate(prim, u(-1, 1), u(-1, 1), u(-1, 1), u(-1, 1)) : prim;
     return T.translate(rot, u(-ext, ext), u(-ext, ext), u(-ext, ext));
   };

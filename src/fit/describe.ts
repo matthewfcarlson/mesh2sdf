@@ -19,6 +19,8 @@ export function formatProgram(n: SdfNode): string {
     case 'roundBox': return `roundBox h=${vec(n.h)} r=${f(n.r)}`;
     case 'capsule': return `capsule r=${f(n.r)} hh=${f(n.halfHeight)}`;
     case 'ellipsoid': return `ellipsoid r=${vec(n.r)}`;
+    case 'roundCone': return `roundCone r1=${f(n.r1)} r2=${f(n.r2)} hh=${f(n.halfHeight)}`;
+    case 'roundCylinder': return `roundCylinder r=${f(n.r)} hh=${f(n.halfHeight)} rr=${f(n.rr)}`;
     case 'union': case 'intersect': case 'subtract':
       return `${n.type.toUpperCase()}(${formatProgram(n.a)}, ${formatProgram(n.b)})`;
     case 'smoothUnion': return `SMOOTH_UNION(${formatProgram(n.a)}, ${formatProgram(n.b)}, k=${f(n.k)})`;

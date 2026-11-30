@@ -85,3 +85,15 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would still dislike
 - At 48 the brow comes out as two symmetric horn-like capsules: symmetric now, but still not a clean brow. Eyes and snout are still soft blobs (task 2 looks at sharper kinds).
+
+## 2026-11-29 (night): round cone and rounded cylinder
+
+### What worked
+- Two exact kinds (tapered capsule, rounded disc) end to end, CPU and GPU, with Dawn parity on the first try after the CPU tests passed.
+
+### What did not
+- They barely change the fits: the clean recipe's ellipsoid init decides the shape and the extension only takes 0-2 of the new kinds at 24 primitives. At 48 the discs let the fit carve eye sockets and ear cups, which lowers Chamfer but adds pieces and roughness: exactly the "more small primitives" look the user dislikes. Kept opt-in.
+- Two test expectations were wrong on the first run (the inside comparison against swept spheres had the inequality backwards; a seeded cone's end position was off by its rounding radius). The code was right; the tests were fixed.
+
+### What the user would still dislike
+- Suzanne's eyes and snout are still soft ellipsoid blobs; sharper kinds alone do not fix this without an init that proposes them.

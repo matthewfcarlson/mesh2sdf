@@ -27,6 +27,25 @@ export function primCapsule(p: V3, r: number, hh: number): number {
   return Math.hypot(p[0], y > 0 ? y : 0, p[2]) - r;
 }
 /**
+ * Round cone (tapered capsule) on Y, exact (iq's sdRoundCone, centred): spheres
+ * r1 at y = -hh and r2 at y = +hh and their hull. When one sphere contains the
+ * other (|r1 - r2| >= 2 hh) the shape is that sphere: the min of both.
+ */
+export function primRoundCone(p: V3, r1: number, r2: number, hh: number): number {
+  const h = 2 * hh, x = Math.hypot(p[0], p[2]), y = p[1] + hh;
+  const b = (r1 - r2) / h;
+  if (!(Math.abs(b) < 1)) return Math.min(Math.hypot(x, y) - r1, Math.hypot(x, y - h) - r2);
+  const a = Math.sqrt(1 - b * b);
+  const k = -b * x + a * y;
+  if (k < 0) return Math.hypot(x, y) - r1;
+  if (k > a * h) return Math.hypot(x, y - h) - r2;
+  return a * x + b * y - r1;
+}
+/** Rounded cylinder on Y: cylinder(p, r, hh) - rr (exact). */
+export function primRoundCylinder(p: V3, r: number, hh: number, rr: number): number {
+  return primCylinder(p, r, hh) - rr;
+}
+/**
  * Approximate ellipsoid distance (first-order estimate F / |grad F| of
  * F = |p / r| - 1 scaled to k0 (k0 - 1) / k1), clamped to >= -min(r) inside
  * so it is continuous at the centre. Exact zero set; outside it never exceeds
