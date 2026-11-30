@@ -528,6 +528,8 @@ export function resolveLargeBudgetDefaults(options: FitOptions): FitOptions {
 
 /** roughnessPolish guard: the polished fit's p99 near-surface error may be at most this times the unpolished one (+ 0.1 voxel) */
 export const ROUGH_POLISH_P99_SLACK = 1.15;
+/** Smallest grid of the polish's component guard when the normal term is on (see roughnessPolishOf) */
+export const POLISH_GUARD_MIN_RES = 64;
 /** Budgets that default to the clean recipe (resolveCleanDefaults), inclusive. */
 export const CLEAN_MIN_BUDGET = 16;
 export const CLEAN_MAX_BUDGET = 48;
@@ -2093,8 +2095,12 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   // the optional normal term (normalPolish).
   const rp = options.roughnessPolish ?? 0;
   const np = options.normalPolish ?? 0;
-  const R = field.resolution;
-  const compsOf = (t: SdfNode) => insideComponents(evaluateTreeOnField(t, field, points), R);
+  // The component guard runs on the field grid, or with the normal term (which
+  // sharpens junctions such as a bunny's ear base) on a grid of at least
+  // POLISH_GUARD_MIN_RES, where thin attachments the field grid misses show.
+  const R = np > 0 || (options.featurePass ?? 0) > 0 ? Math.max(field.resolution, POLISH_GUARD_MIN_RES) : field.resolution;
+  const guardPoints = R === field.resolution ? points : gridPoints({ bounds: field.bounds, resolution: R, data: new Float32Array(R * R * R) });
+  const compsOf = (t: SdfNode) => insideComponents(evaluateNode(t, guardPoints), R);
   const p99 = (t: SdfNode) => nearSurfaceErrorQuantile(evaluateNode(t, samples), samples, band);
   const roughProbeOf = lazy(() => makeRoughnessProbe(importance ? makeSet({ ...options.sampling, band, curvatureWeight: 0, residualWeight: 0 }) : samples, vs, { count: options.roughnessPolishProbe ?? 1024, seed: 5 }));
   const normalTermOf = (w: number): NormalTermOptions => {

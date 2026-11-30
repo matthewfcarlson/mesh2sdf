@@ -2584,3 +2584,235 @@ Contact sheets (seed 1; rows: ref, then the variants in order):
 - A synthetic fixture where the init floor actually fires: it fires on
   suzanne / teapot / bunny in the sweeps (56 stage messages), but in none of
   the small synthetic targets tried.
+
+
+## 2026-11-30: normal-aware polish and feature pass (status)
+
+Goal: recognisable Suzanne features at 24 / 48 primitives (eyes, brow, snout),
+fewer lumps, no tiny primitives. Earlier rounds showed the distance error is
+~0.2 vox32 everywhere and the remaining error is in the normals (p90 ~47-50
+deg), so this round puts the normals into the loss.
+
+**Result:** two opt-in options, **no default change**.
+- `normalPolish` adds weight x voxel^2 x mean(1 - n_ref . n_fit) over
+  near-surface samples to the existing guarded roughness polish. It is the
+  largest metric gain of recent rounds: Chamfer -5 to -11 % on suzanne, -3 to
+  -10 % on bunny, -2 to +1 % on teapot, normal p90 1-4 deg lower in every
+  cell, no new components at 48^3. At 32^3 it closes the teapot handle into a
+  ring where the default leaves a hook, and Suzanne's ears become cupped. But
+  roughness rises 5-27 % (neck rings, bumpier brows). The Suzanne face is more
+  defined, not clearly better: the brow bumps stay bumps and there are no
+  eyes. It fails "Suzanne looks clearly better", so it stays opt-in. It is the
+  best default candidate so far if the user prefers definition over
+  smoothness; `normalPolish: 1` gives about half the gain for about a third of
+  the roughness rise.
+- `featurePass` (`src/fit/feature-pass.ts`) clusters the samples whose fit
+  normal is off by more than 35 deg (one side of the mirror plane). It seeds a
+  torus, an ellipsoid bump and an ellipsoid cut there (a mirrored pair off the
+  plane, minimum radius 1.5 voxels), fits only the new links with distance +
+  normal + roughness terms, and keeps the best candidate if the normal loss
+  drops >= 3 %, the distance loss rises <= 3 %, the probe roughness rises
+  <= 5 % and the polish guards pass. Then it polishes again. On top of
+  normalPolish 3 it adds little (suzanne-48 a further -2.4 %, teapot-48
+  components 2.0 -> 1.3) at 1.5-4x the fit time. With `featureReserve`
+  (budget held back for it) it is worse: +12-14 % Chamfer at budget 16, and a
+  lumpy suzanne at 24.
+
+**Why there are still no eyes.** `scripts/fit-residual-map.ts --normal`
+paints the normal error on the mesh. After the polish the error sits on the
+eye-ring rims, the underside of the brow and the ear rims, in bands about one
+vox32 wide; the eye centres agree. At 32^3 these rims are sub-voxel, and
+matching them needs primitives thinner than the 1.5-voxel floor, which is the
+"tiny primitives" look the user does not want. The feature pass's torus
+pairs land on the eye rings (in the suzanne-48 pilot they turned the two brow
+nubs into one brow arc), but they cannot make an eyeball inside a ring at
+this size.
+
+**The unmasked feature refine broke the teapot.** The first version refined
+the whole tree with the normal term after seeding. Suzanne-48 Chamfer went
+-12 %, but on teapot-48 the handle was cut and the knob floated, and the
+32^3 component guard did not catch it. Now only the new links move, and the
+polish that follows uses the usual thin-size and cut masks and guards. With
+the normal term on, the component guard runs on a grid of at least 64^3
+(`POLISH_GUARD_MIN_RES`), because the normal term sharpens junctions such as
+a bunny's ear base: bunny-48 seed 3 at 32^3 went from 1 to 2 significant
+components under np3 on studio.
+
+**Variants** (`scripts/fit-smooth-look.ts`):
+- a: the default
+- np1 / np3: `normalPolish` 1 / 3
+- np3k0: np3 with `roughnessPolishKeepThin: 0`
+- fp4: np3 + `featurePass: 4`
+- fp4r: fp4 + `featureReserve: 4`
+
+Means of seeds 1-3, units vox32, "vs a" against the default from the same run.
+
+normalPolish, 32^3 (queue job 115409, studio):
+
+| mesh | budget | variant | prims | time s | Chamfer | vs a | per seed | Haus | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 3.9 | 0.196±0.005 | +0.0% | 0.198 / 0.201 / 0.190 | 1.47 | 51.0 | 0.077 | 1.0 |
+| suzanne | 16 | np1 | 15.0 | 4.8 | 0.186±0.001 | -5.3% | 0.185 / 0.188 / 0.185 | 1.43 | 49.7 | 0.081 | 1.0 |
+| suzanne | 16 | np3 | 15.0 | 4.9 | 0.181±0.001 | -7.8% | 0.181 / 0.180 / 0.182 | 1.44 | 48.8 | 0.087 | 1.0 |
+| suzanne | 16 | np3k0 | 15.0 | 5.0 | 0.179±0.002 | -9.0% | 0.182 / 0.176 / 0.178 | 1.41 | 48.5 | 0.087 | 1.0 |
+| suzanne | 24 | a | 21.3 | 6.0 | 0.181±0.003 | +0.0% | 0.177 / 0.183 / 0.183 | 1.44 | 50.3 | 0.077 | 1.0 |
+| suzanne | 24 | np1 | 21.3 | 7.4 | 0.169±0.003 | -6.4% | 0.166 / 0.173 / 0.169 | 1.45 | 49.3 | 0.085 | 1.0 |
+| suzanne | 24 | np3 | 21.3 | 7.8 | 0.162±0.005 | -10.7% | 0.156 / 0.168 / 0.161 | 1.54 | 48.2 | 0.098 | 1.0 |
+| suzanne | 24 | np3k0 | 21.3 | 7.9 | 0.159±0.004 | -12.3% | 0.153 / 0.164 / 0.159 | 1.50 | 47.8 | 0.100 | 1.0 |
+| suzanne | 48 | a | 32.3 | 8.7 | 0.177±0.001 | +0.0% | 0.177 / 0.178 / 0.175 | 1.23 | 49.8 | 0.090 | 1.0 |
+| suzanne | 48 | np1 | 32.3 | 9.9 | 0.163±0.002 | -7.7% | 0.163 / 0.161 / 0.165 | 1.32 | 48.2 | 0.098 | 1.0 |
+| suzanne | 48 | np3 | 32.3 | 10.7 | 0.157±0.002 | -11.3% | 0.155 / 0.156 / 0.159 | 1.31 | 47.2 | 0.113 | 1.0 |
+| suzanne | 48 | np3k0 | 32.3 | 10.7 | 0.155±0.000 | -12.5% | 0.154 / 0.155 / 0.155 | 1.18 | 46.2 | 0.116 | 1.0 |
+| bunny | 16 | a | 16.0 | 4.6 | 0.199±0.000 | +0.0% | 0.199 / 0.198 / 0.199 | 1.86 | 39.1 | 0.065 | 2.0 |
+| bunny | 16 | np1 | 16.0 | 5.7 | 0.194±0.000 | -2.5% | 0.194 / 0.193 / 0.194 | 1.79 | 38.6 | 0.072 | 2.0 |
+| bunny | 16 | np3 | 16.0 | 5.7 | 0.190±0.004 | -4.4% | 0.194 / 0.184 / 0.192 | 1.70 | 36.8 | 0.072 | 2.0 |
+| bunny | 16 | np3k0 | 16.0 | 4.8 | 0.189±0.003 | -4.7% | 0.189 / 0.193 / 0.186 | 1.78 | 37.2 | 0.079 | 2.0 |
+| bunny | 24 | a | 23.0 | 6.9 | 0.171±0.005 | +0.0% | 0.169 / 0.165 / 0.178 | 1.64 | 35.0 | 0.069 | 1.7 |
+| bunny | 24 | np1 | 23.0 | 7.9 | 0.165±0.006 | -3.3% | 0.163 / 0.159 / 0.173 | 1.63 | 34.1 | 0.074 | 1.7 |
+| bunny | 24 | np3 | 23.0 | 8.2 | 0.162±0.005 | -4.9% | 0.160 / 0.158 / 0.169 | 1.63 | 33.2 | 0.086 | 1.7 |
+| bunny | 24 | np3k0 | 23.0 | 7.8 | 0.159±0.007 | -6.6% | 0.158 / 0.152 / 0.168 | 1.64 | 32.5 | 0.087 | 1.7 |
+| bunny | 48 | a | 33.3 | 13.6 | 0.152±0.005 | +0.0% | 0.148 / 0.160 / 0.149 | 1.62 | 33.2 | 0.077 | 1.3 |
+| bunny | 48 | np1 | 33.3 | 15.3 | 0.142±0.008 | -6.6% | 0.137 / 0.153 / 0.137 | 1.64 | 31.8 | 0.092 | 1.7 |
+| bunny | 48 | np3 | 33.3 | 16.1 | 0.142±0.008 | -6.8% | 0.136 / 0.153 / 0.137 | 1.64 | 31.4 | 0.100 | 1.7 |
+| bunny | 48 | np3k0 | 33.3 | 16.2 | 0.137±0.009 | -10.1% | 0.127 / 0.149 / 0.135 | 1.61 | 29.6 | 0.096 | 1.0 |
+| teapot | 16 | a | 15.0 | 4.8 | 0.127±0.005 | +0.0% | 0.134 / 0.124 / 0.124 | 1.49 | 37.5 | 0.047 | 1.0 |
+| teapot | 16 | np1 | 15.0 | 5.8 | 0.126±0.005 | -1.0% | 0.133 / 0.123 / 0.122 | 1.37 | 34.6 | 0.047 | 1.0 |
+| teapot | 16 | np3 | 15.0 | 5.7 | 0.124±0.007 | -2.4% | 0.134 / 0.123 / 0.116 | 1.41 | 34.0 | 0.052 | 1.0 |
+| teapot | 16 | np3k0 | 15.0 | 6.0 | 0.121±0.006 | -4.7% | 0.129 / 0.120 / 0.115 | 1.49 | 32.3 | 0.048 | 1.3 |
+| teapot | 24 | a | 21.7 | 6.6 | 0.114±0.006 | +0.0% | 0.111 / 0.122 / 0.109 | 1.58 | 39.3 | 0.047 | 2.0 |
+| teapot | 24 | np1 | 21.7 | 7.4 | 0.111±0.009 | -2.9% | 0.105 / 0.123 / 0.104 | 1.45 | 37.5 | 0.048 | 1.7 |
+| teapot | 24 | np3 | 21.7 | 7.0 | 0.112±0.009 | -1.8% | 0.107 / 0.125 / 0.104 | 1.23 | 35.8 | 0.050 | 1.3 |
+| teapot | 24 | np3k0 | 21.7 | 7.1 | 0.106±0.009 | -7.0% | 0.100 / 0.119 / 0.099 | 1.27 | 35.2 | 0.051 | 2.0 |
+| teapot | 48 | a | 24.7 | 7.9 | 0.109±0.005 | +0.0% | 0.109 / 0.115 / 0.102 | 1.32 | 37.9 | 0.050 | 2.0 |
+| teapot | 48 | np1 | 24.7 | 9.2 | 0.106±0.007 | -2.1% | 0.105 / 0.116 / 0.098 | 1.25 | 36.4 | 0.052 | 2.3 |
+| teapot | 48 | np3 | 24.7 | 8.3 | 0.109±0.009 | +0.6% | 0.109 / 0.121 / 0.098 | 1.14 | 35.2 | 0.054 | 1.7 |
+| teapot | 48 | np3k0 | 24.7 | 9.4 | 0.101±0.005 | -6.7% | 0.102 / 0.107 / 0.095 | 1.24 | 32.3 | 0.055 | 2.3 |
+
+normalPolish, 48^3 (queue job 115410, studio):
+
+| mesh | budget | variant | prims | time s | Chamfer | vs a | per seed | Haus | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.7 | 2.6 | 0.180±0.003 | +0.0% | 0.179 / 0.184 / 0.178 | 1.62 | 49.8 | 0.095 | 1.0 |
+| suzanne | 16 | np1 | 15.7 | 3.1 | 0.175±0.002 | -3.1% | 0.172 / 0.178 / 0.174 | 1.62 | 48.6 | 0.096 | 1.0 |
+| suzanne | 16 | np3 | 15.7 | 3.3 | 0.170±0.002 | -5.5% | 0.168 / 0.171 / 0.172 | 1.59 | 47.7 | 0.100 | 1.0 |
+| suzanne | 16 | np3k0 | 15.7 | 3.3 | 0.169±0.002 | -6.3% | 0.166 / 0.170 / 0.171 | 1.59 | 47.5 | 0.103 | 1.0 |
+| suzanne | 24 | a | 22.3 | 4.1 | 0.162±0.009 | +0.0% | 0.155 / 0.157 / 0.175 | 1.38 | 48.4 | 0.096 | 1.0 |
+| suzanne | 24 | np1 | 22.3 | 4.9 | 0.158±0.008 | -2.9% | 0.153 / 0.151 / 0.169 | 1.36 | 47.2 | 0.100 | 1.0 |
+| suzanne | 24 | np3 | 22.3 | 4.6 | 0.154±0.009 | -5.3% | 0.148 / 0.147 / 0.166 | 1.26 | 46.6 | 0.106 | 1.0 |
+| suzanne | 24 | np3k0 | 22.3 | 4.6 | 0.151±0.008 | -6.8% | 0.146 / 0.145 / 0.163 | 1.22 | 46.5 | 0.109 | 1.0 |
+| suzanne | 48 | a | 34.0 | 6.2 | 0.146±0.004 | +0.0% | 0.149 / 0.150 / 0.140 | 1.08 | 47.0 | 0.105 | 1.0 |
+| suzanne | 48 | np1 | 34.0 | 7.4 | 0.141±0.005 | -3.6% | 0.144 / 0.145 / 0.134 | 1.07 | 46.0 | 0.112 | 1.0 |
+| suzanne | 48 | np3 | 34.0 | 7.4 | 0.137±0.005 | -6.2% | 0.140 / 0.142 / 0.130 | 1.03 | 45.2 | 0.121 | 1.0 |
+| suzanne | 48 | np3k0 | 34.0 | 7.6 | 0.136±0.005 | -7.3% | 0.139 / 0.140 / 0.128 | 1.08 | 44.7 | 0.120 | 1.0 |
+| bunny | 16 | a | 16.0 | 2.6 | 0.199±0.003 | +0.0% | 0.202 / 0.201 / 0.195 | 1.76 | 39.8 | 0.064 | 1.3 |
+| bunny | 16 | np1 | 16.0 | 3.6 | 0.193±0.001 | -3.2% | 0.194 / 0.194 / 0.191 | 1.69 | 38.6 | 0.063 | 1.3 |
+| bunny | 16 | np3 | 16.0 | 3.7 | 0.193±0.005 | -3.2% | 0.193 / 0.199 / 0.187 | 1.74 | 38.2 | 0.067 | 1.3 |
+| bunny | 16 | np3k0 | 16.0 | 3.9 | 0.191±0.006 | -4.0% | 0.189 / 0.199 / 0.186 | 1.70 | 38.1 | 0.067 | 1.3 |
+| bunny | 24 | a | 24.0 | 4.5 | 0.161±0.004 | +0.0% | 0.161 / 0.156 / 0.165 | 1.64 | 34.6 | 0.076 | 1.3 |
+| bunny | 24 | np1 | 24.0 | 5.4 | 0.156±0.003 | -2.7% | 0.156 / 0.153 / 0.160 | 1.65 | 33.3 | 0.079 | 1.3 |
+| bunny | 24 | np3 | 24.0 | 5.6 | 0.154±0.002 | -3.9% | 0.156 / 0.152 / 0.155 | 1.66 | 32.4 | 0.086 | 1.3 |
+| bunny | 24 | np3k0 | 24.0 | 5.5 | 0.153±0.001 | -4.8% | 0.153 / 0.152 / 0.154 | 1.63 | 32.1 | 0.088 | 1.3 |
+| bunny | 48 | a | 43.7 | 11.0 | 0.128±0.003 | +0.0% | 0.125 / 0.127 / 0.132 | 1.64 | 28.7 | 0.102 | 1.0 |
+| bunny | 48 | np1 | 43.7 | 12.6 | 0.122±0.002 | -4.9% | 0.119 / 0.121 / 0.125 | 1.64 | 26.9 | 0.106 | 1.0 |
+| bunny | 48 | np3 | 43.7 | 12.8 | 0.119±0.004 | -7.0% | 0.115 / 0.117 / 0.125 | 1.63 | 26.2 | 0.115 | 1.0 |
+| bunny | 48 | np3k0 | 43.7 | 12.8 | 0.117±0.004 | -8.6% | 0.114 / 0.115 / 0.122 | 1.64 | 25.8 | 0.116 | 1.0 |
+| teapot | 16 | a | 15.7 | 3.1 | 0.112±0.004 | +0.0% | 0.117 / 0.109 / 0.109 | 1.47 | 34.9 | 0.047 | 1.3 |
+| teapot | 16 | np1 | 15.7 | 3.6 | 0.110±0.003 | -1.5% | 0.114 / 0.108 / 0.108 | 1.45 | 33.7 | 0.046 | 1.7 |
+| teapot | 16 | np3 | 15.7 | 3.6 | 0.111±0.003 | -0.6% | 0.115 / 0.110 / 0.108 | 1.49 | 32.8 | 0.044 | 1.3 |
+| teapot | 16 | np3k0 | 15.7 | 3.6 | 0.109±0.004 | -2.7% | 0.114 / 0.105 / 0.107 | 1.52 | 32.2 | 0.044 | 1.7 |
+| teapot | 24 | a | 21.3 | 4.3 | 0.097±0.001 | +0.0% | 0.098 / 0.098 / 0.096 | 1.41 | 34.5 | 0.058 | 1.0 |
+| teapot | 24 | np1 | 21.3 | 5.1 | 0.097±0.001 | -0.3% | 0.097 / 0.098 / 0.096 | 1.31 | 33.4 | 0.052 | 1.0 |
+| teapot | 24 | np3 | 21.3 | 4.5 | 0.099±0.000 | +1.4% | 0.099 / 0.099 / 0.098 | 1.28 | 32.8 | 0.054 | 1.0 |
+| teapot | 24 | np3k0 | 21.3 | 4.9 | 0.096±0.000 | -1.0% | 0.096 / 0.097 / 0.096 | 1.40 | 33.1 | 0.058 | 2.0 |
+| teapot | 48 | a | 35.3 | 6.5 | 0.094±0.003 | +0.0% | 0.097 / 0.094 / 0.090 | 1.35 | 32.6 | 0.063 | 1.7 |
+| teapot | 48 | np1 | 35.3 | 7.6 | 0.093±0.002 | -1.1% | 0.095 / 0.093 / 0.090 | 1.25 | 31.2 | 0.061 | 1.7 |
+| teapot | 48 | np3 | 35.3 | 7.6 | 0.093±0.003 | -0.4% | 0.097 / 0.093 / 0.090 | 1.26 | 30.9 | 0.063 | 1.7 |
+| teapot | 48 | np3k0 | 35.3 | 7.8 | 0.093±0.002 | -1.1% | 0.096 / 0.092 / 0.090 | 1.30 | 30.8 | 0.062 | 1.7 |
+
+Feature pass, 32^3 (local laptop under Dawn; a and np3 rerun here, so compare within this table):
+
+| mesh | budget | variant | prims | time s | Chamfer | vs a | per seed | Haus | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 3.4 | 0.194±0.006 | +0.0% | 0.198 / 0.198 / 0.186 | 1.39 | 52.3 | 0.083 | 1.0 |
+| suzanne | 16 | np3 | 15.0 | 4.3 | 0.180±0.000 | -7.0% | 0.181 / 0.180 / 0.180 | 1.39 | 49.9 | 0.093 | 1.0 |
+| suzanne | 16 | fp4 | 15.7 | 8.2 | 0.180±0.001 | -7.2% | 0.181 / 0.179 / 0.180 | 1.46 | 49.6 | 0.093 | 1.0 |
+| suzanne | 16 | fp4r | 13.3 | 21.4 | 0.220±0.018 | +13.6% | 0.243 / 0.198 / 0.220 | 2.00 | 59.9 | 0.092 | 1.0 |
+| suzanne | 24 | a | 22.0 | 5.8 | 0.185±0.001 | +0.0% | 0.185 / 0.183 / 0.186 | 1.53 | 49.6 | 0.076 | 1.0 |
+| suzanne | 24 | np3 | 22.0 | 6.5 | 0.168±0.000 | -8.8% | 0.168 / 0.168 / 0.169 | 1.63 | 47.7 | 0.094 | 1.0 |
+| suzanne | 24 | fp4 | 22.0 | 9.3 | 0.168±0.000 | -8.8% | 0.168 / 0.168 / 0.169 | 1.63 | 47.7 | 0.094 | 1.0 |
+| suzanne | 24 | fp4r | 23.3 | 35.1 | 0.158±0.006 | -14.3% | 0.152 / 0.156 / 0.167 | 1.54 | 47.3 | 0.103 | 1.0 |
+| suzanne | 48 | a | 30.0 | 8.4 | 0.180±0.005 | +0.0% | 0.187 / 0.177 / 0.177 | 1.40 | 49.5 | 0.085 | 1.0 |
+| suzanne | 48 | np3 | 30.0 | 9.5 | 0.162±0.006 | -10.2% | 0.170 / 0.156 / 0.160 | 1.28 | 47.0 | 0.102 | 1.0 |
+| suzanne | 48 | fp4 | 30.7 | 19.6 | 0.158±0.002 | -12.6% | 0.157 / 0.156 / 0.160 | 1.24 | 46.8 | 0.104 | 1.0 |
+| suzanne | 48 | fp4r | 30.7 | 19.5 | 0.158±0.002 | -12.6% | 0.157 / 0.156 / 0.160 | 1.24 | 46.8 | 0.104 | 1.0 |
+| bunny | 16 | a | 16.0 | 3.9 | 0.197±0.001 | +0.0% | 0.195 / 0.198 / 0.198 | 1.85 | 39.4 | 0.065 | 2.0 |
+| bunny | 16 | np3 | 16.0 | 4.7 | 0.190±0.004 | -3.4% | 0.194 / 0.185 / 0.192 | 1.71 | 37.2 | 0.072 | 2.0 |
+| bunny | 16 | fp4 | 16.0 | 4.8 | 0.190±0.004 | -3.4% | 0.194 / 0.185 / 0.192 | 1.71 | 37.2 | 0.072 | 2.0 |
+| bunny | 16 | fp4r | 14.0 | 29.4 | 0.206±0.007 | +4.6% | 0.209 / 0.213 / 0.196 | 1.84 | 38.1 | 0.076 | 1.0 |
+| bunny | 24 | a | 23.0 | 6.4 | 0.168±0.007 | +0.0% | 0.167 / 0.160 / 0.178 | 1.64 | 34.6 | 0.067 | 1.7 |
+| bunny | 24 | np3 | 23.0 | 7.1 | 0.158±0.009 | -5.9% | 0.158 / 0.148 / 0.169 | 1.63 | 32.5 | 0.083 | 1.7 |
+| bunny | 24 | fp4 | 23.3 | 11.2 | 0.156±0.006 | -7.1% | 0.158 / 0.148 / 0.163 | 1.63 | 32.2 | 0.086 | 1.3 |
+| bunny | 24 | fp4r | 22.0 | 39.6 | 0.159±0.005 | -5.7% | 0.154 / 0.165 / 0.157 | 1.63 | 32.7 | 0.087 | 1.0 |
+| bunny | 48 | a | 37.7 | 15.4 | 0.144±0.011 | +0.0% | 0.130 / 0.157 / 0.145 | 1.64 | 31.0 | 0.078 | 1.0 |
+| bunny | 48 | np3 | 37.7 | 17.0 | 0.131±0.012 | -9.0% | 0.116 / 0.145 / 0.132 | 1.64 | 27.8 | 0.093 | 1.0 |
+| bunny | 48 | fp4 | 38.3 | 26.4 | 0.129±0.010 | -10.4% | 0.116 / 0.139 / 0.132 | 1.64 | 27.5 | 0.094 | 1.0 |
+| bunny | 48 | fp4r | 37.0 | 25.8 | 0.133±0.005 | -7.6% | 0.128 / 0.139 / 0.132 | 1.63 | 28.0 | 0.095 | 1.3 |
+| teapot | 16 | a | 15.3 | 4.0 | 0.124±0.001 | +0.0% | 0.125 / 0.124 / 0.123 | 1.42 | 36.7 | 0.047 | 1.0 |
+| teapot | 16 | np3 | 15.3 | 4.3 | 0.124±0.002 | -0.3% | 0.122 / 0.123 / 0.126 | 1.32 | 32.9 | 0.050 | 1.0 |
+| teapot | 16 | fp4 | 15.3 | 4.3 | 0.124±0.002 | -0.3% | 0.122 / 0.123 / 0.126 | 1.32 | 32.9 | 0.050 | 1.0 |
+| teapot | 16 | fp4r | 13.7 | 27.8 | 0.139±0.001 | +12.4% | 0.138 / 0.139 / 0.141 | 1.90 | 38.9 | 0.050 | 1.3 |
+| teapot | 24 | a | 21.3 | 7.4 | 0.110±0.006 | +0.0% | 0.108 / 0.118 / 0.103 | 1.48 | 38.7 | 0.048 | 1.7 |
+| teapot | 24 | np3 | 21.3 | 9.5 | 0.107±0.007 | -2.4% | 0.106 / 0.116 / 0.099 | 1.43 | 34.3 | 0.055 | 1.7 |
+| teapot | 24 | fp4 | 21.3 | 18.7 | 0.107±0.007 | -2.4% | 0.106 / 0.116 / 0.099 | 1.43 | 34.3 | 0.055 | 1.7 |
+| teapot | 24 | fp4r | 20.7 | 23.5 | 0.105±0.004 | -4.6% | 0.108 / 0.107 / 0.099 | 1.53 | 32.9 | 0.051 | 1.7 |
+| teapot | 48 | a | 25.0 | 8.3 | 0.109±0.006 | +0.0% | 0.111 / 0.115 / 0.101 | 1.31 | 36.9 | 0.049 | 2.0 |
+| teapot | 48 | np3 | 25.0 | 9.0 | 0.109±0.010 | +0.0% | 0.109 / 0.121 / 0.097 | 1.31 | 35.4 | 0.054 | 2.0 |
+| teapot | 48 | fp4 | 26.3 | 36.6 | 0.108±0.009 | -0.9% | 0.109 / 0.118 / 0.097 | 1.31 | 34.6 | 0.059 | 1.3 |
+| teapot | 48 | fp4r | 26.3 | 40.1 | 0.108±0.009 | -0.9% | 0.109 / 0.118 / 0.097 | 1.31 | 34.6 | 0.059 | 1.3 |
+
+**Reading the stills** (`build/gorgeous/`):
+- Suzanne:
+  - np3 gives more defined brow and cheek forms and cupped ears.
+  - The brow nubs (32^3) and horns (48^3) remain, the neck gets rings, and
+    there are no eyes.
+  - np3k0 is slightly better on Chamfer, but it floats the teapot knob
+    (32^3, budget 24), so the thin-size mask stays.
+  - fp4 at budget 48 turns the brow nubs into one brow arc on some seeds.
+  - fp4r at budget 24 is lumpy (extra small bumps): rejected.
+- Teapot at 32^3: np3 closes the handle at budgets 24 and 48 (the default
+  leaves an open hook).
+- Bunny: np3 gives a sharper haunch and head. One studio seed (b48 s3)
+  thinned an ear base into a second component; this is why the guard grid
+  is now finer.
+- Hosts differ again: the local suzanne-24 default is 0.185 vs 0.181 on
+  studio, and the seed-1 looks differ (nubs vs bulges). Seeds spread 1-8 %.
+
+**Not done: (a) radius lower bound in the refine, (d) budget use.**
+- (a): the normal map puts the missing detail below the thickness floor, so
+  a hard floor would remove feature detail, not add it.
+- (d): budget 48 stops at 25-35 primitives because the extension's 0.3 %
+  per primitive gain test sees no distance gain. The feature pass is the
+  normal-error-driven way to use the rest of the budget, and its gain was
+  small.
+
+**Checks.** `tests/fit-feature-pass.test.ts` covers:
+- per-sample normal angles: ~0 on the target, large near missing bumps
+- clusters on the kept side of the mirror plane, with the right normal
+- candidates above the minimum radius
+- a feature pass on a ball with two bumps: it adds one mirrored pair that
+  lowers the normal loss, with the first link frozen
+- room 0 or a failing guard returns the start unchanged
+- normalPolish 0 and featurePass 0 are bit-identical to the default
+- normalPolish lowers the normal loss
+- featurePass stays within the budget
+
+The normal term's gradient against finite differences is covered by
+`tests/fit-normal-loss.test.ts`. `npm test` (618 pass) and
+`npm run typecheck` pass.
+
+**Unverified.**
+- The browser app: the options are not in the UI. The polish runs on the CPU
+  and adds about 1 s per fit; the feature pass adds 5-30 s.
+- The 64^3 guard was added after the queue sweeps, and part-way through the
+  local feature-pass sweep, so the later cells of that sweep (bunny, teapot)
+  ran with it. It can only reject a polish.

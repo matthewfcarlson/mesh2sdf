@@ -151,3 +151,16 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 ### What went wrong
 - Frame 0 of the fly-in showed a faint ground shadow: the first piece counts as launched at t=0 but is still off-screen, and its soft shadow lands on the visible ground. `makeFlyInApplier` now renders only the prefix up to the last launched piece that is on screen or has landed (`enteredCount`); frame 0 is a plain empty scene (checked under Dawn).
 - The on-page "RMS ... vox" readout said little about the surface. It is replaced by surface Chamfer (`src/fit/surface-chamfer.ts`, reduced sampling, main thread) in the status line and the fit info. The page code is not verified in a browser.
+
+## 2026-11-30 (evening): normals in the polish, feature pass
+
+### What went wrong
+- Still no Suzanne eyes. A normal-error map (`fit-residual-map.ts --normal`) shows why: the remaining error is on the eye-ring, brow and ear rims, bands about one vox32 wide. At the app's 32^3 they are sub-voxel, so fitting them needs thin primitives, which is the look the user rejected.
+- The normal term in the polish (`normalPolish`) gave the best metrics in several rounds: Chamfer -5 to -11 % on suzanne, normal p90 lower everywhere, and at 32^3 the teapot handle closes into a ring. But it makes fits rougher (+5-27 %): neck rings and bumpier brows. Suzanne is more defined, not clearly better, so it stays opt-in. Chamfer rewarded it again; the stills did not.
+- The first feature pass refined the whole tree after seeding. It cut the teapot handle and floated the knob, and the 32^3 component guard missed it. Fixed by moving only the new links. A studio seed also thinned a bunny ear base into a second component under the normal term, so the guard now runs on a grid of at least 64^3.
+- I edited the guard while the local feature-pass sweep was running (the same mistake as before: mixed code versions in one sweep). It only affects the later bunny / teapot cells, and the guard can only reject. Noted in `RESEARCH.md`.
+- Holding budget back for the feature pass (`featureReserve`) made budget 16 worse by 12-14 % and suzanne-24 lumpy.
+- The queue's single GPU slot ran one sweep at a time (~35 min each), so I ran one sweep on the laptop (load ~4-6).
+
+### What the user would still dislike
+- No default change. The brow nubs and horns remain, there are no eyeballs, and the opt-in that sharpens features also adds lumps.
