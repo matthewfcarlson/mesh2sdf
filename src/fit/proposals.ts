@@ -291,7 +291,7 @@ export function orientedCylinder(c: V3, a: V3, r: number, hh: number): SdfNode {
 }
 
 /** Torus with axis `a` (local Y) at centre c. */
-function orientedTorus(c: V3, a: V3, major: number, minor: number): SdfNode {
+export function orientedTorus(c: V3, a: V3, major: number, minor: number): SdfNode {
   const x = perpendicular(a);
   return translate(rotate(torus(major, minor), ...quatFromFrame(x, a)), ...c);
 }

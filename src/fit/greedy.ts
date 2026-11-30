@@ -67,6 +67,7 @@ import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from '.
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
 import { linkMask, mirrorGroups, removalCosts, removalNeighbours, type Removal, type RemovalCost } from './prune';
 import { ellipsoidInitTree } from './ellipsoid-init';
+import { featurePass } from './feature-pass';
 import { insideComponents, makeRoughnessProbe, nearSurfaceErrorQuantile, treeRoughness } from './roughness';
 import { DEFAULT_KINDS, generatorKinds, hasExtraKinds, PEAK_KINDS, withKindVariants, type PrimitiveKind } from './kinds';
 
@@ -330,6 +331,30 @@ export interface FitOptions {
   roughnessPolishKeepThin?: number;
   /** roughnessPolish keeps the blend widths of smooth cuts (SMOOTH_SUBTRACT k) fixed: a wider cut blend removes material. Default false. */
   roughnessPolishKeepCuts?: boolean;
+  /**
+   * Normal agreement inside the polish (RESEARCH.md 2026-11-30 "normal-aware
+   * polish"): adds normalPolish * voxel^2 * mean(1 - n_ref . n_fit) over
+   * near-surface samples (normal-loss.ts NormalObjective) to the roughness
+   * polish's objective, with the same guards and masks. The distance loss is
+   * blind to orientation errors (soft eyes, brow ridges). Runs the polish even
+   * when roughnessPolish is 0. Default 0 (off).
+   */
+  normalPolish?: number;
+  /** Finite-difference step of normalPolish's fit gradient (voxels); default 0.5 */
+  normalPolishStep?: number;
+  /**
+   * Feature pass after the polish (feature-pass.ts): seeds up to this many
+   * primitives where the fit's normals disagree with the reference, accepted
+   * on normal-loss gain. Needs room under maxPrimitives (see featureReserve).
+   * Default 0 (off).
+   */
+  featurePass?: number;
+  /** Allowed relative roughness rise of a feature (negative: no roughness test); default 0.05 */
+  featureMaxRoughnessRise?: number;
+  /** Primitives the extension leaves free for the feature pass; default 0 */
+  featureReserve?: number;
+  /** Normal weight of the feature pass's refines (x voxel^2); default normalPolish or 3 */
+  featureNormalWeight?: number;
   /**
    * Smallest primitive the extension may add: candidates whose bounding
    * radius is below this many voxels are dropped. Default 0 (off).
@@ -2018,7 +2043,8 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     }
     // Extend in each mode (hard chain / smooth appends), then replace pass
     // and smoothing; the best finished tree wins.
-    const modes = extendGain > 0 && countPrimitives(out.res.tree) < maxPrims ? extendModes : [null];
+    const extLimit = Math.max(1, maxPrims - Math.max(0, options.featureReserve ?? 0));
+    const modes = extendGain > 0 && countPrimitives(out.res.tree) < extLimit ? extendModes : [null];
     // Residual importance sampling: redraw from the start tree's residual, refit
     // it on the new samples; with a single extension mode also every residualEvery adds.
     if (modes[0] !== null && redraw(out.res.tree)) {
@@ -2029,11 +2055,11 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
       if (k !== null) {
         emit({
           type: 'stage', stage: 'extend',
-          message: `extending ${countPrimitives(out.res.tree)} -> ${maxPrims} primitives (${k > 0 ? `smooth, k ${k} vox` : 'hard chain'}` +
+          message: `extending ${countPrimitives(out.res.tree)} -> ${extLimit} primitives (${k > 0 ? `smooth, k ${k} vox` : 'hard chain'}` +
             `${mirror ? `, mirror ${'xyz'[mirror.axis]} = ${mirror.center.toPrecision(3)}` : ''})`,
         });
       }
-      const o = k === null ? { ...out } : yield* extendGreedy(out.res, out.history, maxPrims, k, redrawEvery);
+      const o = k === null ? { ...out } : yield* extendGreedy(out.res, out.history, extLimit, k, redrawEvery);
       // Replace moves: re-fit each primitive against the rest of the tree frozen,
       // starting from fresh proposals on what the rest gets wrong (and from itself).
       if (passes > 0 && !normalTerm && treeToChain(o.res.tree)) {
@@ -2063,34 +2089,65 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
   });
   if (polished.loss < current.loss) current = polished;
 
-  // Roughness in the loss (CPU polish, see FitOptions.roughnessPolish).
+  // Roughness in the loss (CPU polish, see FitOptions.roughnessPolish), with
+  // the optional normal term (normalPolish).
   const rp = options.roughnessPolish ?? 0;
-  if (rp > 0) {
-    emit({ type: 'stage', stage: 'polish', message: `roughness polish (weight ${rp})` });
-    const set = importance ? makeSet({ ...options.sampling, band, curvatureWeight: 0, residualWeight: 0 }) : samples;
-    const probe = makeRoughnessProbe(set, vs, { count: options.roughnessPolishProbe ?? 1024, seed: 5 });
-    const ties = tiesOf({ param: current.param, raw: current.raw });
+  const np = options.normalPolish ?? 0;
+  const R = field.resolution;
+  const compsOf = (t: SdfNode) => insideComponents(evaluateTreeOnField(t, field, points), R);
+  const p99 = (t: SdfNode) => nearSurfaceErrorQuantile(evaluateNode(t, samples), samples, band);
+  const roughProbeOf = lazy(() => makeRoughnessProbe(importance ? makeSet({ ...options.sampling, band, curvatureWeight: 0, residualWeight: 0 }) : samples, vs, { count: options.roughnessPolishProbe ?? 1024, seed: 5 }));
+  const normalTermOf = (w: number): NormalTermOptions => {
+    if (!samples.nx) attachNormals(samples, referenceNormals(field));
+    return { weight: w * vs * vs, band, h: (options.normalPolishStep ?? 0.5) * vs, maxSamples: options.normalMaxSamples ?? 1500, seed: 11 };
+  };
+  const roughnessPolishOf = (cur: RefineResult, label: string): RefineResult => {
+    emit({ type: 'stage', stage: 'polish', message: `${label} (weight ${rp}${np > 0 ? `, normal ${np}` : ''})` });
+    const polishNormal = np > 0 ? normalTermOf(np) : undefined;
+    const ties = tiesOf({ param: cur.param, raw: cur.raw });
     // (the template carries the current values: thinSizeMask reads thickness from it)
-    const polishParam = parameterize(current.tree).param;
+    const polishParam = parameterize(cur.tree).param;
     const polishMask = options.roughnessPolishParams === 'blends' ? blendMask(polishParam)
       : thinSizeMask(polishParam, (options.roughnessPolishKeepThin ?? 0) * vs, !!options.roughnessPolishKeepCuts);
-    const r = refine({ param: current.param, raw: current.raw }, samples, {
-      ...common, normalTerm: undefined, lr: lr * 0.5, iterations: options.roughnessPolishIterations ?? 150, patience: 30, tolerance: 1e-4,
-      roughnessTerm: { probe, weight: rp * vs * vs }, ...(ties ? { ties } : {}),
+    const r = refine({ param: cur.param, raw: cur.raw }, samples, {
+      ...common, normalTerm: polishNormal, lr: lr * 0.5, iterations: options.roughnessPolishIterations ?? 150, patience: 30, tolerance: 1e-4,
+      ...(rp > 0 ? { roughnessTerm: { probe: roughProbeOf(), weight: rp * vs * vs } } : {}), ...(ties ? { ties } : {}),
       mask: polishMask,
     });
     const L = makeObjective(r.param, samples).distanceLoss(r.raw);
     // Guards: the polish must not split the shape (significant inside
     // components on the field grid) nor open large local errors (p99 of the
     // near-surface error), the two ways a roughness prior removes thin parts.
-    const R = field.resolution;
-    const compsOf = (t: SdfNode) => insideComponents(evaluateTreeOnField(t, field, points), R);
-    const p99 = (t: SdfNode) => nearSurfaceErrorQuantile(evaluateNode(t, samples), samples, band);
-    const c0 = compsOf(current.tree), c1 = compsOf(r.tree);
-    const e0 = p99(current.tree), e1 = p99(r.tree);
+    const c0 = compsOf(cur.tree), c1 = compsOf(r.tree);
+    const e0 = p99(cur.tree), e1 = p99(r.tree);
     const ok = c1 <= c0 && e1 <= e0 * ROUGH_POLISH_P99_SLACK + 0.1 * vs;
-    emit({ type: 'stage', stage: 'polish', message: `roughness polish ${ok ? 'kept' : 'rejected'} (components ${c0} -> ${c1}, p99 error ${(e0 / vs).toFixed(2)} -> ${(e1 / vs).toFixed(2)} vox)` });
-    if (ok) current = { ...r, loss: L, distanceLoss: L };
+    emit({ type: 'stage', stage: 'polish', message: `${label} ${ok ? 'kept' : 'rejected'} (components ${c0} -> ${c1}, p99 error ${(e0 / vs).toFixed(2)} -> ${(e1 / vs).toFixed(2)} vox)` });
+    return ok ? { ...r, loss: L, distanceLoss: L } : cur;
+  };
+  if (rp > 0 || np > 0) current = roughnessPolishOf(current, 'roughness polish');
+
+  // Feature pass (feature-pass.ts): seed primitives where the normals are wrong,
+  // then polish again (same masks and guards).
+  const fpN = Math.min(options.featurePass ?? 0, maxPrims - countPrimitives(current.tree));
+  if (fpN > 0) {
+    const fw = options.featureNormalWeight ?? (np > 0 ? np : 3);
+    const fp = featurePass(current, samples, {
+      voxel: vs, mirror, room: fpN,
+      normalTerm: normalTermOf(fw),
+      refine: { lengthScale: extent, lr: lr * 0.5, iterations: 120, patience: 30, tolerance: 1e-4, ...(rp > 0 ? { roughnessTerm: { probe: roughProbeOf(), weight: rp * vs * vs } } : {}) },
+      tiesOf: (t) => tiesOf(t),
+      ...(options.featureMaxRoughnessRise !== undefined && options.featureMaxRoughnessRise < 0 ? {} : {
+        roughness: (t: SdfNode) => treeRoughness(t, roughProbeOf()), maxRoughnessRise: options.featureMaxRoughnessRise ?? 0.05,
+      }),
+      guard: (a, b) => compsOf(b) <= compsOf(a) && p99(b) <= p99(a) * ROUGH_POLISH_P99_SLACK + 0.1 * vs,
+      log: (m) => emit({ type: 'stage', stage: 'polish', message: m }),
+    });
+    if (fp.added.length) {
+      const L = makeObjective(fp.res.param, samples).distanceLoss(fp.res.raw);
+      current = { ...fp.res, loss: L, distanceLoss: L };
+      emit({ type: 'stage', stage: 'polish', message: `feature pass added ${fp.added.join(', ')}` });
+      if (rp > 0 || np > 0) current = roughnessPolishOf(current, 'feature polish');
+    }
   }
 
   // Optional decaying distance clamp: refine against min(max(d, -c), c) for a

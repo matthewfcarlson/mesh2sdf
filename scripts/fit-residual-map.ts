@@ -23,6 +23,8 @@ const MESH = arg('mesh', 'suzanne');
 const FIT = arg('fit', '');
 const OUT = arg('out', 'build/feat/res.png');
 const SCALE = Number(arg('scale', '1.5'));
+// --normal: colour by the angle between the fit's gradient and the mesh face normal (white < 15 deg, red at 60+)
+const NORMAL = process.argv.includes('--normal');
 const W = 512, H = 384;
 
 function crc32(buf: Uint8Array): number {
@@ -53,7 +55,7 @@ const fr = frameBounds(mesh.bounds);
 const out = new Uint8Array(2 * W * H * 4);
 for (const [vi, az] of [0, 40].entries()) {
   const cam = cameraBasis({ azimuth: az, elevation: 12, distance: 2.6 }, fr.target, fr.radius);
-  const hits: { px: number; py: number; shade: number }[] = [];
+  const hits: { px: number; py: number; shade: number; n: number[] }[] = [];
   const pts = { x: [] as number[], y: [] as number[], z: [] as number[] };
   for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
     const d = rayDirection(cam, W / H, ((px + 0.5) / W) * 2 - 1, 1 - ((py + 0.5) / H) * 2);
@@ -61,15 +63,33 @@ for (const [vi, az] of [0, 40].entries()) {
     const o = (py * 2 * W + vi * W + px) * 4;
     if (!hit) { out[o] = 30; out[o + 1] = 34; out[o + 2] = 44; out[o + 3] = 255; continue; }
     const l = Math.hypot(...hit.n) || 1;
-    hits.push({ px, py, shade: 0.55 + 0.45 * Math.abs((hit.n[0] * 0.5 + hit.n[1] * 0.8 + hit.n[2] * 0.6) / (l * 1.118)) });
+    // (face normal oriented toward the camera)
+    const sgn = hit.n[0] * d[0] + hit.n[1] * d[1] + hit.n[2] * d[2] > 0 ? -1 / l : 1 / l;
+    hits.push({ px, py, shade: 0.55 + 0.45 * Math.abs((hit.n[0] * 0.5 + hit.n[1] * 0.8 + hit.n[2] * 0.6) / (l * 1.118)), n: hit.n.map((v: number) => v * sgn) });
     pts.x.push(cam.eye[0] + hit.t * d[0]); pts.y.push(cam.eye[1] + hit.t * d[1]); pts.z.push(cam.eye[2] + hit.t * d[2]);
   }
-  const f = evaluateNode(fit.tree, { x: Float64Array.from(pts.x), y: Float64Array.from(pts.y), z: Float64Array.from(pts.z) });
+  const P = { x: Float64Array.from(pts.x), y: Float64Array.from(pts.y), z: Float64Array.from(pts.z) };
+  const f = evaluateNode(fit.tree, P);
+  // fit gradient by central differences (step 0.25 vox32)
+  const hs = 0.25 * vox32;
+  const sh = (ax: 'x' | 'y' | 'z', s: number) => evaluateNode(fit.tree, { ...P, [ax]: P[ax].map((v) => v + s) });
+  const G = NORMAL ? (['x', 'y', 'z'] as const).map((ax) => { const a = sh(ax, hs), b2 = sh(ax, -hs); return a.map((v, i) => v - b2[i]); }) : null;
+  const angles: number[] = [];
   const tiles = new Float64Array(16), cnt = new Float64Array(16);
   hits.forEach((h, i) => {
-    const r = f[i] / vox32;
-    const t = Math.max(-1, Math.min(1, r / SCALE));
-    const c = Math.abs(r) < 0.1 ? [1, 1, 1] : t > 0 ? [1 - t, 1 - 0.6 * t, 1] : [1, 1 + t, 1 + t];
+    let r = f[i] / vox32;
+    let c: number[];
+    if (G) {
+      const g = [G[0][i], G[1][i], G[2][i]], gl = Math.hypot(...g) || 1;
+      const ang = (Math.acos(Math.max(-1, Math.min(1, (g[0] * h.n[0] + g[1] * h.n[1] + g[2] * h.n[2]) / gl))) * 180) / Math.PI;
+      angles.push(ang);
+      r = ang;
+      const t = Math.max(0, Math.min(1, (ang - 15) / 45));
+      c = [1, 1 - t, 1 - t];
+    } else {
+      const t = Math.max(-1, Math.min(1, r / SCALE));
+      c = Math.abs(r) < 0.1 ? [1, 1, 1] : t > 0 ? [1 - t, 1 - 0.6 * t, 1] : [1, 1 + t, 1 + t];
+    }
     const o = (h.py * 2 * W + vi * W + h.px) * 4;
     for (let k = 0; k < 3; k++) out[o + k] = Math.round(255 * c[k] * h.shade);
     out[o + 3] = 255;
@@ -77,7 +97,8 @@ for (const [vi, az] of [0, 40].entries()) {
     tiles[ti] += Math.abs(r); cnt[ti]++;
   });
   if (vi === 0) {
-    console.log('front mean |f| (vox32) per tile (rows top to bottom):');
+    if (G) { const a = [...angles].sort((x, y) => x - y); console.log(`front normal angle mean ${(a.reduce((x, y) => x + y, 0) / a.length).toFixed(1)} p90 ${a[Math.floor(0.9 * a.length)].toFixed(1)} deg`); }
+    console.log(`front mean ${G ? 'normal angle (deg)' : '|f| (vox32)'} per tile (rows top to bottom):`);
     for (let r = 0; r < 4; r++) console.log(Array.from({ length: 4 }, (_, c) => (cnt[r * 4 + c] ? (tiles[r * 4 + c] / cnt[r * 4 + c]).toFixed(2) : '  - ')).join(' '));
   }
 }

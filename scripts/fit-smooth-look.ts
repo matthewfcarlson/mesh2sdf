@@ -146,6 +146,18 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   if2m: { initMinThickness: 2, minPrimitiveThickness: 2, thinPartOpenness: 0.7 },
   if2g: { initMinThickness: 2, initThinGuard: true },
   if2gm: { initMinThickness: 2, initThinGuard: true, minPrimitiveThickness: 2, thinPartOpenness: 0.7 },
+  // normal agreement in the polish (RESEARCH.md 2026-11-30 "normal-aware polish")
+  np03: { normalPolish: 0.3 },
+  np1: { normalPolish: 1 },
+  np3: { normalPolish: 3 },
+  np10: { normalPolish: 10 },
+  np3r0: { normalPolish: 3, roughnessPolish: 0 },
+  np3k0: { normalPolish: 3, roughnessPolishKeepThin: 0 },
+  // feature pass (seeds where the normals are wrong) on top of np3
+  fp4: { normalPolish: 3, featurePass: 4 },
+  fp4r: { normalPolish: 3, featurePass: 4, featureReserve: 4 },
+  fp4x: { normalPolish: 3, featurePass: 4, featureMaxRoughnessRise: -1 },
+  fp4rx: { normalPolish: 3, featurePass: 4, featureReserve: 4, featureMaxRoughnessRise: -1 },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
@@ -248,7 +260,7 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
     ? (() => { const j = JSON.parse(fs.readFileSync(path.join(FROM, `${v}-s${seed}.json`), 'utf-8')); return { tree: j.tree, primitiveCount: j.primitives }; })()
     : await fitMeshGpu(new GpuRefiner(device), field, {
       maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed, ...VARIANT_SAMPLING[v] }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2,
-      onProgress: (p: any) => { if (p.type === 'stage' && /roughness polish .*\(|init thickness floor/.test(p.message)) console.log(`  ${v}-s${seed}: ${p.message}`); },
+      onProgress: (p: any) => { if (p.type === 'stage' && /roughness polish .*\(|init thickness floor|feature/.test(p.message)) console.log(`  ${v}-s${seed}: ${p.message}`); },
       ...VARIANT_OPTS[v],
     });
   const secs = (performance.now() - t0) / 1000;
