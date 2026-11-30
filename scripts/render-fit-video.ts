@@ -3,7 +3,7 @@
  *
  *   npx vite-node scripts/render-fit-video.ts [-- --mesh suzanne --res 48 --budget 100 --styles grow,flyin
  *     --out out/videos --cache out/videos/suzanne-fit.json --w 1280 --h 720 --fps 30 --preset Rain --seed 1
- *     --seconds 0.45 --hold 0.1 --final-hold 2 --crf 18 --check 0 --colors 1]
+ *     --elevation 16 --seconds 0.45 --hold 0.1 --final-hold 2 --crf 18 --check 0 --colors 1]
  *
  * 1. Fits the mesh on the GPU backend (fitMeshGpu, UI defaults: hybrid samples,
  *    default kinds, symmetry 'auto') at --res^3, or loads the cached tree from
@@ -55,7 +55,9 @@ const FFMPEG = arg('ffmpeg', process.env.FFMPEG ?? 'ffmpeg');
 /** Camera distance in scene radii (the view's default is 4; the on-page wheel zoom changes it the same way) */
 const DISTANCE = Number(arg('distance', '3'));
 /** Azimuth of the last frame (0 looks from +Z, suzanne's face side); the start azimuth is derived from it */
-const END_AZIMUTH = Number(arg('end-azimuth', '25'));
+const END_AZIMUTH = Number(arg('end-azimuth', '350'));
+/** Camera elevation, degrees (the animation panel default is 20; lower reads Suzanne's face better at the end) */
+const ELEVATION = Number(arg('elevation', '16'));
 fs.mkdirSync(OUT, { recursive: true });
 
 const { create, globals } = await import('webgpu');
@@ -163,7 +165,7 @@ for (const style of STYLES) {
     secondsPerPrimitive: Number(arg('seconds', String(Math.max(timing.secondsPerPrimitive, 0.45)))),
     holdSeconds: Number(arg('hold', String(Math.max(timing.holdSeconds, 0.1)))),
     finalHoldSeconds: Number(arg('final-hold', '2')),
-    fps: FPS, width: W, height: H,
+    fps: FPS, width: W, height: H, elevation: ELEVATION,
   });
   const view = new RaymarchView(device, { width: W, height: H });
   view.setStyle(STYLE);
