@@ -173,3 +173,20 @@ describe('importance-sampled shells', () => {
     expect(stages).toContain('resample');
   });
 });
+
+describe('importance sampling defaults', () => {
+  // RESEARCH.md 2026-11-29 "hybrid sampling as a large-budget default": re-measured at 32 / 64
+  // after mirror ties; Chamfer drops but roughness and (teapot 64) components rise, so it stays off.
+  it('curvature / residual sampling stays opt-in at every budget', async () => {
+    const { resolveCleanDefaults, resolveLargeBudgetDefaults } = await import('../src/fit/greedy');
+    for (const n of [8, 16, 24, 32, 48, 64, 128]) {
+      for (const sampling of [{ mode: 'hybrid' as const }, 'surface' as const, undefined]) {
+        const o = resolveLargeBudgetDefaults(resolveCleanDefaults({ maxPrimitives: n, sampling }));
+        const s = typeof o.sampling === 'object' ? o.sampling : {};
+        expect(s.curvatureWeight).toBeUndefined();
+        expect(s.residualWeight).toBeUndefined();
+        expect(s.importanceBias).toBeUndefined();
+      }
+    }
+  });
+});

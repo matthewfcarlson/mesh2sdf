@@ -97,3 +97,12 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would still dislike
 - Suzanne's eyes and snout are still soft ellipsoid blobs; sharper kinds alone do not fix this without an init that proposes them.
+
+## 2026-11-29 (night): hybrid sampling as a default, re-measured
+
+### What happened
+- Curvature + residual sampling again lowers Chamfer (-3 to -7 %) at 32 and 64, but at 32 it makes suzanne and the bunny rougher (+11-12 % roughness, bumpier cheeks / chin in the stills) and at 64 the teapot gains nothing while gaining primitives and a floating component. Left off; a test pins it off.
+- The 64 numbers matched the earlier run exactly, a useful check that tasks 1 and 2 did not change the large-budget path.
+
+### What the user would dislike
+- Chamfer keeps rewarding "more pieces"; the sampling change would have been an easy metric win that looks worse. Judge by roughness and the stills first.

@@ -1969,3 +1969,48 @@ k-means cluster when its covariance says so); not tried.
 Unverified: the browser app (tree-view icons for the new kinds, the raymarch
 view in a browser, exported pages with the new kinds; the Shadertoy GLSL is
 only checked by the Node interpreter).
+
+## 2026-11-29: hybrid sampling as a large-budget default? (status)
+
+Question: turn on `sampling: { curvatureWeight: 1, residualWeight: 1 }`
+(unbiased, "cr1") for budgets above 24, re-measured with mirror ties and the
+new kinds in the code. **Answer: no; it stays opt-in** (pinned by
+`tests/surface-importance.test.ts` "importance sampling defaults").
+
+`scripts/fit-smooth-look.ts --variants a,cr1 --seeds 1,2,3 --ref`, current
+defaults (32: clean recipe with full mirror ties; 64: large-budget smooth
+look, no ties), GPU under Node + Dawn, 48^3, vox32, mean of 3 seeds; sheets
+`build/samp/<mesh>-b<budget>/`:
+
+| mesh | budget | variant | prims | time s | Chamfer | Haus | P | R | normal p90 | rough | comps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 32 | a | 29.3 | 6.1 | 0.151±0.008 | 1.41 | 0.139 | 0.164 | 47.4 | 0.127 | 1.0 |
+| suzanne | 32 | cr1 | 31.0 | 4.2 | 0.144±0.007 | 1.21 | 0.134 | 0.153 | 49.7 | 0.141 | 1.0 |
+| bunny | 32 | a | 29.3 | 6.2 | 0.147±0.003 | 1.63 | 0.148 | 0.147 | 32.3 | 0.105 | 1.3 |
+| bunny | 32 | cr1 | 32.0 | 8.7 | 0.136±0.007 | 1.66 | 0.136 | 0.135 | 31.3 | 0.118 | 1.0 |
+| teapot | 32 | a | 30.3 | 4.7 | 0.092±0.002 | 1.26 | 0.082 | 0.102 | 32.6 | 0.071 | 1.7 |
+| teapot | 32 | cr1 | 29.7 | 4.5 | 0.089±0.006 | 1.19 | 0.081 | 0.099 | 32.1 | 0.070 | 1.7 |
+| suzanne | 64 | a | 64.0 | 9.6 | 0.124±0.002 | 1.09 | 0.118 | 0.129 | 48.3 | 0.224 | 1.0 |
+| suzanne | 64 | cr1 | 64.0 | 10.3 | 0.118±0.003 | 0.99 | 0.112 | 0.123 | 46.6 | 0.218 | 1.0 |
+| bunny | 64 | a | 61.7 | 13.1 | 0.117±0.002 | 1.65 | 0.122 | 0.112 | 29.7 | 0.184 | 1.0 |
+| bunny | 64 | cr1 | 64.0 | 23.6 | 0.109±0.002 | 1.63 | 0.113 | 0.105 | 29.5 | 0.193 | 1.0 |
+| teapot | 64 | a | 47.0 | 6.9 | 0.091±0.014 | 1.01 | 0.087 | 0.096 | 33.3 | 0.119 | 1.3 |
+| teapot | 64 | cr1 | 54.0 | 10.9 | 0.091±0.012 | 1.01 | 0.088 | 0.095 | 32.9 | 0.116 | 1.7 |
+
+(The 64 rows reproduce the earlier "hybrid importance sampling" table to the
+last digit: neither the ties, which are off above 48, nor the opt-in kinds
+touch that path, and the GPU fits are deterministic.)
+
+**Reading.** cr1 lowers Chamfer at 32 (suzanne -5 %, bunny -7 %, teapot
+-3 %) and at 64 on suzanne / bunny (-5 / -7 %), but:
+- at 32 it is rougher on suzanne and bunny (0.141 vs 0.127, 0.118 vs 0.105,
+  +11-12 %; roughness is the measure that tracks the eye) and the suzanne
+  still shows bumpy cheeks and a knobbier chin; it also fills more of the
+  budget (31-32 vs 29 primitives), so part of the Chamfer gain is extra
+  primitives, not better ones;
+- at 64 the teapot gains nothing, takes 7 more primitives and has more
+  components (1.7 vs 1.3); bunny is rougher (0.193 vs 0.184) and 1.8x
+  slower.
+This fails the "wins without extra components / pieces" bar. **No default
+change.** It remains a good opt-in for Chamfer at budget 64 on organic
+meshes.
