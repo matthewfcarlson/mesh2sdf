@@ -145,3 +145,9 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would still dislike
 - No default change again. At 32^3 the brow bumps are still visible, only reshaped, and the opt-in costs about 3-6 % Chamfer on suzanne / bunny.
+
+## 2026-11-30 (later still): fly-in frame 0 shadow, Chamfer readout
+
+### What went wrong
+- Frame 0 of the fly-in showed a faint ground shadow: the first piece counts as launched at t=0 but is still off-screen, and its soft shadow lands on the visible ground. `makeFlyInApplier` now renders only the prefix up to the last launched piece that is on screen or has landed (`enteredCount`); frame 0 is a plain empty scene (checked under Dawn).
+- The on-page "RMS ... vox" readout said little about the surface. It is replaced by surface Chamfer (`src/fit/surface-chamfer.ts`, reduced sampling, main thread) in the status line and the fit info. The page code is not verified in a browser.

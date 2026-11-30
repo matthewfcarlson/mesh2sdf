@@ -2,6 +2,7 @@
  * SDF Mesh Approximation - Main Entry Point
  */
 
+import { surfaceChamfer } from './fit/surface-chamfer';
 import { initWebGPU, GPUContext, WebGPUError } from './webgpu';
 import {
   loadOBJFromFile,
@@ -186,8 +187,15 @@ async function finishFit(res: FitResultMessage): Promise<void> {
   const vs = df.voxelSize;
   const rms = Math.sqrt(loss.mse);
   const near = Math.sqrt(loss.nearSurfaceMse);
+  // surface Chamfer (mean of precision + recall) in fit-grid voxels; reduced sampling, main thread
+  let chamferText = '';
+  if (currentMesh) {
+    await new Promise((r) => setTimeout(r, 0)); // let the 3D view paint first
+    chamferText = `${surfaceChamfer(currentMesh, res.tree, vs).chamferVox.toFixed(2)}`;
+  }
   fitInfo.textContent =
     `Loss (${df.resolution}^3 grid, GPU compare)\n` +
+    (chamferText ? `  Surface Chamfer ${chamferText} vox (mean of precision + recall; fit-grid voxels)\n` : '') +
     `  RMS ${rms.toPrecision(3)} (${(rms / vs).toFixed(2)} vox), max ${loss.maxError.toPrecision(3)} (${(loss.maxError / vs).toFixed(2)} vox)\n` +
     `  near-surface RMS ${near.toPrecision(3)} (${(near / vs).toFixed(2)} vox)\n` +
     `Primitives (${listPrimitives(res.tree).length}):\n` +
@@ -198,7 +206,7 @@ async function finishFit(res: FitResultMessage): Promise<void> {
     `Fit done in ${(res.elapsedMs / 1000).toFixed(1)}s on ${res.fitResolution}^3 grid` +
       `${res.backend ? ` (${res.backend.toUpperCase()}${res.sampling ? `, ${res.sampling} samples` : ''}` +
         `${res.farFieldWeight ? `, far-field weight ${res.farFieldWeight}` : ''})` : ''}; ` +
-      `RMS ${(rms / vs).toFixed(2)} voxels`
+      (chamferText ? `surface Chamfer ${chamferText} voxels` : `RMS ${(rms / vs).toFixed(2)} voxels`)
   );
 }
 
