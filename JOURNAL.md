@@ -106,3 +106,17 @@ Next experiment this suggests: hybrid sample density = a * area + b * area * |me
 
 ### What the user would dislike
 - Chamfer keeps rewarding "more pieces"; the sampling change would have been an easy metric win that looks worse. Judge by roughness and the stills first.
+
+## 2026-11-29 (late night): roughness in the loss, thin-part guards
+
+### What worked
+- A residual map (fit distance painted on the mesh) showed that the soft eyes, brow horns and lumpy jaw are not distance errors (all within ~0.2 vox32). They are curvature / normal errors that the loss cannot see. A roughness term in the Adam loss (a final CPU polish) is the first change that smooths the snout crease and the jaw without losing Chamfer on suzanne. With guards it is now the clean-recipe default: roughness -10 to -30 % on every mesh, budget and resolution.
+
+### What failed
+- The unguarded polish cut the teapot handle off (components 1.7 -> 2.3), because the roughness prior thins and blends away thin parts. A grid component check could not catch it (the handle is only attached at 128^3). Freezing thin sizes alone did not fix it either; freezing thin sizes and the smooth-cut widths did. The kept version is therefore weaker on suzanne than the unguarded one.
+- Banning thin primitives (minPrimitiveThickness) removes the horns and gives eye balls, the best-looking suzanne so far. But it costs 6-10 % Chamfer and at 32^3 turns the teapot handle into a floating blob, so it is opt-in only.
+- Existing knobs did not help: wider blends, no subtracts, fewer init clusters, a larger minimum size, torus. Several of them floated the ears.
+- The worktree guard refused several multi-line inline commands, and one sweep was killed mid-run to change the guard. Each 81-fit sweep took ~35 min on the laptop.
+
+### What the user would still dislike
+- At the app's 32^3 the change is subtle: the brow horns and blob eyes remain in the default, and Chamfer is 3-7 % worse. The budget-48 fit still stops at ~30-45 primitives.

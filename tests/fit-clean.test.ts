@@ -11,16 +11,20 @@ import { describe, expect, it } from 'vitest';
 import { box, encodeRPN, ellipsoid, evaluateOnGrid, evaluateTree, sphere, translate, union, type SdfNode } from '../src/rpn';
 import { fitMesh, type ReferenceField, type SampleSet } from '../src/fit';
 import { ellipsoidInitTree, initEllipsoids, kMeans } from '../src/fit/ellipsoid-init';
-import { makeRoughnessProbe, treeRoughness } from '../src/fit/roughness';
+import { insideComponents, makeRoughnessProbe, nearSurfaceErrorQuantile, RoughnessObjective, treeRoughness } from '../src/fit/roughness';
+import { parameterize } from '../src/fit/params';
+import { refine } from '../src/fit/optimize';
+import { smoothUnion } from '../src/rpn';
 import { evaluateFitDense, evaluateQuality } from '../src/fit/dense-eval';
 import { nodeSphere } from '../src/fit/chain-eval';
-import { CLEAN_KINDS, CLEAN_MAX_BUDGET, CLEAN_MIN_BUDGET, resolveCleanDefaults } from '../src/fit/greedy';
+import { CLEAN_KINDS, CLEAN_MAX_BUDGET, CLEAN_MIN_BUDGET, primitiveThickness, resolveCleanDefaults } from '../src/fit/greedy';
+import { capsule, rotate } from '../src/rpn';
 import { parseOBJ } from '../src/mesh/obj-loader';
 
 const RES = 24;
 const bounds = { min: { x: -1, y: -1, z: -1 }, max: { x: 1, y: 1, z: 1 } };
 const fieldOf = (tree: SdfNode): ReferenceField => ({ data: evaluateOnGrid(encodeRPN(tree), bounds, RES), resolution: RES, bounds });
-const leaves = (t: SdfNode): SdfNode[] => (t.type === 'union' ? [...leaves(t.a), ...leaves(t.b)] : [t]);
+const leaves = (t: SdfNode): SdfNode[] => ('a' in t ? [...leaves(t.a), ...leaves(t.b)] : [t]);
 const centreOf = (n: SdfNode): number[] => (n.type === 'translate' ? n.t : [0, 0, 0]);
 
 describe('k-means ellipsoid init', () => {
@@ -114,6 +118,79 @@ describe('roughness probe', () => {
   });
 });
 
+describe('roughness in the loss (RoughnessObjective, roughnessPolish)', () => {
+  const vs = 0.08;
+  const lumpy = smoothUnion(translate(sphere(0.45), -0.2, 0, 0), translate(sphere(0.4), 0.25, 0.05, 0), 0.05);
+  const probe = makeRoughnessProbe(surfaceSet(lumpy, 3000), vs, { count: 200 });
+
+  it('the gradient matches central differences', () => {
+    const { param, raw } = parameterize(lumpy);
+    const obj = new RoughnessObjective(param, probe, 1);
+    const g = new Float64Array(param.size);
+    const L = obj.lossAndGrad(raw, g);
+    expect(L).toBeGreaterThan(0);
+    for (let i = 0; i < param.size; i++) {
+      const e = 1e-6, xp = Float64Array.from(raw), xm = Float64Array.from(raw);
+      xp[i] += e; xm[i] -= e;
+      const fd = (obj.lossAndGrad(xp) - obj.lossAndGrad(xm)) / (2 * e);
+      expect(g[i]).toBeCloseTo(fd, 3);
+    }
+  });
+
+  it('a refine with the roughness term lowers roughness (wider blend)', () => {
+    const set = surfaceSet(lumpy, 3000);
+    const base = refine(lumpy, set, { iterations: 60, lengthScale: 2 });
+    const r = refine(lumpy, set, { iterations: 60, lengthScale: 2, roughnessTerm: { probe, weight: 0.3 * vs * vs } });
+    expect(treeRoughness(r.tree, probe)).toBeLessThan(treeRoughness(base.tree, probe));
+    expect(r.distanceLoss).toBeGreaterThanOrEqual(base.distanceLoss * 0.999);
+  });
+
+  it('insideComponents counts significant 6-connected blobs; the p99 error quantile', () => {
+    const R = 10, v = new Float64Array(R ** 3).fill(1);
+    const set = (i: number, j: number, k: number) => { v[i + R * (j + R * k)] = -1; };
+    for (let i = 1; i < 4; i++) for (let j = 1; j < 4; j++) for (let k = 1; k < 4; k++) set(i, j, k);
+    for (let i = 6; i < 9; i++) for (let j = 6; j < 9; j++) for (let k = 6; k < 9; k++) set(i, j, k);
+    expect(insideComponents(v, R)).toBe(2);
+    set(0, 9, 9); // a single voxel: 1 / 55 of the inside, below 0.2 % only for minFraction 0.05
+    expect(insideComponents(v, R)).toBe(3);
+    expect(insideComponents(v, R, 0.05)).toBe(2);
+    const s = { x: new Float64Array(4), y: new Float64Array(4), z: new Float64Array(4), ref: Float64Array.from([0, 0, 0, 5]), weight: new Float64Array(4).fill(1), index: new Uint32Array(4) } as SampleSet;
+    expect(nearSurfaceErrorQuantile([0.1, 0.3, 0.2, 9], s, 1, 0.99)).toBeCloseTo(0.3);
+  });
+
+  it('primitiveThickness is the smallest half-extent through transforms', () => {
+    expect(primitiveThickness(translate(rotate(ellipsoid(0.3, 0.1, 0.2), 0, 0, 0, 1), 1, 2, 3))).toBeCloseTo(0.1);
+    expect(primitiveThickness(capsule(0.05, 0.5))).toBeCloseTo(0.05);
+    expect(primitiveThickness(box(0.2, 0.4, 0.3))).toBeCloseTo(0.2);
+    expect(primitiveThickness(union(sphere(1), sphere(2)))).toBe(Infinity);
+  });
+
+  it('minPrimitiveThickness drops thin additions', () => {
+    const target = union(sphere(0.5), translate(capsule(0.06, 0.25), 0.6, 0, 0));
+    const field = fieldOf(target);
+    const opts = { maxPrimitives: 3, primitives: ['sphere' as const, 'capsule' as const], restarts: 0, symmetry: 'none' as const, searchPrimitives: 1 };
+    const c = fitMesh(field, { ...opts, minPrimitiveThickness: 2 }); // 2 voxels = 0.167
+    const thinAdded = leaves(c.tree).slice(1).some((n) => primitiveThickness(n) < 2 * (2 / RES) * 0.999);
+    expect(thinAdded).toBe(false);
+  });
+
+  it('roughnessPolish 0 is bit-identical; > 0 runs and keeps the budget', () => {
+    const target = union(sphere(0.5), translate(sphere(0.2), 0.5, 0.2, 0));
+    const field = fieldOf(target);
+    const opts = { maxPrimitives: 2, primitives: ['sphere' as const], restarts: 0, symmetry: 'none' as const, searchPrimitives: 1 };
+    const a = fitMesh(field, opts);
+    expect(fitMesh(field, { ...opts, roughnessPolish: 0 }).loss).toBe(a.loss);
+    const b = fitMesh(field, { ...opts, roughnessPolish: 0.3, smoothUnion: [1.5] });
+    expect(b.primitiveCount).toBeLessThanOrEqual(2);
+    expect(Number.isFinite(b.loss)).toBe(true);
+    // keepThin larger than every primitive: no size may change
+    const kept = fitMesh(field, { ...opts, roughnessPolish: 0.3, smoothUnion: [1.5], roughnessPolishKeepThin: 100, roughnessPolishKeepCuts: true });
+    const pre = fitMesh(field, { ...opts, smoothUnion: [1.5] });
+    const radii = (t: SdfNode) => leaves(t).map(primitiveThickness);
+    expect(radii(kept.tree)).toEqual(radii(pre.tree));
+  });
+});
+
 describe('shape-quality measures', () => {
   const mesh = parseOBJ(fs.readFileSync(path.join(__dirname, '..', 'public', 'meshes', 'sphere.obj'), 'utf-8'));
   const b = mesh.bounds;
@@ -156,7 +233,7 @@ describe('clean recipe defaults and mirror pairs', () => {
       expect(resolveCleanDefaults(o)).toBe(o);
     }
     const r = resolveCleanDefaults({ maxPrimitives: 32 });
-    expect(r).toMatchObject({ init: 'ellipsoids', initPrimitives: 18, primitives: CLEAN_KINDS, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true, replacePasses: 0, extendSmooth: 1 });
+    expect(r).toMatchObject({ init: 'ellipsoids', initPrimitives: 18, primitives: CLEAN_KINDS, roughnessWeight: 0.3, minPrimitiveSize: 2, mirrorPairsOnly: true, replacePasses: 0, extendSmooth: 1, roughnessPolish: 0.3, roughnessPolishKeepThin: 3, roughnessPolishKeepCuts: true });
     expect(resolveCleanDefaults({ maxPrimitives: 16 }).initPrimitives).toBe(12);
     const k = resolveCleanDefaults({ maxPrimitives: 24, init: 'search', roughnessWeight: 0, primitives: ['box'] });
     expect(k).toMatchObject({ init: 'search', roughnessWeight: 0, primitives: ['box'] });

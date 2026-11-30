@@ -47,7 +47,7 @@ import {
   box, cylinder, rotate, smoothSubtract, smoothUnion, sphere, subtract, torus, translate, union, type SdfNode,
 } from '../rpn/tree';
 import { appendBounds, chainToTree, evaluateNode, fitAppended, fitFrozen, frozenBounds, treeToChain, type FrozenBounds } from './chain';
-import { decode, parameterize } from './params';
+import { decode, parameterize, type Parameterization } from './params';
 import { annealStructure, linkParamRanges, linksToTree, treeToLinks, type AnnealOptions, type AnnealProgress, type Link } from './anneal';
 import { parallel, runFitCpu, runJobs, type FitGen, type FitJob, type GpuJobOuterSpec, type JobOptions } from './jobs';
 import { BatchEvaluator, compileProgram } from './program';
@@ -66,7 +66,7 @@ import { makePointSpace, pointAxisCandidates, pointPeaks, pointRegions } from '.
 import type { PeakOptions, Proposal, ProposalOptions } from './proposals';
 import { linkMask, mirrorGroups, removalCosts, removalNeighbours, type Removal, type RemovalCost } from './prune';
 import { ellipsoidInitTree } from './ellipsoid-init';
-import { makeRoughnessProbe, treeRoughness } from './roughness';
+import { insideComponents, makeRoughnessProbe, nearSurfaceErrorQuantile, treeRoughness } from './roughness';
 import { DEFAULT_KINDS, generatorKinds, hasExtraKinds, PEAK_KINDS, withKindVariants, type PrimitiveKind } from './kinds';
 
 export type { PrimitiveKind } from './kinds';
@@ -304,10 +304,43 @@ export interface FitOptions {
    */
   roughnessWeight?: number;
   /**
+   * Roughness inside the Adam loss, as a final CPU polish of all parameters
+   * (RESEARCH.md 2026-11-29 "feature fits"): objective = distance loss +
+   * roughnessPolish * voxel^2 * smoothed roughness on a near-surface probe
+   * (roughness.ts RoughnessObjective, `roughnessPolishProbe` points), mirror
+   * ties kept. Runs on the CPU also under the GPU backend. Default 0 (off).
+   */
+  roughnessPolish?: number;
+  /** Probe points of roughnessPolish; default 1024 */
+  roughnessPolishProbe?: number;
+  /** Adam iterations of roughnessPolish; default 150 */
+  roughnessPolishIterations?: number;
+  /**
+   * Parameters roughnessPolish may move: 'all', or 'blends' (only the
+   * smooth-union widths k: joins get rounder, shapes cannot shrink away).
+   * Default 'all'.
+   */
+  roughnessPolishParams?: 'all' | 'blends';
+  /**
+   * roughnessPolish keeps the sizes of primitives thinner than this many
+   * voxels (primitiveThickness) fixed, so it cannot thin out or cut off thin
+   * parts (a teapot handle); they may still move and blend. Default 0 (off).
+   */
+  roughnessPolishKeepThin?: number;
+  /** roughnessPolish keeps the blend widths of smooth cuts (SMOOTH_SUBTRACT k) fixed: a wider cut blend removes material. Default false. */
+  roughnessPolishKeepCuts?: boolean;
+  /**
    * Smallest primitive the extension may add: candidates whose bounding
    * radius is below this many voxels are dropped. Default 0 (off).
    */
   minPrimitiveSize?: number;
+  /**
+   * Thinnest primitive the extension may add: candidates whose smallest
+   * half-extent (primitiveThickness: ellipsoid min semi-axis, capsule radius,
+   * ...) is below this many voxels are dropped (thin bars / horns).
+   * Default 0 (off).
+   */
+  minPrimitiveThickness?: number;
   /**
    * Clean recipe (resolveCleanDefaults): default on for budgets 16..48, so
    * smaller budgets keep the old path; true forces it at any budget, false
@@ -421,6 +454,8 @@ export function resolveLargeBudgetDefaults(options: FitOptions): FitOptions {
   };
 }
 
+/** roughnessPolish guard: the polished fit's p99 near-surface error may be at most this times the unpolished one (+ 0.1 voxel) */
+export const ROUGH_POLISH_P99_SLACK = 1.15;
 /** Budgets that default to the clean recipe (resolveCleanDefaults), inclusive. */
 export const CLEAN_MIN_BUDGET = 16;
 export const CLEAN_MAX_BUDGET = 48;
@@ -432,6 +467,8 @@ export const CLEAN_KINDS: PrimitiveKind[] = ['sphere', 'ellipsoid', 'capsule'];
  * ear on one seed (RESEARCH.md 2026-11-29 tied mirror pairs).
  */
 export const CLEAN_TIE_ALL_BUDGET = 24;
+/** roughnessPolish weight of the clean recipe (RESEARCH.md 2026-11-29 "feature fits") */
+export const CLEAN_ROUGHNESS_POLISH = 0.3;
 /** Most primitives of the clean recipe's ellipsoid init (more k-means clusters fragment thin parts) */
 export const CLEAN_INIT_MAX = 18;
 
@@ -441,7 +478,9 @@ export const CLEAN_INIT_MAX = 18;
  * CLEAN_KINDS, init 'ellipsoids' with min(18, round(0.75 maxPrimitives))
  * primitives, smooth-only extension (extendSmooth 1, smoothUnion [1.5, 3]),
  * replacePasses 0, roughnessWeight 0.3, minPrimitiveSize 2, mirrorPairsOnly, and
- * tieMirror (true from CLEAN_TIE_ALL_BUDGET, 'pairs' below it).
+ * tieMirror (true from CLEAN_TIE_ALL_BUDGET, 'pairs' below it), and the
+ * roughness polish (roughnessPolish CLEAN_ROUGHNESS_POLISH, keeping the sizes of
+ * primitives thinner than 3 voxels and the smooth-cut widths).
  * Each option only when the caller left it undefined. Other budgets (and
  * clean: false) return the same options object.
  */
@@ -460,6 +499,9 @@ export function resolveCleanDefaults(options: FitOptions): FitOptions {
     minPrimitiveSize: options.minPrimitiveSize ?? 2,
     mirrorPairsOnly: options.mirrorPairsOnly ?? true,
     tieMirror: options.tieMirror ?? (n >= CLEAN_TIE_ALL_BUDGET ? true : 'pairs'),
+    roughnessPolish: options.roughnessPolish ?? CLEAN_ROUGHNESS_POLISH,
+    roughnessPolishKeepThin: options.roughnessPolishKeepThin ?? 3,
+    roughnessPolishKeepCuts: options.roughnessPolishKeepCuts ?? true,
   };
 }
 
@@ -653,6 +695,49 @@ function proposeCandidates(
 /** Primitive type under a node's transforms. */
 function primitiveKindOf(n: SdfNode): string {
   return n.type === 'translate' || n.type === 'rotate' || n.type === 'scale' ? primitiveKindOf(n.child) : n.type;
+}
+
+/** Mask of the smooth-union blend widths (k) of a parameterization. */
+function blendMask(param: Parameterization): boolean[] {
+  const m = new Array<boolean>(param.size).fill(false);
+  for (const sp of param.specs) if (/\.smoothUnion\.k$/.test(sp.name)) for (let j = 0; j < sp.size; j++) m[sp.index + j] = true;
+  return m;
+}
+
+/** Mask with the size parameters of primitives thinner than `minThick` (world) set false, everything else true. */
+function thinSizeMask(param: Parameterization, minThick: number, keepCuts = false): boolean[] {
+  const m = new Array<boolean>(param.size).fill(true);
+  if (keepCuts) for (const sp of param.specs) if (/\.smoothSubtract\.k$/.test(sp.name)) for (let j = 0; j < sp.size; j++) m[sp.index + j] = false;
+  const thin = new Set<number>();
+  let id = 0;
+  const walk = (n: SdfNode) => {
+    const me = id++;
+    if (n.type !== 'translate' && n.type !== 'rotate' && n.type !== 'scale' && !('a' in n) && primitiveThickness(n) < minThick) thin.add(me);
+    if ('a' in n) { walk(n.a); walk(n.b); } else if ('child' in n) walk(n.child);
+  };
+  walk(param.template);
+  for (const sp of param.specs) {
+    const id0 = Number(/^n(\d+)\./.exec(sp.name)?.[1]);
+    if (thin.has(id0)) for (let j = 0; j < sp.size; j++) m[sp.index + j] = false;
+  }
+  return m;
+}
+
+/** Smallest half-extent of a primitive (through translate / rotate / scale); Infinity for planes and operators. */
+export function primitiveThickness(n: SdfNode): number {
+  switch (n.type) {
+    case 'translate': case 'rotate': return primitiveThickness(n.child);
+    case 'scale': return n.s * primitiveThickness(n.child);
+    case 'sphere': case 'capsule': return n.r;
+    case 'ellipsoid': return Math.min(...n.r);
+    case 'cylinder': return Math.min(n.r, n.halfHeight);
+    case 'box': return Math.min(...n.h);
+    case 'roundBox': return Math.min(...n.h) + n.r;
+    case 'torus': return n.minor;
+    case 'roundCone': return Math.min(n.r1, n.r2);
+    case 'roundCylinder': return Math.min(n.r, n.halfHeight) + n.rr;
+    default: return Infinity;
+  }
 }
 
 function countPrimitives(n: SdfNode): number {
@@ -948,6 +1033,7 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     : null;
   const roughPen = (t: SdfNode) => (roughProbe ? roughW * vs * vs * treeRoughness(t, roughProbe) : 0);
   const minSize = (options.minPrimitiveSize ?? 0) * vs;
+  const minThick = (options.minPrimitiveThickness ?? 0) * vs;
   const beam = Math.max(1, options.beamWidth ?? 3);
   const asym = options.conservativeWeight ?? 8;
   const expandWidth = Math.max(1, options.expandWidth ?? (generators.length ? 8 : Infinity));
@@ -1618,6 +1704,9 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
           if (fits[i].nodes.some((nd) => { const sp = nodeSphere(nd); return !!sp && sp[3] < minSize; })) fits.splice(i, 1);
         }
       }
+      if (minThick > 0) {
+        for (let i = fits.length - 1; i >= 0; i--) if (fits[i].nodes.some((nd) => primitiveThickness(nd) < minThick)) fits.splice(i, 1);
+      }
       fits.sort((a, b) => b.gain - a.gain);
       if (local && scale) {
         // Nothing passes: try the next-ranked fits (up to 3 rounds), then one
@@ -1843,6 +1932,36 @@ export function* fitMeshCore(field: ReferenceField, options00: FitOptions, backe
     lr: lr * 0.5, restarts: options.restarts ?? 2, jitter: 0.02,
   });
   if (polished.loss < current.loss) current = polished;
+
+  // Roughness in the loss (CPU polish, see FitOptions.roughnessPolish).
+  const rp = options.roughnessPolish ?? 0;
+  if (rp > 0) {
+    emit({ type: 'stage', stage: 'polish', message: `roughness polish (weight ${rp})` });
+    const set = importance ? makeSet({ ...options.sampling, band, curvatureWeight: 0, residualWeight: 0 }) : samples;
+    const probe = makeRoughnessProbe(set, vs, { count: options.roughnessPolishProbe ?? 1024, seed: 5 });
+    const ties = tiesOf({ param: current.param, raw: current.raw });
+    // (the template carries the current values: thinSizeMask reads thickness from it)
+    const polishParam = parameterize(current.tree).param;
+    const polishMask = options.roughnessPolishParams === 'blends' ? blendMask(polishParam)
+      : thinSizeMask(polishParam, (options.roughnessPolishKeepThin ?? 0) * vs, !!options.roughnessPolishKeepCuts);
+    const r = refine({ param: current.param, raw: current.raw }, samples, {
+      ...common, normalTerm: undefined, lr: lr * 0.5, iterations: options.roughnessPolishIterations ?? 150, patience: 30, tolerance: 1e-4,
+      roughnessTerm: { probe, weight: rp * vs * vs }, ...(ties ? { ties } : {}),
+      mask: polishMask,
+    });
+    const L = makeObjective(r.param, samples).distanceLoss(r.raw);
+    // Guards: the polish must not split the shape (significant inside
+    // components on the field grid) nor open large local errors (p99 of the
+    // near-surface error), the two ways a roughness prior removes thin parts.
+    const R = field.resolution;
+    const compsOf = (t: SdfNode) => insideComponents(evaluateTreeOnField(t, field, points), R);
+    const p99 = (t: SdfNode) => nearSurfaceErrorQuantile(evaluateNode(t, samples), samples, band);
+    const c0 = compsOf(current.tree), c1 = compsOf(r.tree);
+    const e0 = p99(current.tree), e1 = p99(r.tree);
+    const ok = c1 <= c0 && e1 <= e0 * ROUGH_POLISH_P99_SLACK + 0.1 * vs;
+    emit({ type: 'stage', stage: 'polish', message: `roughness polish ${ok ? 'kept' : 'rejected'} (components ${c0} -> ${c1}, p99 error ${(e0 / vs).toFixed(2)} -> ${(e1 / vs).toFixed(2)} vox)` });
+    if (ok) current = { ...r, loss: L, distanceLoss: L };
+  }
 
   // Optional decaying distance clamp: refine against min(max(d, -c), c) for a
   // shrinking c, focusing the last iterations on the surface; kept only if

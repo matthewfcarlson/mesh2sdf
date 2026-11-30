@@ -9,7 +9,8 @@
  * kind / blend sets; p / q prune on / off; c1 / c2 / cr1 / r1 / c1b / cr1b shell importance sampling (curvature /
  * residual / biased, defaults otherwise); s* / e* / f* / g* the clean-fit rounds (RESEARCH.md 2026-11-29
  * "clean fits"; g1 = the clean recipe, now the default for budgets 16..48); t0 / t1 / t2 mirror ties off / on / pairs only;
- * k1 / k2 / k3 + roundCone / roundCylinder / both.
+ * k1 / k2 / k3 + roundCone / roundCylinder / both; h* / rp* / n* / m* / bp* / kt* / kc* the roughness-polish and
+ * thickness rounds (RESEARCH.md 2026-11-29 "roughness in the loss"; kc3 = the new clean default).
  * --ref adds a CPU ray-traced render of the mesh as the first sheet row (same camera); --from DIR
  * re-evaluates / re-renders saved fits (DIR/<variant>-s<seed>.json) instead of fitting.
  * Writes <out>/<variant>-s<seed>-{front,quarter,sheet}.png, <variant>-s<seed>.json, results.json and
@@ -89,6 +90,42 @@ const VARIANT_OPTS: Record<string, Partial<FitOptions>> = {
   k1: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCone'] },
   k2: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCylinder'] },
   k3: { primitives: ['sphere', 'ellipsoid', 'capsule', 'roundCone', 'roundCylinder'] },
+  // feature / smoothness round (RESEARCH.md 2026-11-29 "feature fits"): wider blends, no subtracts,
+  // stronger roughness prior, fewer init clusters, larger minimum size
+  h1: { smoothUnion: [3, 6], extendSmooth: 2 },
+  h2: { allowSubtract: false },
+  h3: { roughnessWeight: 1 },
+  h4: { initPrimitives: 12 },
+  h5: { minPrimitiveSize: 3 },
+  h6: { smoothUnion: [3, 6], extendSmooth: 2, allowSubtract: false },
+  // roughness inside the Adam loss (final CPU polish)
+  rp1: { roughnessPolish: 0.3 },
+  rp2: { roughnessPolish: 1 },
+  rp3: { roughnessPolish: 3 },
+  rp4: { roughnessPolish: 10 },
+  rp5: { roughnessPolish: 0.5 },
+  n1: { roughnessPolish: 0.3, primitives: ['sphere', 'ellipsoid'] },
+  n2: { roughnessPolish: 0.3, primitives: ['sphere', 'ellipsoid'], allowSubtract: false },
+  n3: { roughnessPolish: 0.3, roughnessWeight: 1, primitives: ['sphere', 'ellipsoid'] },
+  n4: { roughnessPolish: 0.3, primitives: ['sphere', 'ellipsoid', 'capsule', 'torus'] },
+  n5: { roughnessPolish: 0.3, primitives: ['sphere', 'ellipsoid', 'torus'] },
+  n6: { roughnessPolish: 0.3, roughnessWeight: 1 },
+  // minimum thickness of added primitives (voxels) on top of the roughness polish
+  m2: { roughnessPolish: 0.3, minPrimitiveThickness: 2 },
+  m3: { roughnessPolish: 0.3, minPrimitiveThickness: 2.5 },
+  m4: { roughnessPolish: 0.3, minPrimitiveThickness: 3 },
+  // roughness polish of the blend widths only
+  bp1: { roughnessPolish: 0.3, roughnessPolishParams: 'blends' },
+  bp2: { roughnessPolish: 1, roughnessPolishParams: 'blends' },
+  bp3: { roughnessPolish: 3, roughnessPolishParams: 'blends' },
+  // roughness polish keeping thin primitives' sizes (voxels), optionally with a minimum added thickness
+  kt3: { roughnessPolish: 0.3, roughnessPolishKeepThin: 3 },
+  kt3m: { roughnessPolish: 0.3, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2.5 },
+  kc: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true },
+  kc3: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true, roughnessPolishKeepThin: 3 },
+  kc3m: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2.5 },
+  kc3m2: { roughnessPolish: 0.3, roughnessPolishKeepCuts: true, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2 },
+  kt3m2: { roughnessPolish: 0.3, roughnessPolishKeepThin: 3, minPrimitiveThickness: 2 },
 };
 // Shell importance sampling on top of the current defaults (RESEARCH.md 2026-11-29 hybrid importance
 // sampling): c* curvature, r* residual redraws, *b biased (importanceBias 1: area-uniform weights).
@@ -190,7 +227,9 @@ for (const v of VARIANTS) for (const seed of SEEDS) {
   const r: { tree: any; primitiveCount: number } = FROM
     ? (() => { const j = JSON.parse(fs.readFileSync(path.join(FROM, `${v}-s${seed}.json`), 'utf-8')); return { tree: j.tree, primitiveCount: j.primitives }; })()
     : await fitMeshGpu(new GpuRefiner(device), field, {
-      maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed, ...VARIANT_SAMPLING[v] }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2, ...VARIANT_OPTS[v],
+      maxPrimitives: BUDGET, sampling: { mode: 'hybrid', seed, ...VARIANT_SAMPLING[v] }, mesh, symmetry: 'auto', targetLoss: (0.1 * vs) ** 2,
+      onProgress: (p: any) => { if (p.type === 'stage' && /roughness polish .*\(/.test(p.message)) console.log(`  ${v}-s${seed}: ${p.message}`); },
+      ...VARIANT_OPTS[v],
     });
   const secs = (performance.now() - t0) / 1000;
   const tq = performance.now();

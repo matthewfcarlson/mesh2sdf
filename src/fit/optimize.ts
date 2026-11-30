@@ -6,6 +6,7 @@ import { decode, normalizeRaw, parameterize, type Parameterization } from './par
 import { compileProgram, finiteDifferenceGrad, type LossAsymmetry } from './program';
 import { makeRng, type SampleSet } from './samples';
 import { NormalObjective, type NormalTermOptions } from './normal-loss';
+import { RoughnessObjective, type RoughnessProbe } from './roughness';
 import { expandTieMask, projectTieGrad, projectTies, type ParamTies } from './mirror-ties';
 
 export interface AdamOptions {
@@ -106,6 +107,8 @@ export interface RefineOptions extends Omit<AdamOptions, 'stepScale' | 'project'
   asymmetry?: LossAsymmetry;
   /** Optional normal / eikonal term (samples must carry reference normals) */
   normalTerm?: NormalTermOptions;
+  /** Optional roughness term (roughness.ts RoughnessObjective): weight (distance^2 units) x smoothed probe roughness */
+  roughnessTerm?: { probe: RoughnessProbe; weight: number };
   seed?: number;
 }
 
@@ -137,12 +140,18 @@ export function makeObjective(
   samples: SampleSet,
   gradient: 'analytic' | 'fd' = 'analytic',
   asymmetry?: LossAsymmetry,
-  normalTerm?: NormalTermOptions
+  normalTerm?: NormalTermOptions,
+  roughnessTerm?: RefineOptions['roughnessTerm']
 ) {
   const prog = compileProgram(param);
   const ev = makeEvaluator(param, samples);
   const useNormals = !!normalTerm && (normalTerm.weight > 0 || (normalTerm.eikonalWeight ?? 0) > 0);
-  const normal = useNormals ? new NormalObjective(prog, samples, normalTerm!) : null;
+  const normal0 = useNormals ? new NormalObjective(prog, samples, normalTerm!) : null;
+  const rough = roughnessTerm && roughnessTerm.weight > 0 ? new RoughnessObjective(param, roughnessTerm.probe, roughnessTerm.weight) : null;
+  // extra (non-distance) terms behind one interface
+  const normal = normal0 || rough ? {
+    lossAndGrad: (x: Float64Array, g?: Float64Array) => (normal0 ? normal0.lossAndGrad(x, g) : 0) + (rough ? rough.lossAndGrad(x, g) : 0),
+  } : null;
   const distanceLoss = (x: Float64Array) => ev.lossAndGrad(x, samples.ref, samples.weight, undefined, asymmetry);
   const loss = (x: Float64Array) => distanceLoss(x) + (normal ? normal.lossAndGrad(x) : 0);
   const f = (x: Float64Array, g: Float64Array) => {
@@ -153,7 +162,7 @@ export function makeObjective(
     const L = ev.lossAndGrad(x, samples.ref, samples.weight, g, asymmetry);
     return normal ? L + normal.lossAndGrad(x, g) : L;
   };
-  return { evaluator: ev, normal, loss, distanceLoss, f };
+  return { evaluator: ev, normal: normal0, extra: normal, loss, distanceLoss, f };
 }
 
 /** Refine all continuous parameters of `tree` (or a parameterization + raw start) against samples. */
@@ -165,7 +174,7 @@ export function refine(
   const { param, raw } = 'type' in start ? parameterize(start) : { param: start.param, raw: Float64Array.from(start.raw) };
   const lengthScale = options.lengthScale ?? 1;
   const stepScale = stepScaleFor(param, lengthScale);
-  const { f, normal, distanceLoss } = makeObjective(param, samples, options.gradient, options.asymmetry, options.normalTerm);
+  const { f, extra: normal, distanceLoss } = makeObjective(param, samples, options.gradient, options.asymmetry, options.normalTerm, options.roughnessTerm);
   const project = (x: Float64Array) => void normalizeRaw(param, x);
   const rng = makeRng(options.seed ?? 7);
   const gauss = () => Math.sqrt(-2 * Math.log(rng() + 1e-300)) * Math.cos(2 * Math.PI * rng());

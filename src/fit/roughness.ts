@@ -14,8 +14,8 @@
  */
 
 import type { SdfNode } from '../rpn/tree';
-import { makeEvaluator } from './chain-eval';
-import { parameterize } from './params';
+import { makeEvaluator, type Evaluator } from './chain-eval';
+import { parameterize, type Parameterization } from './params';
 import type { PointSet } from './program';
 import { makeRng, type SampleSet } from './samples';
 
@@ -102,4 +102,103 @@ export function treeRoughness(tree: SdfNode, probe: RoughnessProbe): number {
     tot += Math.abs(k[i] - (c ? s / c : k[i]));
   }
   return tot / probe.n;
+}
+
+/**
+ * Roughness as a differentiable loss term (FitOptions.roughnessPolish):
+ * weight * mean_i rho(k_i - mean k of i's neighbours) on a probe, with the
+ * smooth absolute value rho(x) = sqrt(x^2 + eps^2) - eps (eps `ROUGH_EPS`,
+ * curvature units 1/vox). k is linear in the 7 n probe values, so the
+ * gradient is one vjp of the evaluator with per-point seeds.
+ */
+export const ROUGH_EPS = 0.05;
+
+export class RoughnessObjective {
+  private ev: Evaluator;
+  private seed: Float64Array;
+  private tmp: Float64Array;
+  private dk: Float64Array;
+
+  /** `weight` multiplies the mean roughness (distance^2 units: pass w * vs^2). */
+  constructor(param: Parameterization, private probe: RoughnessProbe, private weight: number) {
+    this.ev = makeEvaluator(param, probe.points);
+    this.seed = new Float64Array(7 * probe.n);
+    this.tmp = new Float64Array(param.size);
+    this.dk = new Float64Array(probe.n);
+  }
+
+  /** weight * smoothed roughness at raw; adds its gradient into `grad` when given. */
+  lossAndGrad(raw: ArrayLike<number>, grad?: Float64Array): number {
+    const { n, K, neighbours } = this.probe;
+    if (!n) return 0;
+    const v = this.ev.forward(raw);
+    const s = this.probe.vs / (this.probe.h * this.probe.h);
+    const k = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let l = -6 * v[i];
+      for (let j = 1; j < 7; j++) l += v[j * n + i];
+      k[i] = l * s;
+    }
+    const dk = this.dk.fill(0);
+    let tot = 0;
+    for (let i = 0; i < n; i++) {
+      let sum = 0, c = 0;
+      for (let j = 0; j < K; j++) { const o = neighbours[i * K + j]; if (o >= 0) { sum += k[o]; c++; } }
+      if (!c) continue;
+      const r = k[i] - sum / c;
+      const q = Math.sqrt(r * r + ROUGH_EPS * ROUGH_EPS);
+      tot += q - ROUGH_EPS;
+      if (!grad) continue;
+      const d = r / q / n;
+      dk[i] += d;
+      for (let j = 0; j < K; j++) { const o = neighbours[i * K + j]; if (o >= 0) dk[o] -= d / c; }
+    }
+    if (grad) {
+      const sd = this.seed;
+      for (let i = 0; i < n; i++) {
+        const g = this.weight * s * dk[i];
+        sd[i] = -6 * g;
+        for (let j = 1; j < 7; j++) sd[j * n + i] = g;
+      }
+      this.ev.vjp(raw, sd, this.tmp);
+      for (let j = 0; j < grad.length; j++) grad[j] += this.tmp[j];
+    }
+    return (this.weight * tot) / n;
+  }
+}
+
+/**
+ * Inside components (6-connected, values < 0) of a lattice of R^3 values in
+ * x-fastest order, counting only those with at least `minFraction` of the
+ * inside count (the significant-component rule of evaluateQuality).
+ */
+export function insideComponents(values: ArrayLike<number>, R: number, minFraction = 0.002): number {
+  const NN = R * R * R;
+  const label = new Int32Array(NN).fill(-1);
+  const queue = new Int32Array(NN);
+  const sizes: number[] = [];
+  let total = 0;
+  for (let s0 = 0; s0 < NN; s0++) {
+    if (!(values[s0] < 0) || label[s0] >= 0) continue;
+    let head = 0, tail = 0;
+    queue[tail++] = s0; label[s0] = sizes.length;
+    while (head < tail) {
+      const o = queue[head++];
+      const i = o % R, j = Math.floor(o / R) % R, k = Math.floor(o / (R * R));
+      const nbs = [i > 0 ? o - 1 : -1, i < R - 1 ? o + 1 : -1, j > 0 ? o - R : -1, j < R - 1 ? o + R : -1, k > 0 ? o - R * R : -1, k < R - 1 ? o + R * R : -1];
+      for (const q of nbs) if (q >= 0 && values[q] < 0 && label[q] < 0) { label[q] = sizes.length; queue[tail++] = q; }
+    }
+    sizes.push(tail);
+    total += tail;
+  }
+  return sizes.filter((s) => s >= minFraction * total).length;
+}
+
+/** Quantile `q` of |model - ref| over the samples with |ref| <= band. */
+export function nearSurfaceErrorQuantile(model: ArrayLike<number>, samples: SampleSet, band: number, q = 0.99): number {
+  const e: number[] = [];
+  for (let i = 0; i < samples.ref.length; i++) if (Math.abs(samples.ref[i]) <= band) e.push(Math.abs(model[i] - samples.ref[i]));
+  if (!e.length) return 0;
+  e.sort((a, b) => a - b);
+  return e[Math.min(e.length - 1, Math.floor(q * e.length))];
 }

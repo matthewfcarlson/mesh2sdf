@@ -2014,3 +2014,214 @@ touch that path, and the GPU fits are deterministic.)
 This fails the "wins without extra components / pieces" bar. **No default
 change.** It remains a good opt-in for Chamfer at budget 64 on organic
 meshes.
+
+## 2026-11-29: roughness in the loss, thin-part guards, feature fits (status)
+
+User complaint: at 16-48 primitives suzanne's eyes and snout are soft blobs,
+the brow has thin horn-like capsules and a thin bar, and the neck (the jaw
+column) is lumpy, even with the ellipsoid init and exact mirror ties. The
+user wants fewer, larger, cleaner shapes and no tiny or thin pieces.
+
+**Result:** the clean recipe now turns on a roughness term inside the Adam
+loss, as a final CPU polish with two guards: the sizes of thin primitives
+and the smooth-cut widths are kept. It lowers roughness on every mesh,
+budget and resolution measured (-10 to -30 %) and adds no components. Chamfer
+is 0-7 % worse (one cell +11 %). It does not remove the brow horns or make
+eyes. A minimum primitive thickness does remove the horns, but it costs
+6-10 % Chamfer and detaches the teapot handle at 32^3, so it stays opt-in.
+
+**Where the error is.** `scripts/fit-residual-map.ts` colours the mesh by the
+fit's signed distance (vox32). On the default budget-48 suzanne fit every
+region is within ~0.2 vox32 on average, and the eyes are only mildly short of
+material. So the blobs, horns and neck lumps are not distance errors the loss
+sees. They are curvature and normal errors (normal p90 is 47-48 deg). That is
+why the loss-driven options (sampling, kinds, the extension) did not change
+the look, and why a smoothness term in the loss is the lever.
+
+**What was added.** All are opt-in options; the clean recipe turns on the
+first group.
+- `RoughnessObjective` (`src/fit/roughness.ts`) computes
+  weight x mean over a probe of rho(k_i - mean k of its 8 probe neighbours).
+  Here k is the Laplacian of the tree's distance (7 evaluations per probe
+  point, step 1 voxel), and rho(x) = sqrt(x^2 + 0.05^2) - 0.05. k is linear in
+  the probe values, so the gradient is one vjp. `RefineOptions.roughnessTerm`
+  adds it to the CPU objective (`makeObjective`).
+- `FitOptions.roughnessPolish` (a weight, times voxel^2) runs after the final
+  polish. It is a CPU refine of all parameters: 150 iterations, lr / 2, a
+  1024-point probe from area-uniform samples, mirror ties kept. It runs on
+  the CPU under the GPU backend too, which adds ~2-3 s at 16-48 primitives.
+  - Guards: the result is rejected if the significant inside components on
+    the field grid increase (`insideComponents`), or if the p99 near-surface
+    error grows by more than 15 % plus 0.1 voxel
+    (`nearSurfaceErrorQuantile`).
+  - `roughnessPolishKeepThin` (voxels) keeps the size parameters of
+    primitives thinner than that. Thickness comes from `primitiveThickness`
+    (the ellipsoid's smallest semi-axis, the capsule's radius, ...).
+  - `roughnessPolishKeepCuts` keeps the SMOOTH_SUBTRACT widths.
+  - `roughnessPolishParams: 'blends'` moves only the smooth-union widths.
+- `FitOptions.minPrimitiveThickness` (voxels): the extension drops candidates
+  whose `primitiveThickness` is below it, to stop thin bars and horns. The
+  existing `minPrimitiveSize` tests the bounding radius, which a long thin
+  capsule passes.
+- Clean recipe: `roughnessPolish` `CLEAN_ROUGHNESS_POLISH` 0.3,
+  `roughnessPolishKeepThin` 3, `roughnessPolishKeepCuts` true.
+
+**Exploration rounds** (seed 1, 48^3, GPU under Node + Dawn, sheets in
+`build/feat/`):
+- h1-h6 tried the existing knobs: wider blends [3, 6], no subtracts,
+  roughnessWeight 1, 12 init clusters, minPrimitiveSize 3. None gave a clean
+  fit. Without subtracts, and with 12 clusters, the ears float (3-5
+  components). Wider blends grow eye balls but make the face lumpier.
+  roughnessWeight 1 changes nothing at 24, because it only gates the
+  extension.
+- rp1-rp4 tried roughnessPolish 0.3 / 1 / 3 / 10 on all parameters. 0.3 is
+  the best weight on suzanne: at 24, roughness goes 0.114 -> 0.081 and Chamfer
+  0.156 -> 0.150, and the snout crease and neck lumps smooth out. At 1 and
+  above the ears become pointed funnels (wide blends), and at 10 the face
+  melts.
+- n1-n6 tried sphere / ellipsoid only, adding a torus, and roughnessWeight 1.
+  Without capsules the horns go, but the eyes become large blobs and the neck
+  forms rings. The fitter never takes a torus.
+- m2-m4 tried minPrimitiveThickness 2 / 2.5 / 3 with rp1. None has horns. At
+  2.5-3 the eyes come out as round balls, the closest to Suzanne so far. But
+  the extension then fills the jaw with stacked spheres: a ring-like neck,
+  up to 44 primitives.
+- The first 81-fit sweep exposed a failure: **rp1 detached the teapot handle**
+  (components 1.7 -> 2.3 at budget 48). A per-link comparison showed the
+  handle ellipsoid thinned by 13 % and the smooth cuts widened.
+  - The grid component guard alone is too coarse. The default fit's handle is
+    already split on the 48^3 and 96^3 grids; it is attached only at 128^3.
+  - Moving only the blend widths (bp*) is safe but barely smooths suzanne.
+  - Keeping thin sizes alone (kt3) still detached the handle. Keeping thin
+    sizes **and** cut widths (kc3) kept it.
+
+**Comparison.** The runs used `build/feat/sweep.sh`, which calls
+`scripts/fit-smooth-look.ts --variants ... --seeds 1,2,3 --ref` for suzanne,
+bunny and teapot at budgets 16 / 24 / 48 (GPU under Node + Dawn). Units are
+vox32; each row is the mean of 3 seeds; sil is the silhouette XOR error.
+Variants:
+- a: the defaults before this change
+- rp1: roughnessPolish 0.3 on all parameters
+- kc3: rp1 + keepThin 3 + keepCuts (**the new default**)
+- kc3m2: kc3 + minPrimitiveThickness 2
+
+48^3 field:
+
+| mesh | budget | variant | prims | time s | Chamfer | Haus | normal p90 | rough | comps | sil |
+|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.7 | 1.9 | 0.179±0.004 | 1.64 | 49.6 | 0.112 | 1.0 | 0.072 |
+| suzanne | 16 | rp1 | 15.7 | 3.5 | 0.178±0.003 | 1.62 | 51.0 | 0.074 | 1.0 | 0.089 |
+| suzanne | 16 | kc3 | 15.7 | 3.5 | 0.180±0.003 | 1.62 | 49.8 | 0.095 | 1.0 | 0.073 |
+| suzanne | 16 | kc3m2 | 16.0 | 3.0 | 0.186±0.003 | 1.49 | 50.0 | 0.089 | 1.0 | 0.081 |
+| suzanne | 24 | a | 22.3 | 3.5 | 0.161±0.010 | 1.47 | 48.6 | 0.116 | 1.0 | 0.072 |
+| suzanne | 24 | rp1 | 22.3 | 6.0 | 0.160±0.013 | 1.25 | 49.8 | 0.078 | 1.0 | 0.087 |
+| suzanne | 24 | kc3 | 22.3 | 5.5 | 0.162±0.011 | 1.38 | 48.4 | 0.096 | 1.0 | 0.073 |
+| suzanne | 24 | kc3m2 | 21.3 | 5.2 | 0.171±0.004 | 1.51 | 50.3 | 0.093 | 1.0 | 0.075 |
+| suzanne | 48 | a | 34.0 | 6.3 | 0.141±0.009 | 1.09 | 47.0 | 0.132 | 1.0 | 0.058 |
+| suzanne | 48 | rp1 | 34.0 | 8.2 | 0.145±0.004 | 1.20 | 48.2 | 0.087 | 1.0 | 0.073 |
+| suzanne | 48 | kc3 | 34.0 | 8.0 | 0.146±0.006 | 1.08 | 47.0 | 0.105 | 1.0 | 0.059 |
+| suzanne | 48 | kc3m2 | 38.7 | 8.1 | 0.156±0.015 | 1.35 | 47.7 | 0.108 | 1.0 | 0.064 |
+| bunny | 16 | a | 16.0 | 2.4 | 0.197±0.004 | 1.73 | 40.1 | 0.073 | 1.3 | 0.073 |
+| bunny | 16 | rp1 | 16.0 | 4.0 | 0.196±0.004 | 1.71 | 39.6 | 0.062 | 1.3 | 0.076 |
+| bunny | 16 | kc3 | 16.0 | 3.8 | 0.199±0.004 | 1.76 | 39.8 | 0.064 | 1.3 | 0.074 |
+| bunny | 16 | kc3m2 | 16.0 | 3.3 | 0.200±0.005 | 1.74 | 39.9 | 0.065 | 1.3 | 0.074 |
+| bunny | 24 | a | 24.0 | 4.2 | 0.159±0.005 | 1.65 | 34.9 | 0.092 | 1.3 | 0.058 |
+| bunny | 24 | rp1 | 24.0 | 6.1 | 0.161±0.004 | 1.64 | 34.7 | 0.073 | 1.3 | 0.063 |
+| bunny | 24 | kc3 | 24.0 | 6.8 | 0.161±0.005 | 1.64 | 34.6 | 0.076 | 1.3 | 0.060 |
+| bunny | 24 | kc3m2 | 24.0 | 6.7 | 0.162±0.004 | 1.65 | 34.5 | 0.075 | 1.3 | 0.061 |
+| bunny | 48 | a | 45.0 | 11.7 | 0.121±0.006 | 1.63 | 27.8 | 0.124 | 1.0 | 0.039 |
+| bunny | 48 | rp1 | 43.7 | 14.9 | 0.128±0.003 | 1.64 | 28.9 | 0.098 | 1.0 | 0.044 |
+| bunny | 48 | kc3 | 45.0 | 15.0 | 0.127±0.005 | 1.63 | 28.5 | 0.103 | 1.0 | 0.042 |
+| bunny | 48 | kc3m2 | 42.7 | 17.5 | 0.136±0.006 | 1.66 | 29.9 | 0.099 | 1.0 | 0.046 |
+| teapot | 16 | a | 15.7 | 1.9 | 0.110±0.004 | 1.49 | 34.6 | 0.051 | 1.7 | 0.075 |
+| teapot | 16 | rp1 | 15.7 | 4.0 | 0.111±0.005 | 1.46 | 35.4 | 0.045 | 1.3 | 0.077 |
+| teapot | 16 | kc3 | 15.7 | 3.8 | 0.112±0.005 | 1.47 | 34.9 | 0.047 | 1.3 | 0.076 |
+| teapot | 16 | kc3m2 | 15.3 | 3.9 | 0.119±0.009 | 1.52 | 34.2 | 0.049 | 1.0 | 0.074 |
+| teapot | 24 | a | 21.3 | 3.0 | 0.096±0.000 | 1.41 | 34.8 | 0.066 | 1.7 | 0.062 |
+| teapot | 24 | rp1 | 21.3 | 5.8 | 0.097±0.001 | 1.37 | 35.4 | 0.046 | 2.0 | 0.069 |
+| teapot | 24 | kc3 | 21.3 | 6.2 | 0.097±0.001 | 1.41 | 34.5 | 0.058 | 1.0 | 0.062 |
+| teapot | 24 | kc3m2 | 22.7 | 5.8 | 0.098±0.004 | 1.42 | 33.8 | 0.053 | 1.3 | 0.065 |
+| teapot | 48 | a | 35.3 | 6.1 | 0.093±0.003 | 1.24 | 32.5 | 0.071 | 1.7 | 0.060 |
+| teapot | 48 | rp1 | 35.3 | 8.6 | 0.094±0.002 | 1.19 | 33.0 | 0.050 | 2.3 | 0.064 |
+| teapot | 48 | kc3 | 35.3 | 9.1 | 0.094±0.004 | 1.35 | 32.6 | 0.063 | 1.7 | 0.059 |
+| teapot | 48 | kc3m2 | 39.3 | 9.3 | 0.094±0.007 | 1.48 | 32.4 | 0.067 | 1.3 | 0.058 |
+
+32^3 field (the app's resolution):
+
+| mesh | budget | variant | prims | time s | Chamfer | Haus | normal p90 | rough | comps | sil |
+|---|---|---|---|---|---|---|---|---|---|---|
+| suzanne | 16 | a | 15.0 | 1.5 | 0.189±0.005 | 1.37 | 52.2 | 0.105 | 1.0 | 0.083 |
+| suzanne | 16 | kc3 | 15.0 | 3.4 | 0.194±0.007 | 1.39 | 52.3 | 0.083 | 1.0 | 0.086 |
+| suzanne | 16 | kc3m2 | 15.0 | 3.3 | 0.195±0.005 | 1.48 | 51.0 | 0.076 | 1.0 | 0.083 |
+| suzanne | 24 | a | 22.0 | 2.5 | 0.177±0.000 | 1.73 | 50.0 | 0.108 | 1.0 | 0.078 |
+| suzanne | 24 | kc3 | 22.0 | 5.5 | 0.185±0.002 | 1.53 | 49.6 | 0.076 | 1.0 | 0.079 |
+| suzanne | 24 | kc3m2 | 22.3 | 5.4 | 0.181±0.009 | 1.49 | 49.0 | 0.077 | 1.0 | 0.080 |
+| suzanne | 48 | a | 30.0 | 5.2 | 0.168±0.006 | 1.49 | 49.2 | 0.119 | 1.0 | 0.071 |
+| suzanne | 48 | kc3 | 30.0 | 8.2 | 0.180±0.006 | 1.40 | 49.5 | 0.085 | 1.0 | 0.076 |
+| suzanne | 48 | kc3m2 | 31.3 | 7.8 | 0.177±0.007 | 1.47 | 49.6 | 0.090 | 1.0 | 0.073 |
+| bunny | 16 | a | 16.0 | 2.3 | 0.194±0.002 | 1.82 | 39.5 | 0.087 | 2.0 | 0.071 |
+| bunny | 16 | kc3 | 16.0 | 3.9 | 0.197±0.002 | 1.85 | 39.4 | 0.065 | 2.0 | 0.074 |
+| bunny | 16 | kc3m2 | 16.0 | 4.0 | 0.197±0.002 | 1.85 | 39.4 | 0.065 | 2.0 | 0.074 |
+| bunny | 24 | a | 23.0 | 3.5 | 0.164±0.011 | 1.66 | 34.8 | 0.093 | 1.7 | 0.056 |
+| bunny | 24 | kc3 | 23.0 | 6.5 | 0.168±0.009 | 1.64 | 34.6 | 0.067 | 1.7 | 0.060 |
+| bunny | 24 | kc3m2 | 23.0 | 6.3 | 0.173±0.005 | 1.68 | 35.5 | 0.071 | 1.7 | 0.062 |
+| bunny | 48 | a | 37.7 | 12.6 | 0.130±0.018 | 1.66 | 29.3 | 0.107 | 1.0 | 0.043 |
+| bunny | 48 | kc3 | 37.7 | 15.8 | 0.144±0.014 | 1.64 | 31.0 | 0.078 | 1.0 | 0.050 |
+| bunny | 48 | kc3m2 | 30.0 | 9.5 | 0.158±0.008 | 1.62 | 33.1 | 0.079 | 1.3 | 0.056 |
+| teapot | 16 | a | 15.3 | 1.7 | 0.119±0.003 | 1.66 | 35.2 | 0.059 | 1.0 | 0.070 |
+| teapot | 16 | kc3 | 15.3 | 3.8 | 0.124±0.001 | 1.42 | 36.7 | 0.047 | 1.0 | 0.077 |
+| teapot | 16 | kc3m2 | 15.7 | 3.5 | 0.136±0.008 | 1.61 | 45.1 | 0.050 | 2.0 | 0.080 |
+| teapot | 24 | a | 21.3 | 2.6 | 0.104±0.010 | 1.55 | 38.9 | 0.062 | 2.0 | 0.066 |
+| teapot | 24 | kc3 | 21.3 | 6.1 | 0.110±0.008 | 1.48 | 38.7 | 0.048 | 1.7 | 0.071 |
+| teapot | 24 | kc3m2 | 20.0 | 5.7 | 0.117±0.001 | 1.65 | 43.1 | 0.045 | 2.0 | 0.076 |
+| teapot | 48 | a | 25.0 | 4.5 | 0.103±0.008 | 1.57 | 37.4 | 0.066 | 2.3 | 0.065 |
+| teapot | 48 | kc3 | 25.0 | 8.0 | 0.109±0.007 | 1.31 | 36.9 | 0.049 | 2.0 | 0.071 |
+| teapot | 48 | kc3m2 | 27.3 | 7.8 | 0.111±0.008 | 1.50 | 37.5 | 0.047 | 2.0 | 0.072 |
+
+Contact sheets show seed 1; rows are the mesh, then the variants in the
+order listed:
+- 48^3: `build/feat/sw48/<mesh>-b<budget>/sheet-all.png` (a, rp1, rp5) and
+  `build/feat/sw48k/...` (kc3, kc3m2, kc3m)
+- 32^3: `build/feat/sw32/...` (a, kc3, kc3m2)
+- exploration rounds: `build/feat/{h,rp,n,m,bp,kc}-*`
+
+**Reading.**
+- kc3 (the new default):
+  - Roughness drops 10-30 % in all 18 mesh / budget / resolution cells.
+    Significant components never go up (teapot 24 at 48^3: 1.7 -> 1.0).
+    Normal p90 and Hausdorff are equal or better in most cells.
+  - Chamfer is 0-4 % worse at 48^3 (bunny 48: +5 %) and 3-7 % worse at 32^3
+    (bunny 48: +11 %, within its seed spread). Each fit costs 2-3 s more CPU.
+  - Stills: at 48^3 the snout, cheeks and jaw are smoother, and the handle and
+    spout stay intact. At 32^3 the change is subtler. The brow horns stay
+    (they are thin, so their sizes are kept), and the eyes stay blobs.
+- rp1 (all parameters) gives the smoothest suzanne (roughness -33 %), but it
+  thins or cuts off thin parts such as the teapot handle, so it is not a
+  default.
+- kc3m2 (kc3 plus a 2-voxel minimum thickness):
+  - It is the only variant without the horns or the brow bar on suzanne at
+    48^3. The eyes come out round (balls at 2.5-3 voxels), and it is the
+    cleanest-looking suzanne of the session.
+  - But Chamfer is 6-10 % worse on suzanne and 7-17 % worse on bunny 48. At
+    32^3 a 2-voxel minimum is 1.5x thicker in world units, and the teapot
+    handle becomes a floating blob at 24 (2 components, normal p90 +4-9 deg).
+  - Not a default. It is a candidate for suzanne-like organic meshes at 48^3
+    (`minPrimitiveThickness: 2`).
+- Feature fits (idea b: a second pass of local mirrored-pair fits at high
+  residual) were not built. The residual map shows the eyes are not a
+  distance error that the loss would reward fixing, and the thickness filter
+  already makes the extension place eye balls. The budget-48 fits still stop
+  at 30-45 primitives.
+
+**Checks.**
+- `tests/fit-clean.test.ts` covers:
+  - the RoughnessObjective gradient against central differences
+  - a polish that lowers roughness without lowering the distance fit
+  - roughnessPolish 0 being bit-identical, and keepThin keeping sizes
+  - insideComponents and the p99 quantile
+  - primitiveThickness, and minPrimitiveThickness dropping thin additions
+  - resolveCleanDefaults including the polish
+- `npm test` (597 pass) and `npm run typecheck` pass. Budgets < 16 are
+  unchanged (they are not in the clean recipe).
+- Unverified: the browser app. The polish runs on the CPU in the fit worker,
+  and its 2-3 s were not timed in a browser.
